@@ -97,7 +97,6 @@ ALLOWLIST: dict[str, str] = {
     "src/migrations/versions/2d75ef82a66a_add_notification_preferences_to_user_.py": (
         "Squashed into a later revision; the original per-revision filename is recorded for history only."
     ),
-    "src/migrations/versions/README.MD": "No README in the versions directory; referenced case-sensitively by mistake.",
 }
 
 

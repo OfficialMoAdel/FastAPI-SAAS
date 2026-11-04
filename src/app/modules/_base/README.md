@@ -172,3 +172,30 @@ Use standalone class when:
 2. **Consistency within pattern** - Follow the pattern conventions (DI factories, exception handling)
 3. **Use shared exceptions** - Both patterns should use `ModelNotFoundError`, `DuplicateError`, etc. from `src.app.shared.exceptions`.
 4. **Document choice** - Add a docstring explaining why the pattern was chosen
+
+## Interface
+- schemas.py:BaseCreate
+- schemas.py:BaseRead
+- schemas.py:BaseReadUUID
+- schemas.py:BaseUpdate
+- schemas.py:BaseList
+- schemas.py:BasePagination
+- service.py:BaseService
+- service.py:fetch_page_with_total
+- service.py:get_base_service
+
+## Invariants
+- schemas.py:T = TypeVar('T', bound=BaseModel)
+- service.py:T = TypeVar('T')
+- service.py:_PAGE_TOTAL_LABEL = '__page_total'
+- service.py: raise ValidationError(f"Sorting on sensitive column denied: {sort_columns}")
+- service.py: raise ValidationError(f"Unknown filter column '{key}' on {self.model.__name__}")
+- service.py: raise ValidationError("sort_orders must have the same length as sort_columns")
+- service.py: raise ValidationError(f"Unknown sort column '{col}' on {self.model.__name__}")
+- service.py: raise ValueError("schema_to_select must be provided when return_as_model is True")
+
+## Side Effects
+- service.py: imports sqlalchemy - database access via SQLAlchemy/SQLAlchemy async session
+
+## Verification
+- Run: `uv run pytest`

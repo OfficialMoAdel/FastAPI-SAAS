@@ -1,28 +1,16 @@
-# App Configuration Module
+# App Configuration Module - Agent Guidance
 
-**Location:** `src/app/modules/app_configuration/`  
-**Purpose:** Provides frontend application configuration data including theme settings, feature flags, and API details.
+## Package identity
 
-## Overview
+Provides frontend application configuration data including theme settings, feature flags, and API details. Exposes a public endpoint that returns configuration data needed by the frontend to initialize properly — theme settings, enabled features, API version information, and system status.
 
-The app_configuration module exposes a public endpoint that returns configuration data needed by the frontend to initialize properly. This includes theme settings, enabled features, API version information, and system status.
+## Endpoint
 
-## Endpoints
+**`GET /api/v1/app_configuration`**
 
-### `GET /api/v1/app_configuration`
+Get frontend application configuration. Not required (public endpoint). Tenant header not required (exempt from tenant middleware). Response: `AppConfigurationResponse`.
 
-Get frontend application configuration.
-
-**Authentication:** Not required (public endpoint)  
-**Tenant Header:** Not required (exempt from tenant middleware)  
-**Response:** `AppConfigurationResponse`
-
-```bash
-# Example request
-curl -X GET http://localhost:8000/api/v1/app_configuration
-```
-
-**Example Response:**
+Example response:
 
 ```json
 {
@@ -55,9 +43,7 @@ curl -X GET http://localhost:8000/api/v1/app_configuration
 }
 ```
 
-## Architecture
-
-### Module Structure
+## Module structure
 
 ```
 src/app/modules/app_configuration/
@@ -67,113 +53,38 @@ src/app/modules/app_configuration/
 └── service.py          # Business logic
 ```
 
-### Schemas
+## Schemas
 
-#### `ThemeConfig`
+**ThemeConfig** — frontend theme configuration: `primary_color` (hex), `secondary_color` (hex), `dark_mode_enabled` (bool), `default_theme` ("light" or "dark").
 
-Frontend theme configuration:
-- `primary_color` - Primary brand color (hex)
-- `secondary_color` - Secondary brand color (hex)
-- `dark_mode_enabled` - Whether dark mode is available
-- `default_theme` - Default theme ("light" or "dark")
+**FeaturesConfig** — feature flags indicating which modules are enabled: `sso_enabled`, `passkey_enabled`, `magic_link_enabled`, `billing_enabled`, `ai_enabled`, `webhooks_enabled`, `storage_enabled`, `audit_logs_enabled`, `multi_tenancy_enabled`.
 
-#### `FeaturesConfig`
+**APIConfig** — API configuration: `version`, `base_url`, `websocket_url`.
 
-Feature flags indicating which modules are enabled:
-- `sso_enabled` - SSO authentication
-- `passkey_enabled` - WebAuthn passkeys
-- `magic_link_enabled` - Passwordless magic links
-- `billing_enabled` - Stripe billing integration
-- `ai_enabled` - AI features
-- `webhooks_enabled` - Webhook functionality
-- `storage_enabled` - File storage
-- `audit_logs_enabled` - Audit logging
-- `multi_tenancy_enabled` - Multi-tenancy support
+**AppConfigurationResponse** — combines all configs plus `app_name`, `app_version`, `environment`, `maintenance_mode`.
 
-#### `APIConfig`
+## Implementation notes
 
-API configuration details:
-- `version` - API version (e.g., "1.0.0")
-- `base_url` - API base URL (e.g., "/api/v1")
-- `websocket_url` - WebSocket URL (if enabled)
+This endpoint is exempt from authentication and tenant requirements because the frontend needs configuration before user login, no sensitive data is exposed, and it is added to `TENANT_EXEMPT_PATHS` in the tenant middleware.
 
-#### `AppConfigurationResponse`
+Configuration is pulled from multiple sources — settings from environment variables (`settings.app.APP_NAME`, `settings.env.ENVIRONMENT`), and module detection (hardcoded based on installed modules). Theme values and `maintenance_mode` are emitted from schema defaults, not environment variables — `THEME_*` and `MAINTENANCE_MODE` have no effect here.
 
-Complete application configuration response combining all configs above plus:
-- `app_name` - Application name
-- `app_version` - Application version
-- `environment` - Environment (development/staging/production)
-- `maintenance_mode` - Whether system is in maintenance mode
+## Service layer
 
-## Implementation Notes
-
-### Why This Module Exists
-
-1. **Frontend Initialization:** Provides configuration data needed before user authentication
-2. **Feature Discovery:** Frontend can conditionally render UI based on enabled features
-3. **Theme Configuration:** Centralizes theme settings for consistent branding
-4. **Environment Awareness:** Frontend knows which environment it's running in
-
-### Public Endpoint
-
-This endpoint is **exempt from authentication and tenant requirements** because:
-- Frontend needs configuration before user logs in
-- No sensitive data is exposed (only public configuration)
-- Added to `TENANT_EXEMPT_PATHS` in tenant middleware
-
-### Configuration Sources
-
-Configuration is pulled from multiple sources:
-
-```python
-# From settings (environment variables)
-app_name = settings.APP_NAME
-environment = settings.ENVIRONMENT
-
-# From module detection (hardcoded based on installed modules)
-features.sso_enabled = True  # SSO module exists
-features.billing_enabled = True  # Billing module exists
-```
-
-## Service Layer
-
-### `AppConfigurationService`
-
-**Method:** `get_configuration() -> AppConfigurationResponse`
-
-Builds the complete configuration response by:
-1. Reading settings from environment variables
-2. Detecting which feature modules are installed
-3. Building theme configuration
-4. Constructing API metadata
-5. Returning combined configuration
+`AppConfigurationService.get_configuration() -> AppConfigurationResponse` reads settings from environment variables, detects which feature modules are installed, builds theme configuration, constructs API metadata, and returns the combined configuration.
 
 ```python
 from src.app.modules.app_configuration.service import app_configuration_service
-
-# Get configuration
 config = await app_configuration_service.get_configuration()
 ```
 
 ## Testing
 
-### Unit Tests
-
 ```bash
-# Run app configuration tests
 uv run pytest tests/unit/modules/app_configuration/test_app_configuration.py -v
 ```
 
-**Test Coverage:**
-- ✅ Public endpoint accessibility (no auth required)
-- ✅ Response structure validation
-- ✅ Theme configuration format
-- ✅ Feature flags presence and types
-- ✅ API configuration structure
-- ✅ OpenAPI documentation
-- ✅ Service layer logic
-
-### Integration Tests
+Test coverage: public endpoint accessibility (no auth required), response structure validation, theme configuration format, feature flags presence and types, API configuration structure, OpenAPI documentation, service layer logic.
 
 App configuration is included in the frontend compatibility test suite:
 
@@ -181,96 +92,7 @@ App configuration is included in the frontend compatibility test suite:
 uv run pytest tests/integration/test_frontend_compatibility.py::TestFrontendCompatibility::test_app_configuration_endpoint_exists -v
 ```
 
-## Common Workflows
-
-### Frontend Initialization
-
-```typescript
-// Frontend code
-interface AppConfig {
-  app_name: string;
-  app_version: string;
-  environment: string;
-  theme: {
-    primary_color: string;
-    secondary_color: string;
-    dark_mode_enabled: boolean;
-    default_theme: string;
-  };
-  features: {
-    sso_enabled: boolean;
-    passkey_enabled: boolean;
-    // ... other features
-  };
-  api: {
-    version: string;
-    base_url: string;
-    websocket_url: string | null;
-  };
-  maintenance_mode: boolean;
-}
-
-async function initializeApp() {
-  // Fetch configuration (no auth required)
-  const config: AppConfig = await fetch('/api/v1/app_configuration')
-    .then(res => res.json());
-  
-  // Apply theme
-  document.documentElement.style.setProperty(
-    '--color-primary',
-    config.theme.primary_color
-  );
-  
-  // Conditionally render features
-  if (config.features.sso_enabled) {
-    showSSOButtons();
-  }
-  
-  // Check maintenance mode
-  if (config.maintenance_mode) {
-    showMaintenancePage();
-    return;
-  }
-  
-  // Continue app initialization...
-}
-```
-
-### Feature Detection
-
-```typescript
-// Conditionally show features based on backend capabilities
-function App() {
-  const { data: config } = useAppConfiguration();
-  
-  return (
-    <div>
-      {config.features.billing_enabled && <BillingSection />}
-      {config.features.ai_enabled && <AIAssistant />}
-      {config.features.webhooks_enabled && <WebhookSettings />}
-    </div>
-  );
-}
-```
-
-### Environment-Specific Behavior
-
-```typescript
-// Enable debug features in development
-if (config.environment === 'development') {
-  enableDebugMode();
-  showDevTools();
-}
-
-// Show environment badge
-if (config.environment !== 'production') {
-  showEnvironmentBadge(config.environment);
-}
-```
-
-## Environment Variables
-
-The service reads only the application identity and environment settings:
+## Environment variables
 
 ```bash
 APP_NAME="My SaaS App"
@@ -278,96 +100,20 @@ APP_VERSION="2.0.0"
 ENVIRONMENT=production
 ```
 
-`APP_NAME` and `APP_VERSION` come from `settings.app`; `ENVIRONMENT` comes
-from `settings.env`. Theme values and `maintenance_mode` are emitted from
-schema defaults, not environment variables, so `THEME_*` and
-`MAINTENANCE_MODE` have no effect here.
+`APP_NAME` and `APP_VERSION` come from `settings.app`; `ENVIRONMENT` comes from `settings.env`.
 
-## Maintenance Notes
+## Security considerations
 
-### Adding New Configuration Fields
+Safe to expose: application name and version, environment type, theme colors, feature availability flags, API version.
 
-1. Add field to appropriate schema in `schemas.py`:
-   ```python
-   class FeaturesConfig(BaseModel):
-       new_feature_enabled: bool = Field(default=True)
-   ```
+Not safe: database connection strings, API keys or secrets, internal service URLs, user data, rate limit values.
 
-2. Update service in `service.py`:
-   ```python
-   features = FeaturesConfig(
-       new_feature_enabled=True,
-       # ... other features
-   )
-   ```
+`maintenance_mode` is currently hardcoded to `False`. The field exists in the response so clients can render maintenance UI against a stable contract, but the backend does not enforce maintenance mode. Adding real enforcement requires an explicit configuration source.
 
-3. Add tests in `test_app_configuration.py`
+## Pre-PR checks
 
-### Feature Flag Management
-
-Current feature flags are **hardcoded** to `True` (all modules are installed). For dynamic feature flags:
-
-1. Create a feature flags table in the database
-2. Update `AppConfigurationService` to query the database
-3. Cache results in Redis for performance
-
-Example:
-```python
-# Dynamic feature flags (future enhancement)
-features = await feature_flag_service.get_enabled_features()
+```bash
+uv run mypy src/app/modules/app_configuration/ && \
+uv run ruff check src/app/modules/app_configuration/ && \
+uv run pytest tests/unit/modules/app_configuration/ -v
 ```
-
-### Caching Considerations
-
-The endpoint is currently **not cached** because:
-- Configuration changes are rare
-- Response is small (~1KB)
-- No database queries required
-
-If performance becomes an issue, add Redis caching:
-
-```python
-@router.get("", response_model=AppConfigurationResponse)
-@cache(ttl=300)  # Cache for 5 minutes
-async def get_app_configuration():
-    ...
-```
-
-## Related Modules
-
-- **Health Module:** `src/app/modules/health/` - System health checks
-- **Feature Flags Module:** `src/app/modules/feature_flags/` - Database-backed feature flags
-- **Core Config:** `src/app/core/config/` - Environment variable settings
-
-## API Versioning
-
-- **Current Version:** v1
-- **Prefix:** `/api/v1/app_configuration`
-- **Stability:** Stable (public contract)
-- **Breaking Changes:** Require major version bump
-
-## Security Considerations
-
-### What's Safe to Expose
-
-✅ **Safe:**
-- Application name and version
-- Environment type (development/staging/production)
-- Theme colors
-- Feature availability flags
-- API version
-
-❌ **Not Safe:**
-- Database connection strings
-- API keys or secrets
-- Internal service URLs
-- User data
-- Rate limit values
-
-### Maintenance Mode
-
-`maintenance_mode` is currently hardcoded to `False` in `service.py`. There is
-no setting or environment variable wired to it. The field exists in the
-response so clients can render maintenance UI against a stable contract, but
-the backend does not enforce maintenance mode or block requests. Adding real
-enforcement is future work and requires an explicit configuration source.
