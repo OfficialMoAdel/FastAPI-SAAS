@@ -176,6 +176,30 @@ class TestCrossRequestTracking:
         finally:
             reset_query_tracker()
 
+    def test_warning_is_cross_request_repeated_pattern_not_n_plus_one(self, monkeypatch):
+        """The global tracker must not report normal per-request writes as N+1."""
+        import src.app.core.db.profiler as profiler
+
+        calls: list[tuple[str, dict]] = []
+
+        class FakeLogger:
+            def warning(self, event: str, **kwargs) -> None:
+                calls.append((event, kwargs))
+
+            def debug(self, event: str, **kwargs) -> None:
+                pass
+
+        monkeypatch.setattr(profiler, "logger", FakeLogger())
+
+        for _ in range(3):
+            profiler.track_global_query("INSERT INTO token_blacklist (token) VALUES ('x')")
+
+        assert calls, "the third repeated pattern should emit a warning"
+        event, fields = calls[0]
+        assert event == "query_tracker_repeated_pattern_detected"
+        assert event != "query_tracker_n_plus_1_detected"
+        assert fields["scope"] == "cross_request"
+
 
 class TestIntegration:
     """Cross-request tracker: the surface that survived the deletion.

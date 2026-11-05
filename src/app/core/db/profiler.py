@@ -49,7 +49,7 @@ an hour every ~1000 queries, so a process that never calls the reset does
 not grow without limit.
 
 Provides:
-- Cross-request N+1 query pattern detection
+- Cross-request repeated-query pattern detection (NOT per-request N+1)
 - :func:`normalize_query_for_pattern` — the ONE pattern key, shared with the
   middleware's per-request counts
 - Query execution time tracking
@@ -65,7 +65,7 @@ from src.app.core.logger import get_logger
 # Create dedicated logger for query profiling
 logger = get_logger(__name__)
 
-# Track repeated queries for N+1 detection (global across all requests)
+# Track repeated query patterns (global across all requests, NOT N+1).
 _query_tracker: dict[str, dict[str, Any]] = {}
 
 
@@ -87,7 +87,7 @@ _query_tracker_lock = nullcontext()
 # listener per cursor-execute event.
 
 
-def track_global_query(statement: str, n_plus_1_threshold: int = 3) -> None:
+def track_global_query(statement: str, repeat_threshold: int = 3) -> None:
     """Record one statement in the CROSS-REQUEST tracker.
 
     Called by the single SQLAlchemy listener in
@@ -95,11 +95,18 @@ def track_global_query(statement: str, n_plus_1_threshold: int = 3) -> None:
     exactly once while still feeding both the per-request and the global
     view.
 
+    This is deliberately not an N+1 detector. A normal endpoint that executes
+    one row-changing statement per request will reach any threshold here after
+    that many requests; that is a repeated pattern, not an N+1 inside one
+    request. Per-request N+1 detection lives in
+    ``QueryProfilerMiddleware._log_results``.
+
     Args:
         statement: Raw SQL statement.
-        n_plus_1_threshold: Warn when the same pattern reaches this count.
+        repeat_threshold: Log the cross-request repeat when the same pattern
+            reaches this count.
     """
-    _track_query(normalize_query_for_pattern(statement), n_plus_1_threshold, detailed_logs=False)
+    _track_query(normalize_query_for_pattern(statement), repeat_threshold, detailed_logs=False)
 
 
 def normalize_query_for_pattern(statement: str) -> str:
@@ -132,15 +139,15 @@ def normalize_query_for_pattern(statement: str) -> str:
 
 def _track_query(
     normalized_statement: str,
-    n_plus_1_threshold: int,
+    repeat_threshold: int,
     detailed_logs: bool,
 ) -> None:
-    """Track query execution for N+1 pattern detection.
+    """Track a query pattern across requests.
 
     Args:
         normalized_statement: Normalized SQL statement
-        n_plus_1_threshold: Warn if same query executed more than N times
-        detailed_logs: Log detailed analysis
+        repeat_threshold: Log when the same pattern reaches this count
+        detailed_logs: Log continued occurrences
     """
     now = time.perf_counter()
 
@@ -156,18 +163,20 @@ def _track_query(
             tracker["count"] += 1
             tracker["last_seen"] = now
 
-            # Check if we've hit the N+1 threshold
-            if tracker["count"] == n_plus_1_threshold:
+            # Cross-request repeat, not an N+1 within one request.
+            if tracker["count"] == repeat_threshold:
                 logger.warning(
-                    "query_tracker_n_plus_1_detected",
+                    "query_tracker_repeated_pattern_detected",
                     count=tracker["count"],
+                    scope="cross_request",
                     pattern=normalized_statement[:200] + ("..." if len(normalized_statement) > 200 else ""),
                     first_seen=tracker["first_seen_at"],
                 )
-            elif tracker["count"] > n_plus_1_threshold and detailed_logs:
+            elif tracker["count"] > repeat_threshold and detailed_logs:
                 logger.info(
-                    "query_tracker_n_plus_1_continued",
+                    "query_tracker_repeated_pattern_continued",
                     count=tracker["count"],
+                    scope="cross_request",
                     pattern=normalized_statement[:200] + ("..." if len(normalized_statement) > 200 else ""),
                 )
         else:
@@ -180,9 +189,10 @@ def _track_query(
 
 
 def reset_query_tracker() -> None:
-    """Reset the N+1 query tracker.
+    """Reset the cross-request repeated-pattern tracker.
 
-    Call this periodically (e.g., between requests) to clear old tracking state.
+    Call this periodically (e.g., between benchmark phases) to clear old
+    tracking state.
     """
     with _query_tracker_lock:
         _query_tracker.clear()

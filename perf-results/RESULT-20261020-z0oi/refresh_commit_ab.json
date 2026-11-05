@@ -18,7 +18,7 @@
     "POSTGRES_SERVER": "192.168.121.147",
     "POSTGRES_HOST": "None",
     "POSTGRES_PORT": "5432",
-    "REDIS_CACHE_URL": "redis://:mypassword@192.168.121.147:6379",
+    "REDIS_CACHE_URL": "redis://:***REDACTED***@192.168.121.147:6379",
     "local_session_url": "None"
   },
   "protocol": {

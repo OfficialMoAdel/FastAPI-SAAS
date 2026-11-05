@@ -91,11 +91,17 @@ SECURITY_BUDGET_KEYS: tuple[str, ...] = (
 )
 
 
-def bootstrap() -> None:
-    """Put the process where the profiler needs it, then relax what it trips.
+def bootstrap(*, relaxed: bool = True) -> None:
+    """Put the process where the profiler needs it.
 
-    Call this before importing anything under src.app, because the budget
-    relaxations below are read at settings-construction time.
+    Call this before importing anything under ``src.app`` because settings
+    are constructed at import time. ``relaxed=True`` keeps the historical
+    harness behaviour: auto-ban off and every budget artificially raised.
+    That mode is useful for profiling shape, but the repository's run
+    manifest labels it non-representative, so it must not be presented as
+    capacity data. ``relaxed=False`` leaves production budgets and the
+    merged auto-ban path in place; callers must use a tier/user able to
+    finish the run.
     """
     os.chdir(ROOT)
     load_dotenv(ROOT / "src" / ".env", override=True)
@@ -105,16 +111,21 @@ def bootstrap() -> None:
     os.environ["QUERY_PROFILER_ENABLED"] = "true"
     os.environ["LOG_LEVEL"] = "WARNING"
 
-    # Same relaxations the repo's own baseline harness uses: without them the
-    # free-tier fixture caps at 10 req/hr and warmup alone trips 429. A run
-    # with these in force is NOT a capacity measurement, which is why
-    # run_manifest.py's labels mark a relaxed run non-representative.
-    os.environ["AUTO_BAN_ENABLED"] = "false"
-    os.environ["SECURITY_BUDGETS"] = json.dumps({k: [1000000, 60] for k in SECURITY_BUDGET_KEYS})
-    os.environ["TIER_RATE_LIMITS"] = json.dumps({k: [1000000, 3600] for k in ("free", "basic", "pro", "enterprise")})
-    os.environ["DEFAULT_AUTHENTICATED_LIMIT"] = "[1000000, 3600]"
-    os.environ["DEFAULT_ANONYMOUS_LIMIT"] = "[1000000, 3600]"
-    os.environ["ANONYMOUS_IP_AGGREGATE_LIMIT"] = "[1000000, 3600]"
+    if relaxed:
+        # Same relaxations the repo's own baseline harness uses: without them
+        # the free-tier fixture caps at 10 req/hr and warmup alone trips 429.
+        os.environ["AUTO_BAN_ENABLED"] = "false"
+        os.environ["SECURITY_BUDGETS"] = json.dumps({k: [1000000, 60] for k in SECURITY_BUDGET_KEYS})
+        os.environ["TIER_RATE_LIMITS"] = json.dumps(
+            {k: [1000000, 3600] for k in ("free", "basic", "pro", "enterprise")}
+        )
+        os.environ["DEFAULT_AUTHENTICATED_LIMIT"] = "[1000000, 3600]"
+        os.environ["DEFAULT_ANONYMOUS_LIMIT"] = "[1000000, 3600]"
+        os.environ["ANONYMOUS_IP_AGGREGATE_LIMIT"] = "[1000000, 3600]"
+    else:
+        # Explicit, so a stale shell/CI value cannot silently keep the legacy
+        # split-path limiter this run is meant to avoid.
+        os.environ["AUTO_BAN_ENABLED"] = "true"
 
 
 TENANT = "test-tenant-e2e"
@@ -136,8 +147,7 @@ def _record(name: str, us: float) -> None:
 
 
 def _make_timed(cls, name: str):
-    """Functionally transparent subclass that times each request to the point
-    the downstream response head is emitted. Semantics unchanged."""
+    """Functionally transparent subclass timing each request to response head."""
 
     class Timed(cls):  # type: ignore[misc, valid-type]
         async def __call__(self, scope, receive, send):  # noqa: ANN001
@@ -314,21 +324,39 @@ def exclusive_table(n_req: int, mw_order: list[str]) -> tuple[dict, dict]:
     return incl, excl
 
 
-def print_middleware_table(n_req: int, mw_order: list[str], label: str) -> None:
+def print_middleware_table(
+    n_req: int,
+    mw_order: list[str],
+    label: str,
+    mean_us: float | None = None,
+) -> None:
     incl, excl = exclusive_table(n_req, mw_order)
     total = incl.get(mw_order[0], 0.0)
     print(f"\n--- per-middleware cost, {label} (n={n_req}) ---")
-    print(f"{'layer (outer->inner)':32} {'incl us/req':>12} {'excl us/req':>12} {'%of total':>10}")
+    print(f"{'layer (outer->inner)':32} {'incl us/req':>12} {'excl us/req':>12} {'%of CORS':>10}")
     for n in mw_order:
         pct_of = (incl[n] / total * 100.0) if total else 0.0
         print(f"{n:32} {incl[n]:12.1f} {excl[n]:12.1f} {pct_of:9.1f}%")
     handler = excl.get(mw_order[-1], 0.0)
     print(f"{'== ROUTER HANDLER (exclusive of innermost layer)':32} {'':12} {handler:12.1f}")
-    guard_excl = sum(excl[n] for n in mw_order[:-1])
+    guard_layers = mw_order[:-1]
+    guard_excl = sum(excl[n] for n in guard_layers)
+    guard_pct_total = (guard_excl / total * 100.0) if total else 0.0
+    guard_pct_mean = (guard_excl / mean_us * 100.0) if mean_us else None
+    denominator = f"{guard_pct_total:.1f}% of CORS-inclusive total"
+    if guard_pct_mean is not None:
+        denominator += f"; {guard_pct_mean:.1f}% of mean latency"
     print(
-        f"{'== GUARD STACK TOTAL (sum of all 9 layers excl)':32} {'':12} {guard_excl:12.1f}"
-        f"   ({guard_excl / total * 100 if total else 0:.1f}% of request)"
+        f"{f'== GUARD STACK TOTAL (sum of all {len(guard_layers)} layers excl)':32} "
+        f"{'':12} {guard_excl:12.1f}   ({denominator})"
     )
+    ranked = sorted(((excl[n], n) for n in guard_layers), reverse=True)
+    if len(ranked) >= 2 and ranked[1][0] > 0:
+        print(
+            f"{'== LARGEST EXCLUSIVE LAYER':32} {'':12} "
+            f"{ranked[0][1]} {ranked[0][0]:.1f} us = "
+            f"{ranked[0][0] / ranked[1][0]:.1f}x {ranked[1][1]}"
+        )
     print(
         "[Unverified] 'incl' is measured to http.response.start, so any body "
         "streaming/compression after the head is outside these windows."
@@ -429,7 +457,7 @@ def phase_testclient(tw: Tripwire, n_get: int, n_post: int) -> dict:
         tw.reset()
         for _ in range(n_get):
             assert tc.get("/api/v1/users/me", headers=H).status_code == 200
-        print_middleware_table(n_get, mw_order, "GET /users/me")
+        print_middleware_table(n_get, mw_order, "GET /users/me", mean_us=(sum(s) / len(s)) * 1000.0)
         post_sql = sum(tw.sql.values()) / n_get
         print(f"  SQL/req under timing wrapper: {post_sql:.2f}")
         out["sql_per_req_wrapped"] = post_sql
@@ -460,7 +488,7 @@ def phase_testclient(tw: Tripwire, n_get: int, n_post: int) -> dict:
         )
         print(f"  X-Query-Count histogram: {dict(sorted(pqc.items()))}")
         print(f"  SQL/req: {sum(tw.sql.values()) / n_post:.2f}  Redis/req: {sum(tw.redis.values()) / n_post:.2f}")
-        print_middleware_table(n_post, mw_order, "POST /account/refresh")
+        print_middleware_table(n_post, mw_order, "POST /account/refresh", mean_us=(sum(sp) / len(sp)) * 1000.0)
         out["post"] = {
             "n": n_post,
             "fails": fails,
@@ -477,9 +505,11 @@ def phase_testclient(tw: Tripwire, n_get: int, n_post: int) -> dict:
 
 
 # --------------------------------------------------------------------------
-# Phase B/C/D -- in-thread asyncio driver: CPU profile, allocations, peak RSS
+# Phase B/C/D: in-thread asyncio driver; CPU profile, allocations, peak RSS
 # --------------------------------------------------------------------------
-async def phase_async(tw: Tripwire, n_get: int, use_pyinstrument: bool) -> dict:  # noqa: C901
+async def phase_async(  # noqa: C901
+    tw: Tripwire, n_get: int, n_post: int, use_pyinstrument: bool
+) -> dict:
     import httpx
     from asgi_lifespan import LifespanManager
 
@@ -691,7 +721,7 @@ async def phase_async(tw: Tripwire, n_get: int, use_pyinstrument: bool) -> dict:
             t0 = time.perf_counter()
             for _ in range(n_get):
                 assert (await c.get("/api/v1/users/me", headers=H)).status_code == 200
-            for _ in range(max(n_get // 3, 20)):
+            for _ in range(n_post):
                 rr = await c.post("/api/v1/account/refresh", headers=H, json={"refresh_token": refresh})
                 if rr.status_code == 200:
                     refresh = rr.json().get("refresh_token", refresh)
@@ -740,14 +770,18 @@ def main() -> None:
     ap.add_argument("--n", type=int, default=300, help="GET requests per phase")
     ap.add_argument("--n-post", type=int, default=100)
     ap.add_argument("--skip-testclient", action="store_true")
+    ap.add_argument(
+        "--production",
+        action="store_true",
+        help="Use production security budgets and the merged auto-ban path",
+    )
     ap.add_argument("--pyinstrument", action="store_true")
     ap.add_argument("--out", default="raw_prof_request_path.json")
     a = ap.parse_args()
 
-    # Before any src.app import: the relaxations are read when Settings is
-    # constructed, and os.chdir must happen before the relative paths the
-    # phases resolve.
-    bootstrap()
+    # Before any src.app import: settings are constructed at import time, and
+    # os.chdir must happen before the relative paths the phases resolve.
+    bootstrap(relaxed=not a.production)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -755,10 +789,10 @@ def main() -> None:
     install_tripwire(tw)
     index_lua_shas()
 
-    result: dict = {"env": {"python": sys.version, "cwd": str(ROOT)}}
+    result: dict = {"env": {"python": sys.version, "cwd": str(ROOT), "relaxed": not a.production}}
     if not a.skip_testclient:
         result["testclient"] = phase_testclient(tw, a.n, a.n_post)
-    result["async"] = asyncio.run(phase_async(tw, a.n, a.pyinstrument))
+    result["async"] = asyncio.run(phase_async(tw, a.n, a.n_post, a.pyinstrument))
 
     (OUT_DIR / a.out).write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
     print(f"\nwrote {OUT_DIR / a.out}")

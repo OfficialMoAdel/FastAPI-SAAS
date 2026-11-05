@@ -84,6 +84,15 @@ src/app/core/db/
 └── QUERY_OPTIMIZATION.md    # Query/index optimization guide
 ```
 
+## Query profiler
+
+`profiler.py` owns the cross-request repeated-pattern tracker. Its warning is
+`query_tracker_repeated_pattern_detected` with `scope="cross_request"`; it is
+**not** per-request N+1 detection. Per-request N+1 detection lives in
+`QueryProfilerMiddleware._log_results`. A normal endpoint that executes one
+statement per request will reach the repeat threshold after that many requests;
+do not treat that as an N+1 inside one request.
+
 ## Row Level Security (RLS)
 
 Database-level tenant isolation using PostgreSQL RLS policies. Fail-closed security that prevents cross-tenant data leaks even if application-level checks are bypassed.
