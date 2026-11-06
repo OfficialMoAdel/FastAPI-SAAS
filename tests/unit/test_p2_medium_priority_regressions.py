@@ -96,7 +96,11 @@ class TestP2MediumPriorityRegressions:
 
     def test_p2_5_env_validator_ai_check_bounded(self):
         """P2-5: EnvironmentValidator._check_ai_providers handles unreachable host cleanly."""
-        with patch.dict("os.environ", {"AI_PROVIDER": "ollama", "OLLAMA_BASE_URL": "http://127.0.0.1:9999"}):
+        with patch("src.app.core.config.settings.ai") as ai:
+            ai.AI_ENABLED = True
+            ai.AI_ACTIVE_PROVIDER = "ollama"
+            ai.OLLAMA_BASE_URL = "http://127.0.0.1:9999"
+
             with patch("httpx.get", side_effect=Exception("Connection refused")):
                 results = EnvironmentValidator._check_ai_providers()
                 assert len(results) >= 1

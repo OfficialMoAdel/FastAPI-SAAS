@@ -265,9 +265,11 @@ class TestFailureTransitions:
 
     async def test_a_failed_probe_logs_reopened_not_opened(self) -> None:
         breaker = await _half_open("reopen-log")
+        token = breaker.try_acquire_probe()
+        assert token is not None
 
         with patch(_LOGGER) as log:
-            await breaker.record_failure(RuntimeError("probe failed"))
+            await breaker.record_failure(RuntimeError("probe failed"), token)
 
         events = _warning_events(log)
         assert "circuit_breaker_reopened" in events
@@ -275,20 +277,69 @@ class TestFailureTransitions:
 
     async def test_a_failed_probe_emits_exactly_one_transition(self) -> None:
         breaker = await _half_open("reopen-metric")
+        token = breaker.try_acquire_probe()
+        assert token is not None
 
         with patch(_METRIC) as metric:
-            await breaker.record_failure(RuntimeError("probe failed"))
+            await breaker.record_failure(RuntimeError("probe failed"), token)
 
         metric.assert_called_once_with("open")
 
     async def test_a_failed_probe_starts_a_fresh_recovery_window(self) -> None:
         breaker = await _half_open("reopen-window")
+        token = breaker.try_acquire_probe()
+        assert token is not None
 
         before = breaker.last_failure_time
-        await breaker.record_failure(RuntimeError("probe failed"))
+        await breaker.record_failure(RuntimeError("probe failed"), token)
 
         assert breaker.last_failure_time > before
         assert breaker._success_count == 0
+
+    async def test_a_post_window_straggler_cannot_reopen_a_probe(self) -> None:
+        breaker = await _half_open("post-window-straggler")
+        token = breaker.try_acquire_probe()
+        assert token is not None
+        before = breaker.last_failure_time
+
+        await breaker.record_failure(RuntimeError("old CLOSED-admitted call"), None)
+
+        assert breaker.state is CircuitState.HALF_OPEN
+        assert breaker.last_failure_time == before
+        assert breaker._probe_in_progress is True
+        assert token == breaker._probe_token
+
+    async def test_a_non_owner_success_cannot_close_a_probe(self) -> None:
+        breaker = CircuitBreaker(
+            name="post-window-success",
+            failure_threshold=1,
+            recovery_timeout=60.0,
+            success_threshold=1,
+        )
+        await breaker.record_failure(RuntimeError("down"))
+        breaker._last_failure_time = time.time() - 61
+        token = breaker.try_acquire_probe()
+        assert token is not None
+
+        await breaker.record_success(None)
+
+        assert breaker.state is CircuitState.HALF_OPEN
+        assert breaker._success_count == 0
+        assert breaker._probe_in_progress is True
+
+        await breaker.record_success(token)
+
+        assert breaker.state is CircuitState.CLOSED
+
+    async def test_probe_gate_with_claim_exposes_and_releases_its_lease(self) -> None:
+        breaker = await _half_open("gate-with-claim")
+
+        async with breaker.probe_gate_with_claim() as (allowed, token):
+            assert allowed is True
+            assert token is not None
+            await breaker.record_success(token)
+
+        assert breaker._probe_in_progress is False
 
     async def test_the_threshold_breach_logs_opened(self) -> None:
         """Positive control: the CLOSED arm still reports ``opened``."""

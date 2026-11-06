@@ -337,6 +337,7 @@ async def get_signing_secret(
         webhook_endpoint_id=result["webhook_endpoint_id"],
         signing_secret=masked,
         endpoint_created_at=result["endpoint_created_at"],
+        created_at=result["endpoint_created_at"],
         message=(
             "Secret masked for security. The plaintext is shown once at creation "
             "or rotation. If lost, rotate via POST /{endpoint_id}/signing-secret/rotate."

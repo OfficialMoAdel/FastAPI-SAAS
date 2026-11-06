@@ -361,7 +361,10 @@ class _OracleEnv:
         # the fallback's function-local imports never include it), so the seam
         # is the auto_ban module global.
         monkeypatch.setattr(auto_ban_mod, "get_ban_info", _clean_ban_info)
-        monkeypatch.setattr(tbc_mod, "token_cache_circuit", AsyncMock())
+        circuit = AsyncMock()
+        circuit.allow_single_flight_with_claim = AsyncMock(return_value=(True, None))
+        circuit.release_probe = MagicMock()
+        monkeypatch.setattr(tbc_mod, "token_cache_circuit", circuit)
         monkeypatch.setattr(rate_policy_mod, "resolve_rate_limits", _fixed_limits)
         monkeypatch.setattr(rate_limit_mod, "rate_limiter", self.limiter)
         self.fail_open_calls: Any = MagicMock()

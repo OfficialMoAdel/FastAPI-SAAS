@@ -33,7 +33,7 @@ Router prefix is `/webhooks`; mounted under `/api` + `/v1`, so every path is `/a
 - `GET /api/v1/webhooks/deliveries/{delivery_id}` — `WEBHOOKS_READ` → `WebhookDeliveryResponse`.
 - `POST /api/v1/webhooks/deliveries/{delivery_id}/retry` — `WEBHOOKS_MANAGE` → `WebhookDeliveryResponse`. Only a `failed` delivery is retryable.
 - `POST /api/v1/webhooks/{endpoint_id}/test` — `WEBHOOKS_MANAGE`. Request `WebhookTestRequest` (`event_type`, `payload` default `{}`). Rate limited per tier before the endpoint lookup.
-- `GET /api/v1/webhooks/{endpoint_id}/signing-secret` — `WEBHOOKS_MANAGE` → masked preview (plaintext never returned).
+- `GET /api/v1/webhooks/{endpoint_id}/signing-secret` — `WEBHOOKS_MANAGE` → masked preview (plaintext never returned). The response retains `created_at` as a deprecated v1 compatibility alias of `endpoint_created_at`; keep both in sync when the schema changes.
 - `POST /api/v1/webhooks/{endpoint_id}/signing-secret/rotate` — `WEBHOOKS_MANAGE`. Request `SigningSecretRotateRequest` (`grace_period_seconds` 0–86400, default 300). Response returns plaintext `new_signing_secret`.
 
 ## Module structure
@@ -132,6 +132,7 @@ Sign and send through `signer.py`. Do not add a second HMAC implementation. Do n
 
 ## Common gotchas
 
+- `trigger_webhooks` re-checks `is_active` and locks the surviving endpoint rows `FOR UPDATE` in the same transaction as the bulk delivery insert. A cache entry can be 300 s stale; the lock closes the delete/deactivate window between preflight and insert.
 - One endpoint subscribes to a single `event_type` string, which may be a glob (`user.*`, `user.?reated`, `user[0-9]`). Matching happens in `get_active_endpoints` via `_glob_match`, whose compiled-regex cache (`_FN_REGEX_CACHE`) is bounded at 1024.
 - The endpoint cache is invalidated on write (`create_endpoint`, `update_endpoint`, `delete_endpoint`, `rotate_signing_secret` call `_invalidate_endpoints_cache`). Entries are cached for 300 s under `webhook:active_endpoints:{tenant_id}:{event_type}`.
 - `_serialize_endpoint` / `_deserialize_endpoint` are one contract in two halves — a cache HIT must be behaviourally identical to a MISS. Every key the serializer writes must be restored, including `id` and `description`.

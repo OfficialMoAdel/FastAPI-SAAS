@@ -97,7 +97,12 @@ async def execute_composite_auth_prefetch(
         "1" if bitmask_key else "0",
     ]
 
+    probe_token: int | None = None
     try:
+        allowed, probe_token = await token_cache_circuit.allow_single_flight_with_claim()
+        if not allowed:
+            return None, None, None
+
         raw_result = await get_lua_manager().execute(
             redis_client,
             "composite_auth_prefetch",
@@ -114,7 +119,7 @@ async def execute_composite_auth_prefetch(
             logger.debug("Composite auth prefetch returned error flag from Lua; using fallback paths")
             return None, None, None
 
-        await token_cache_circuit.record_success()
+        await token_cache_circuit.record_success(probe_token)
 
         is_blacklisted: bool | None = None
         session_valid: bool | None = None
@@ -142,6 +147,9 @@ async def execute_composite_auth_prefetch(
         return is_blacklisted, session_valid, bitmask
 
     except Exception as e:
-        await token_cache_circuit.record_failure(e)
+        await token_cache_circuit.record_failure(e, probe_token)
         logger.warning("Composite auth prefetch failed, falling back to sequential checks", error=str(e))
         return None, None, None
+    finally:
+        if probe_token is not None:
+            token_cache_circuit.release_probe(probe_token)

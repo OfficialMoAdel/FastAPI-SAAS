@@ -642,7 +642,7 @@ class EventBus:
             # probe enqueue passes and everyone else uses the sync fallback.
             # The gate releases the HALF_OPEN probe on every exit path,
             # including cancellation, so a cancelled enqueue cannot wedge it.
-            async with _pkg.arq_circuit.probe_gate() as allowed:
+            async with _pkg.arq_circuit.probe_gate_with_claim() as (allowed, probe_token):
                 if not allowed:
                     _pkg.logger.warning(
                         "ARQ circuit breaker open - falling back to sync execution",
@@ -675,7 +675,7 @@ class EventBus:
                         data,
                         _queue_name=q_name,
                     )
-                    await _pkg.arq_circuit.record_success()
+                    await _pkg.arq_circuit.record_success(probe_token)
                     _pkg.logger.debug(
                         "Event handler queued",
                         event_name=event_name,
@@ -684,7 +684,7 @@ class EventBus:
                     )
                     return (True, handler, None)
                 except Exception as e:
-                    await _pkg.arq_circuit.record_failure(e)
+                    await _pkg.arq_circuit.record_failure(e, probe_token)
                     _pkg.logger.error(
                         "Event handler queue failed",
                         event_name=event_name,
@@ -835,7 +835,7 @@ class EventBus:
         # Check circuit breaker once for the batch (K9 FIX: single-flight gate).
         # The gate releases the HALF_OPEN probe on every exit path, including
         # cancellation, so a cancelled enqueue cannot wedge it.
-        async with _pkg.arq_circuit.probe_gate() as allowed:
+        async with _pkg.arq_circuit.probe_gate_with_claim() as (allowed, probe_token):
             if not allowed:
                 _pkg.logger.warning("ARQ circuit breaker open during batch enqueue", event_name=event_name)
                 # Fallback to sync execution for all handlers — degradation
@@ -852,7 +852,7 @@ class EventBus:
                     data=data,
                     priority=priority,
                 )
-                await _pkg.arq_circuit.record_success()
+                await _pkg.arq_circuit.record_success(probe_token)
 
                 _pkg.logger.debug(
                     "Batch event handlers queued", event_name=event_name, count=len(handlers), priority=priority
@@ -860,7 +860,7 @@ class EventBus:
                 return True
 
             except Exception as e:
-                await _pkg.arq_circuit.record_failure(e)
+                await _pkg.arq_circuit.record_failure(e, probe_token)
                 _pkg.logger.error(
                     "Batch event handler queue failed",
                     event_name=event_name,

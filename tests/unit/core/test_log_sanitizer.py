@@ -428,6 +428,24 @@ class TestSanitizingProcessor:
         result = processor(None, "info", event_dict)
         assert "u***@example.com" in result["email"]
         assert "[JWT_TOKEN]" in result["jwt"]
+        assert result["password"] == "[REDACTED]"
+
+    def test_processor_masks_top_level_sensitive_keys(self) -> None:
+        """Top-level structlog kwargs are masked by key, not just by value."""
+        processor = SanitizingProcessor()
+        event_dict = {
+            "event": "auth",
+            "password": "hunter2",
+            "api_key": "abc123",
+            "authorization": "Basic dXNlcjpwYXNz",
+            "x_auth_token": "plainvalue",
+        }
+        result = processor(None, "info", event_dict)
+        assert result["password"] == "[REDACTED]"
+        assert result["api_key"] == "[REDACTED]"
+        assert result["authorization"] == "[REDACTED]"
+        assert result["x_auth_token"] == "[REDACTED]"
+        assert result["event"] == "auth"
 
     def test_respects_max_depth(self) -> None:
         """Test processor respects max_depth parameter."""

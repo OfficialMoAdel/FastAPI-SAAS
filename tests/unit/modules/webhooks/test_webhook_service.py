@@ -148,6 +148,38 @@ class TestWebhookServiceTrigger:
         mock_enqueue.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_trigger_webhooks_locks_and_filters_active_endpoints(
+        self, webhook_service, mock_webhook_endpoint, mock_db
+    ):
+        """The preflight must lock parent rows and exclude deactivated endpoints."""
+        from sqlalchemy.dialects import postgresql
+
+        from src.app.modules.webhooks.models import WebhookDelivery, WebhookDeliveryStatus
+
+        webhook_service.get_active_endpoints = AsyncMock(return_value=[mock_webhook_endpoint])
+
+        mock_delivery = MagicMock(spec=WebhookDelivery)
+        mock_delivery.id = uuid4()
+        mock_delivery.status = WebhookDeliveryStatus.PENDING
+        mock_result = MagicMock()
+        mock_result.scalars.return_value.all.return_value = [mock_delivery]
+        existence_result = MagicMock()
+        existence_result.scalars.return_value.all.return_value = [mock_webhook_endpoint.id]
+        mock_db.execute = AsyncMock(side_effect=[existence_result, mock_result])
+
+        with patch("src.app.modules.webhooks.delivery.enqueue", new_callable=AsyncMock):
+            await webhook_service.trigger_webhooks(
+                tenant_id=mock_webhook_endpoint.tenant_id,
+                event_type="user.created",
+                payload={"id": 1},
+            )
+
+        preflight = mock_db.execute.call_args_list[0].args[0]
+        compiled = str(preflight.compile(dialect=postgresql.dialect()))
+        assert "FOR UPDATE" in compiled
+        assert "webhook_endpoints.is_active" in compiled
+
+    @pytest.mark.asyncio
     async def test_trigger_webhooks_no_endpoints_returns_empty(self, webhook_service, mock_db):
         """Test triggering webhooks when no active endpoints exist."""
         # Mock get_active_endpoints to return empty

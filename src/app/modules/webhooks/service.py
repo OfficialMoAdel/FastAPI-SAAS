@@ -521,9 +521,18 @@ class WebhookService:
         # worker's delete. Inserting a delivery for an endpoint that no longer
         # exists raises a FK violation and aborts the WHOLE batch, so verify
         # the cached ids still exist before the bulk insert and drop only the
-        # stale rows.
+        # stale rows. Lock the parent rows and re-check is_active in the same
+        # transaction: a plain SELECT leaves a delete (or deactivate) window
+        # between the check and the bulk INSERT.
         endpoint_ids = [endpoint.id for endpoint in endpoints]
-        existing_stmt = select(WebhookEndpoint.id).where(WebhookEndpoint.id.in_(endpoint_ids))
+        existing_stmt = (
+            select(WebhookEndpoint.id)
+            .where(
+                WebhookEndpoint.id.in_(endpoint_ids),
+                WebhookEndpoint.is_active.is_(True),
+            )
+            .with_for_update()
+        )
         existing_result = await execute_scoped(
             existing_stmt,
             db=self.db,

@@ -145,6 +145,18 @@ async def test_measurement_reports_the_exact_delta_without_the_instrument_info()
 
 
 @pytest.mark.asyncio
+async def test_an_info_issued_by_the_operation_is_counted() -> None:
+    redis = FakeRedis()
+
+    async def operation() -> None:
+        redis.issue("info")
+
+    result = await command_count.measure_command_counts(redis, operation, name="route")
+    assert result.commands == (("info", 1),)
+    assert result.total == 1
+
+
+@pytest.mark.asyncio
 async def test_a_dirty_control_window_is_refused() -> None:
     redis = FakeRedis()
     redis.on_info = lambda call: redis.issue("get") if call == 2 else None
@@ -153,6 +165,18 @@ async def test_a_dirty_control_window_is_refused() -> None:
         return None
 
     with pytest.raises(command_count.CommandCountWindowDirty, match="not quiet"):
+        await command_count.measure_command_counts(redis, operation, name="route")
+
+
+@pytest.mark.asyncio
+async def test_another_client_info_in_a_control_window_is_refused() -> None:
+    redis = FakeRedis()
+    redis.on_info = lambda call: redis.issue("info") if call == 2 else None
+
+    async def operation() -> None:
+        return None
+
+    with pytest.raises(command_count.CommandCountWindowDirty, match="info"):
         await command_count.measure_command_counts(redis, operation, name="route")
 
 

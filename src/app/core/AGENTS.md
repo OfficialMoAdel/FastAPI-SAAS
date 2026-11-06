@@ -109,7 +109,7 @@ async with db_circuit_guard():
 - Infra-only tripping: only infrastructure errors count toward the threshold. Business-logic errors never trip the circuit.
 - HALF_OPEN probing allows one test request per recovery window.
 
-The probe slot is a lease, never left claimed. `try_acquire_probe()` returns an int lease token (or None); `release_probe(token)` / `record_success(probe_token)` / `record_failure(error, probe_token)` / `clear_probe_async(probe_token)` release only when the token is still current. A call admitted while CLOSED owns no lease and passes None. Gate on `allow_single_flight()` / `probe_gate()`, not on `is_closed` (True during virtual HALF_OPEN). Pinned by `tests/unit/core/resilience/test_probe_ownership.py` and `test_probe_lease.py`.
+The probe slot is a lease, never left claimed. `try_acquire_probe()` returns an int lease token (or None); `release_probe(token)` / `record_success(probe_token)` / `record_failure(error, probe_token)` / `clear_probe_async(probe_token)` release only when the token is still current. A call admitted while CLOSED owns no lease and passes None. Gate on `allow_single_flight()` / `probe_gate()`, not on `is_closed` (True during virtual HALF_OPEN). A caller that must distinguish "I own the HALF_OPEN probe" uses `allow_single_flight_with_claim()` or `probe_gate_with_claim()`, then passes the returned token to `record_*`/`release_probe`; token-less record calls from a straggler admitted before the transition are ignored. Pinned by `tests/unit/core/resilience/test_probe_ownership.py` and `test_probe_lease.py`.
 
 ## Cache warming
 

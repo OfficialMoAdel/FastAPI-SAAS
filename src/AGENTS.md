@@ -35,7 +35,7 @@ Key rules:
 
 - A `__main__`-guarded harness must never live on an import path a test imports.
 - Do not compute percentiles inline — `sorted(v)[int(len(v) * q)]` truncates, so p95 and p99 both return the maximum on small samples.
-- Do not measure a per-call cost through your own instrument; the meter becomes the dominant cost.
+- Do not measure a per-call cost through your own instrument; the meter becomes the dominant cost. `command_count` subtracts exactly the instrument's own `INFO` call per snapshot pair, so an `INFO` issued by the operation remains visible in the delta.
 - Do not assert a mechanism you have not executed. Run the API before describing it.
 - Do not retune a declared ceiling to fit a fresh measurement — a `Ceiling` is a specification chosen in advance.
 - Do not publish a curated report whose figures cannot be re-derived from the instrument that produced it.

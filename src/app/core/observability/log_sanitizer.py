@@ -332,9 +332,16 @@ class SanitizingProcessor:
         self._max_depth = max_depth
 
     def __call__(self, logger: Any, method_name: str, event_dict: MutableMapping[str, Any]) -> dict[str, Any]:
-        """Process log event by sanitizing all values in-place."""
-        for key, value in list(event_dict.items()):
-            event_dict[key] = LogSanitizer.sanitize_value(value, _max_depth=self._max_depth)
+        """Process log event by sanitizing keys and values in-place.
+
+        Key-aware masking matters at the top level too: structlog keyword
+        arguments such as ``password="hunter2"`` or ``api_key="abc123"`` have
+        no ``key=value`` text for the value patterns to match. Delegating to
+        ``sanitize_dict`` closes the same leak the dict API already handled.
+        """
+        sanitized = LogSanitizer.sanitize_dict(dict(event_dict), _max_depth=self._max_depth)
+        event_dict.clear()
+        event_dict.update(sanitized)
         return event_dict  # type: ignore[return-value]
 
 

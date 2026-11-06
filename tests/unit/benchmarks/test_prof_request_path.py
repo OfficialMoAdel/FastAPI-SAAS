@@ -298,27 +298,85 @@ def test_bootstrap_exists_and_is_called_before_any_app_import():
     assert bootstrap_positions[0] == min(bootstrap_positions)
 
 
+def _env_writes(statements: list[ast.stmt]) -> dict[str, str]:
+    """Literal ``os.environ["KEY"] = "value"`` writes under ``statements``."""
+    written: dict[str, str] = {}
+    for statement in statements:
+        for node in ast.walk(statement):
+            if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Constant):
+                continue
+            target = node.targets[0]
+            if not isinstance(target, ast.Subscript) or not isinstance(target.value, ast.Attribute):
+                continue
+            if target.value.attr != "environ" or not isinstance(target.slice, ast.Constant):
+                continue
+            written[str(target.slice.value)] = str(node.value.value)
+    return written
+
+
 def test_bootstrap_relaxes_exactly_the_declared_environment():
-    """The list above must be the WHOLE list, or the manifest under-labels a run.
+    """The relaxed branch writes only declared overrides; production writes only auto-ban.
 
     Walked structurally rather than by regex over source text, because a
     substring rule would also match the RELAXED_ENV constant's own literals.
     """
     bootstrap = _function("bootstrap")
-    written: dict[str, str] = {}
-    for node in ast.walk(bootstrap):
-        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Constant):
-            continue
-        target = node.targets[0]
-        if not isinstance(target, ast.Subscript) or not isinstance(target.value, ast.Attribute):
-            continue
-        if target.value.attr != "environ" or not isinstance(target.slice, ast.Constant):
-            continue
-        written[str(target.slice.value)] = str(node.value.value)
-    for name, value in written.items():
-        assert name in RELAXED_ENV or name in {"ENVIRONMENT"}, f"bootstrap writes undeclared {name}={value}"
+    relaxed_if = next(
+        node
+        for node in bootstrap.body
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "relaxed"
+    )
+    relaxed_writes = _env_writes(relaxed_if.body)
+    production_writes = _env_writes(relaxed_if.orelse)
+
+    for name, value in relaxed_writes.items():
+        assert name in RELAXED_ENV or name in mod.BENCHMARK_LIMIT_ENV_KEYS, (
+            f"relaxed bootstrap writes undeclared {name}={value}"
+        )
     for name, value in RELAXED_ENV.items():
-        assert written.get(name) == value, f"expected {name}={value}, found {written.get(name)!r}"
+        if name in {"QUERY_PROFILER_ENABLED", "LOG_LEVEL"}:
+            continue
+        assert relaxed_writes.get(name) == value, f"expected {name}={value}, found {relaxed_writes.get(name)!r}"
+
+    relaxed_source = ast.unparse(ast.Module(body=relaxed_if.body, type_ignores=[]))
+    for key in mod.BENCHMARK_LIMIT_ENV_KEYS:
+        assert key in relaxed_writes or key in relaxed_source, f"relaxed bootstrap omits {key}"
+
+    assert production_writes == {"AUTO_BAN_ENABLED": "true"}, (
+        "production bootstrap must not write any benchmark-only limit override"
+    )
+
+    top_level_writes = _env_writes([node for node in bootstrap.body if node is not relaxed_if])
+    assert top_level_writes == {"QUERY_PROFILER_ENABLED": "true", "LOG_LEVEL": "WARNING"}
+
+
+def test_production_bootstrap_clears_inherited_limit_overrides_before_dotenv():
+    """A stale relaxed shell/CI value must not survive a ``--production`` run."""
+    bootstrap = _function("bootstrap")
+    pop_loop = next(
+        node
+        for node in ast.walk(bootstrap)
+        if isinstance(node, ast.For) and isinstance(node.iter, ast.Name) and node.iter.id == "BENCHMARK_LIMIT_ENV_KEYS"
+    )
+    assert any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "pop"
+        for node in ast.walk(pop_loop)
+    ), "the BENCHMARK_LIMIT_ENV_KEYS loop does not call os.environ.pop"
+
+    pop_lines = [
+        node.lineno
+        for node in ast.walk(pop_loop)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "pop"
+    ]
+    dotenv_lines = [
+        node.lineno
+        for node in ast.walk(bootstrap)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "load_dotenv"
+    ]
+    assert pop_lines and dotenv_lines
+    assert max(pop_lines) < min(dotenv_lines), "limit overrides must be cleared before load_dotenv"
 
 
 def test_bootstrap_budgets_cover_every_declared_leg():

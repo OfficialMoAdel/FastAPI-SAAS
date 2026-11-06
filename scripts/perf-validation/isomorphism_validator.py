@@ -907,9 +907,9 @@ C3_ALLOWED_HANDLER_SESSION_CALLS: frozenset[str] = frozenset({"rollback"})
 # The gate is strict: if select_schema contains nested structures AND the caller doesn't pass
 # eager_loads, the AST analyzer fails. Exceptions require justification via P4_1_EXEMPT_MODULES.
 #
-# Note: Currently no modules directly call BaseService.get_multi() with eager_loads - they use
-# custom CRUD methods instead. This gate ensures that IF any module uses BaseService.get_multi()
-# with eager loading in the future, it must pass the eager_loads parameter.
+# Note: Currently no module directly calls BaseService.get_multi() - they use custom CRUD
+# methods instead. This gate ensures that IF any module uses BaseService.get_multi() in the
+# future, it must pass a statically non-empty eager_loads parameter or be exempted explicitly.
 P4_1_EAGER_LOAD_REQUIREMENTS: dict[str, set[str]] = {
     # Module -> required_relationships (for future reference when used)
 }
@@ -924,6 +924,142 @@ P4_1_EXEMPT_MODULES: set[str] = {
     # Users module uses custom CRUD.get_user_with_tier_eager instead of BaseService
     "src/app/modules/users/service.py",
 }
+
+
+def _ast_ref_name(node: ast.expr) -> str | None:
+    """Return the terminal name of a class-base expression, unwrapping generics."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Subscript):
+        return _ast_ref_name(node.value)
+    return None
+
+
+def _base_service_class_names(tree: ast.AST) -> set[str]:
+    """Names of classes in ``tree`` that derive from BaseService (any depth)."""
+    aliases = {"BaseService"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for imported in node.names:
+                if imported.name == "BaseService":
+                    aliases.add(imported.asname or imported.name)
+
+    classes = [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]
+    service_classes: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for cls in classes:
+            if cls.name in service_classes:
+                continue
+            for base in cls.bases:
+                base_name = _ast_ref_name(base)
+                if base_name in aliases or base_name in service_classes:
+                    service_classes.add(cls.name)
+                    changed = True
+                    break
+    return service_classes
+
+
+def _enclosing_class(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> ast.ClassDef | None:
+    while node in parents:
+        node = parents[node]
+        if isinstance(node, ast.ClassDef):
+            return node
+    return None
+
+
+def _eager_load_names(keyword: ast.keyword) -> set[str] | None:
+    """Statically resolved relationship names, or None when not a literal list.
+
+    An empty set means the value is statically known to contain nothing
+    (``None`` or ``[]``). ``None`` means the expression cannot be resolved
+    statically and needs a configured-requirements check.
+    """
+    value = keyword.value
+    if isinstance(value, ast.Constant) and value.value is None:
+        return set()
+    if isinstance(value, ast.List | ast.Tuple):
+        names: set[str] = set()
+        for element in value.elts:
+            if isinstance(element, ast.Constant) and isinstance(element.value, str):
+                names.add(element.value)
+            else:
+                return None
+        return names
+    return None
+
+
+def _find_eager_load_violations(
+    tree: ast.AST,
+    rel_path: str,
+    requirements: dict[str, set[str]] | None = None,
+    exempt_modules: set[str] | None = None,
+) -> list[tuple[int, str]]:
+    """Find BaseService.get_multi calls with missing or statically empty eager_loads.
+
+    Only calls through ``self`` or ``super()`` inside a BaseService subclass
+    count. Calls on a CRUD object (``self.crud.get_multi``, ``crud.get_multi``)
+    belong to FastCRUD/tenant CRUD and are out of scope.
+    """
+    requirements = requirements or {}
+    exempt_modules = exempt_modules or set()
+    if rel_path in exempt_modules:
+        return []
+
+    required = requirements.get(rel_path, set())
+    service_classes = _base_service_class_names(tree)
+
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+
+    violations: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr != "get_multi":
+            continue
+
+        owner = _enclosing_class(node, parents)
+        if owner is None or owner.name not in service_classes:
+            continue
+
+        receiver = node.func.value
+        is_self_call = isinstance(receiver, ast.Name) and receiver.id == "self"
+        is_super_call = (
+            isinstance(receiver, ast.Call)
+            and isinstance(receiver.func, ast.Name)
+            and receiver.func.id == "super"
+        )
+        if not (is_self_call or is_super_call):
+            continue
+
+        eager_keyword = next((kw for kw in node.keywords if kw.arg == "eager_loads"), None)
+        if eager_keyword is None:
+            violations.append((node.lineno, f"{owner.name}.get_multi: missing eager_loads"))
+            continue
+
+        names = _eager_load_names(eager_keyword)
+        if names is not None and not names:
+            violations.append((node.lineno, f"{owner.name}.get_multi: eager_loads is empty/None"))
+            continue
+        if required:
+            if names is None:
+                violations.append(
+                    (node.lineno, f"{owner.name}.get_multi: eager_loads is not statically verifiable")
+                )
+                continue
+            missing = sorted(required - names)
+            if missing:
+                violations.append(
+                    (node.lineno, f"{owner.name}.get_multi: missing eager_loads for {missing}")
+                )
+
+    return violations
 
 
 def _c3_depends_on_db(node: ast.AST) -> bool:
@@ -1298,8 +1434,9 @@ async def test_p4_1_eager_load_requirement() -> bool:
       2) Be in P4_1_EXEMPT_MODULES with justification
     - New usages fail until analyzed and classified
 
-    Note: Currently the codebase prefers custom CRUD methods over BaseService.get_multi()
-    with eager loading, so this gate is primarily preventative documentation.
+    Note: Currently the codebase prefers custom CRUD methods over BaseService.get_multi().
+    This is a real gate: any new BaseService.get_multi() call without a statically
+    non-empty eager_loads parameter fails until it is fixed or explicitly exempted.
     """
     # Check configuration validity
     if not isinstance(P4_1_EAGER_LOAD_REQUIREMENTS, dict):
@@ -1308,6 +1445,12 @@ async def test_p4_1_eager_load_requirement() -> bool:
     if not isinstance(P4_1_EXEMPT_MODULES, set | list):
         logger.error("p4_1_exempt_not_collection")
         return False
+    for requirement_path, relationships in P4_1_EAGER_LOAD_REQUIREMENTS.items():
+        if not isinstance(requirement_path, str) or not all(
+            isinstance(name, str) for name in relationships
+        ):
+            logger.error("p4_1_requirements_invalid", path=str(requirement_path))
+            return False
 
     # Validate all exempt paths exist as files or are clearly named exceptions
     for exempt_path in P4_1_EXEMPT_MODULES:
@@ -1317,9 +1460,9 @@ async def test_p4_1_eager_load_requirement() -> bool:
             # Log but don't fail - these may be conceptual exemptions
             logger.debug("p4_1_exempt_no_file", path=exempt_path)
 
-    # Scan current codebase for BaseService.get_multi() usage patterns
-    scanned_files: list[str] = []
-    suspicious_patterns: list[str] = []
+    files_scanned = 0
+    files_with_get_multi = 0
+    violations: list[str] = []
 
     for py_file in sorted((REPO_ROOT / "src").rglob("*.py")):
         if "__pycache__" in py_file.parts or ".mypy_cache" in py_file.parts:
@@ -1337,33 +1480,36 @@ async def test_p4_1_eager_load_requirement() -> bool:
         except SyntaxError:
             continue
 
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                if node.func.attr == "get_multi":
-                    scanned_files.append(rel_path)
+        files_scanned += 1
+        if any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get_multi"
+            for node in ast.walk(tree)
+        ):
+            files_with_get_multi += 1
 
-                    # Check if this call has eager_loads parameter
-                    has_eager_loads = any(
-                        k.arg == "eager_loads"
-                        for k in node.keywords
-                    )
-
-                    if not has_eager_loads:
-                        # No eager_loads - check if file is exempt or uses custom approach
-                        is_exempt = rel_path in P4_1_EXEMPT_MODULES
-                        if not is_exempt:
-                            # Could be intentional (simple schemas) or oversight
-                            # Log for review but don't fail - needs human judgment
-                            suspicious_patterns.append(rel_path)
+        violations.extend(
+            f"{rel_path}:{line}: {reason}"
+            for line, reason in _find_eager_load_violations(
+                tree,
+                rel_path,
+                requirements=P4_1_EAGER_LOAD_REQUIREMENTS,
+                exempt_modules=P4_1_EXEMPT_MODULES,
+            )
+        )
 
     logger.info(
         "p4_1_scan_complete",
-        scanned_files=len(scanned_files),
-        suspicious=len(suspicious_patterns),
+        files_scanned=files_scanned,
+        files_with_get_multi=files_with_get_multi,
+        violations=len(violations),
         exempt_count=len(P4_1_EXEMPT_MODULES),
     )
 
-    # Don't fail - this is preventative validation with human judgment needed
+    if violations:
+        logger.error("p4_1_eager_load_violations", count=len(violations), violations=violations)
+        return False
     return True
 
 

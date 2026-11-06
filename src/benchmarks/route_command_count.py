@@ -4,8 +4,9 @@ This is the route-scoped user of :mod:`src.benchmarks.command_count`. It logs in
 with the repository's existing e2e fixture, warms the route, then measures ONE
 authenticated request. The measurement is the server's own ``INFO commandstats``
 delta, not a client-side estimate, so Lua-internal commands are included and the
-number is a SERVER command count. Use the per-command output to show which wire
-round trips the route actually pays for.
+number is a SERVER command count. The per-command output names the server-side
+commands the route causes (including commands executed inside Lua); it is not a
+count of client wire round trips.
 
 ``INFO commandstats`` is server-wide. The measurement therefore refuses a dirty
 control window; run it against a dedicated Redis instance, or stop other traffic

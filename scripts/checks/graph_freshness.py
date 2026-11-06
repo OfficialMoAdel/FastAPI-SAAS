@@ -8,10 +8,11 @@ reader trusts it.
 This gate compares every code node in the graph against the current tree:
 
 * the claimed source file must still exist;
-* the claimed line must be inside the file (empty files are allowed to claim
-  ``L1``, which is how graphify represents the module itself);
+* the claimed line or range must be inside the file (empty files are allowed
+  to claim ``L1``, which is how graphify represents the module itself);
 * a label ending in ``()`` must still resolve to a function, method, or class
-  name in that file.
+  whose definition covers the claimed location - not merely another symbol
+  with the same name elsewhere in the module.
 
 It is intentionally structural rather than semantic: it does not re-run the
 extractor and it does not require an LLM. Re-run the extractor when this gate
@@ -65,17 +66,18 @@ class Offense:
         return f"  {location}:{self.location}: {self.label}  ({self.reason})"
 
 
-def _symbols(tree: ast.AST) -> set[str]:
-    """Every function, method, and class name defined in ``tree``."""
-    return {
-        node.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
-    }
+def _symbols(tree: ast.AST) -> dict[str, list[tuple[int, int]]]:
+    """Map every function, method, and class name to its definition ranges."""
+    symbols: dict[str, list[tuple[int, int]]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            end = getattr(node, "end_lineno", node.lineno)
+            symbols.setdefault(node.name, []).append((node.lineno, end))
+    return symbols
 
 
-def _source_index(path: Path) -> tuple[list[str], set[str] | None]:
-    """Return the file's lines and its defined symbols, if it parses."""
+def _source_index(path: Path) -> tuple[list[str], dict[str, list[tuple[int, int]]] | None]:
+    """Return the file's lines and its defined symbol ranges, if it parses."""
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
     if path.suffix != ".py":
@@ -93,7 +95,7 @@ def check_graph(root: Path, graph_path: Path) -> list[Offense]:
     if not isinstance(nodes, list):
         return []
 
-    index: dict[str, tuple[list[str], set[str] | None] | None] = {}
+    index: dict[str, tuple[list[str], dict[str, list[tuple[int, int]]] | None] | None] = {}
     offenses: list[Offense] = []
 
     for node in nodes:
@@ -124,13 +126,35 @@ def check_graph(root: Path, graph_path: Path) -> list[Offense]:
 
         lines, symbols = entry
         start = int(match.group(1))
-        if start > max(1, len(lines)):
+        end = int(match.group(2)) if match.group(2) is not None else start
+
+        if start < 1:
             offenses.append(
                 Offense(
                     source_file,
                     str(node.get("label", "")),
                     location,
-                    f"line {start} is beyond the file's {len(lines)} lines",
+                    f"line {start} is not a valid source location",
+                )
+            )
+            continue
+        if end < start:
+            offenses.append(
+                Offense(
+                    source_file,
+                    str(node.get("label", "")),
+                    location,
+                    f"range end {end} precedes range start {start}",
+                )
+            )
+            continue
+        if end > max(1, len(lines)):
+            offenses.append(
+                Offense(
+                    source_file,
+                    str(node.get("label", "")),
+                    location,
+                    f"range end {end} is beyond the file's {len(lines)} lines",
                 )
             )
             continue
@@ -140,13 +164,31 @@ def check_graph(root: Path, graph_path: Path) -> list[Offense]:
             continue
 
         symbol = label[:-2].lstrip(".").rsplit(".", 1)[-1]
-        if symbol and symbol not in symbols:
+        if not symbol:
+            continue
+        definitions = symbols.get(symbol)
+        if definitions is None:
             offenses.append(
                 Offense(
                     source_file,
                     label,
                     location,
                     f"symbol '{symbol}' no longer exists in the file",
+                )
+            )
+            continue
+
+        if start == end:
+            covers = any(definition_start == start for definition_start, _ in definitions)
+        else:
+            covers = any(start <= definition_start <= end for definition_start, _ in definitions)
+        if not covers:
+            offenses.append(
+                Offense(
+                    source_file,
+                    label,
+                    location,
+                    f"symbol '{symbol}' is not defined at {location}",
                 )
             )
 

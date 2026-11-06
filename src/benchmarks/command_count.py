@@ -38,8 +38,25 @@ class CommandCountWindowDirty(CommandCountMeasurementError):
 
 
 def _delta(before: dict[str, int], after: dict[str, int]) -> dict[str, int]:
+    """Return a snapshot-pair delta with exactly one instrument INFO removed.
+
+    The second snapshot counts the ``INFO commandstats`` call that produced it;
+    the first snapshot's call is already present in both counters. Subtracting
+    one - rather than dropping every ``info`` entry - keeps an ``INFO`` issued
+    by the measured operation (or by another client) visible to the ceiling.
+    """
     delta = census.commandstats_delta(before, after)
-    delta.pop(INSTRUMENT_COMMAND, None)
+    info_calls = delta.get(INSTRUMENT_COMMAND, 0)
+    if info_calls < 1:
+        raise CommandCountMeasurementError(
+            "snapshot pair did not advance the instrument's INFO counter; "
+            "commandstats may have been reset between snapshots"
+        )
+    remaining = info_calls - 1
+    if remaining:
+        delta[INSTRUMENT_COMMAND] = remaining
+    else:
+        delta.pop(INSTRUMENT_COMMAND, None)
     return delta
 
 

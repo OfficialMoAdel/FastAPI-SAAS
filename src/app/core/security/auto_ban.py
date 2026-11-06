@@ -671,6 +671,13 @@ async def check_ban_blacklist_and_rate_limit(
     # ADR-0015 idempotency guard (see the sibling `ban_and_gcra_check`).
     nonce = _new_request_nonce()
 
+    allowed, probe_token = await token_cache_circuit.allow_single_flight_with_claim()
+    if not allowed:
+        seq_verdict = await is_token_blacklisted(token, jti=jti)
+        sel_key, sel_limit, sel_period = _selected(seq_verdict)
+        ban_info, rl, _aggregate = await check_ban_and_rate_limit(client_ip, sel_key, sel_limit, sel_period)
+        return seq_verdict, sel_limit, sel_period, sel_key, ban_info, rl
+
     try:
         result = await get_lua_manager().execute(
             redis_client,
@@ -707,7 +714,42 @@ async def check_ban_blacklist_and_rate_limit(
             replay_ban, replay_rl, _agg = await _duplicate_replay_result(redis_client, client_ip, ban_key)
             return seq_verdict, sel_limit, sel_period, sel_key, replay_ban, replay_rl
         raw_bl, is_allowed, remaining, retry_after_ms, is_banned, ban_reason, ban_ttl = result
+
+        merged_verdict = bool(int(raw_bl))
+        is_b = int(is_banned) == 1
+        ban_info = BanInfo(
+            is_banned=is_b,
+            reason=(ban_reason.decode() if isinstance(ban_reason, bytes) else str(ban_reason or "")) if is_b else None,
+            expires_at=(time.time() + int(ban_ttl)) if is_b and int(ban_ttl) > 0 else None,
+        )
+        if not is_b:
+            _ban_negative_cache[_ban_cache_key(client_ip)] = True
+        sel_key, sel_limit, sel_period = _selected(merged_verdict)
+        is_limited = int(is_allowed) == 0
+        import math
+
+        outcome = (
+            merged_verdict,
+            sel_limit,
+            sel_period,
+            sel_key,
+            ban_info,
+            (
+                is_limited,
+                int(float(remaining)),
+                int(math.ceil(float(retry_after_ms) / 1000.0)) if is_limited else 0,
+                False,  # the merged Lua enforces GCRA — the configured engine
+            ),
+        )
+        await token_cache_circuit.record_success(probe_token)
+        return outcome
     except Exception as e:
+        await token_cache_circuit.record_failure(e, probe_token)
+        # Release before the fallback: the sequential blacklist check may need
+        # to claim its own HALF_OPEN probe.
+        if probe_token is not None:
+            token_cache_circuit.release_probe(probe_token)
+            probe_token = None
         logger.warning("Combined ban+blacklist+GCRA check failed, falling back to sequential", error=str(e))
         # ADR-0015: consume at most ONCE per request (see the sibling
         # `ban_and_gcra_check` handler for the full reasoning). A claimed
@@ -736,27 +778,9 @@ async def check_ban_blacklist_and_rate_limit(
             sel_key, sel_limit, sel_period
         )
         return seq_verdict, sel_limit, sel_period, sel_key, ban_info, (is_limited, remaining, retry_after, degraded)
-
-    await token_cache_circuit.record_success()
-    merged_verdict = bool(int(raw_bl))
-    is_b = int(is_banned) == 1
-    ban_info = BanInfo(
-        is_banned=is_b,
-        reason=(ban_reason.decode() if isinstance(ban_reason, bytes) else str(ban_reason or "")) if is_b else None,
-        expires_at=(time.time() + int(ban_ttl)) if is_b and int(ban_ttl) > 0 else None,
-    )
-    if not is_b:
-        _ban_negative_cache[_ban_cache_key(client_ip)] = True
-    sel_key, sel_limit, sel_period = _selected(merged_verdict)
-    is_limited = int(is_allowed) == 0
-    import math
-
-    return merged_verdict, sel_limit, sel_period, sel_key, ban_info, (
-        is_limited,
-        int(float(remaining)),
-        int(math.ceil(float(retry_after_ms) / 1000.0)) if is_limited else 0,
-        False,  # the merged Lua enforces GCRA — the configured engine
-    )
+    finally:
+        if probe_token is not None:
+            token_cache_circuit.release_probe(probe_token)
 
 
 async def ban_ip(

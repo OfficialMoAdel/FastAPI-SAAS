@@ -169,7 +169,12 @@ async def is_token_blacklisted(token: str, jti: str | None = None) -> bool | Non
     # must use the same key here to get a cache hit.
     blacklist_member = _extract_blacklist_member(token, jti)
 
+    probe_token: int | None = None
     try:
+        allowed, probe_token = await token_cache_circuit.allow_single_flight_with_claim()
+        if not allowed:
+            return await _is_token_blacklisted_fallback(token, jti)
+
         # P0-3: atomic Lua check via the shared manager (EVALSHA + NOSCRIPT fallback)
         script_sha = await _ensure_script_loaded()
         if script_sha is None:
@@ -189,16 +194,19 @@ async def is_token_blacklisted(token: str, jti: str | None = None) -> bool | Non
                 str(settings.r1_unified.TOKEN_NEGATIVE_CACHE_TTL),
             ],
         )
-        await token_cache_circuit.record_success()
+        await token_cache_circuit.record_success(probe_token)
         return bool(int(result))
 
     except Exception as e:
-        await token_cache_circuit.record_failure(e)
+        await token_cache_circuit.record_failure(e, probe_token)
         logger.warning("Redis blacklist check failed", error=e)
         # SECURITY FIX: Fail closed if configured
         if settings.auth.TOKEN_CACHE_FAILURE_MODE == "fail_closed":
             return True
         return None  # Fail open - let DB check handle it
+    finally:
+        if probe_token is not None:
+            token_cache_circuit.release_probe(probe_token)
 
 
 async def _validate_blacklist_and_version_result(
@@ -262,7 +270,12 @@ async def check_refresh_preflight(
     negative_key = f"{NEGATIVE_CACHE_KEY}{_token_cache_key('', jti)}"
     now = int(time.time())
 
+    probe_token: int | None = None
     try:
+        allowed, probe_token = await token_cache_circuit.allow_single_flight_with_claim()
+        if not allowed:
+            return None
+
         result = await get_lua_manager().execute(
             redis_client,
             "refresh_preflight_check",
@@ -277,11 +290,14 @@ async def check_refresh_preflight(
         if validated is None:
             return None
         blacklisted, version_value, marker = cast(tuple[bool, str | None, str | None], validated)
-        await token_cache_circuit.record_success()
+        await token_cache_circuit.record_success(probe_token)
         return blacklisted, version_value, marker
     except Exception as e:
         logger.debug("Redis refresh preflight unavailable", error=e)
         return None
+    finally:
+        if probe_token is not None:
+            token_cache_circuit.release_probe(probe_token)
 
 
 async def check_blacklist_and_token_version(
@@ -303,7 +319,12 @@ async def check_blacklist_and_token_version(
     negative_key = f"{NEGATIVE_CACHE_KEY}{_token_cache_key(token, jti)}"
     now = int(time.time())
 
+    probe_token: int | None = None
     try:
+        allowed, probe_token = await token_cache_circuit.allow_single_flight_with_claim()
+        if not allowed:
+            return None
+
         result = await get_lua_manager().execute(
             redis_client,
             "token_blacklist_and_version_check",
@@ -318,11 +339,14 @@ async def check_blacklist_and_token_version(
         if validated is None:
             return None
         blacklisted, version_value = cast(tuple[bool, str | None], validated)
-        await token_cache_circuit.record_success()
+        await token_cache_circuit.record_success(probe_token)
         return blacklisted, version_value
     except Exception as e:
         logger.debug("Redis blacklist/version check unavailable", error=e)
         return None
+    finally:
+        if probe_token is not None:
+            token_cache_circuit.release_probe(probe_token)
 
 
 async def _is_token_blacklisted_fallback(token: str, jti: str | None = None) -> bool | None:

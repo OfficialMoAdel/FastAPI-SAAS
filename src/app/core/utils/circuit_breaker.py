@@ -115,8 +115,10 @@ class CircuitBreaker:
         ``probe_token`` is the lease returned by :meth:`try_acquire_probe`.
         Pass it when this call owns the HALF_OPEN probe so the lease is
         released on success. Omit it (or pass ``None``) when the call was
-        admitted while CLOSED: it holds no lease, and releasing one it does
-        not own would admit a second probe against a recovering dependency.
+        admitted while CLOSED: it holds no lease. A success from a caller that
+        does not own the probe MUST NOT advance HALF_OPEN recovery — it may be
+        a straggler admitted before the circuit opened, and counting it would
+        close the circuit while the real probe is still in flight.
 
         P0-4 fast path: a healthy CLOSED breaker with zero failures and no
         probe in flight is a locked-body no-op (the body only clears
@@ -130,15 +132,19 @@ class CircuitBreaker:
         from src.app.core.monitoring.r1_unified_metrics import record_circuit_breaker_transition
 
         async with self._get_lock():
+            # Capture ownership before the release invalidates the lease.
+            owns_probe = self._owns_probe(probe_token)
+            previous_state = self.state
+
             # Release the lease ONLY when this call owns it (see `_probe_token`).
             self._release_probe_if_owned(probe_token)
 
-            # Capture the state once, BEFORE the probe release above, so a
-            # recovery-window boundary cannot be crossed between two reads of
-            # the computed `state` property.
-            previous_state = self.state
-
             if previous_state == CircuitState.HALF_OPEN:
+                if not owns_probe:
+                    # A CLOSED-admitted call (or a stale probe holder) finished
+                    # while another caller owns recovery. Ignore its success:
+                    # only the live probe may advance the HALF_OPEN counters.
+                    return
                 self._success_count += 1
                 if self._success_count >= self.success_threshold:
                     self._close()
@@ -178,12 +184,20 @@ class CircuitBreaker:
         from src.app.core.monitoring.r1_unified_metrics import record_circuit_breaker_transition
 
         async with self._get_lock():
+            # Capture ownership before the release invalidates the lease.
+            owns_probe = self._owns_probe(probe_token)
             previous_state = self.state
 
             self._release_probe_if_owned(probe_token)
-            self._failure_count += 1
 
             if previous_state == CircuitState.HALF_OPEN:
+                if not owns_probe:
+                    # A CLOSED-admitted call (or a stale probe holder) failed
+                    # while another caller owns recovery. It must not reopen
+                    # the circuit or extend the recovery window: the live probe
+                    # decides the outcome.
+                    return
+                self._failure_count += 1
                 # The probe failed: reopen and start a fresh recovery window.
                 self._open()
                 logger.warning(
@@ -196,22 +210,25 @@ class CircuitBreaker:
                     record_circuit_breaker_transition("open")
             elif previous_state == CircuitState.OPEN:
                 # A straggler from a call admitted before the circuit opened.
-                # It is already failing closed, and `_last_failure_time` is
-                # left untouched on purpose: refreshing it here extended OPEN
-                # by up to one recovery_timeout per in-flight call, so under
-                # load the breaker could never reach its recovery window.
+                # It is already failing closed, and neither the failure count
+                # nor `_last_failure_time` changes: refreshing the timestamp
+                # here extended OPEN by up to one recovery_timeout per
+                # in-flight call, so under load the breaker could never reach
+                # its recovery window.
                 return
-            elif self._failure_count >= self.failure_threshold:
-                self._open()
-                logger.warning(
-                    "circuit_breaker_opened",
-                    breaker=self.name,
-                    failure_threshold=self.failure_threshold,
-                    error=str(error),
-                )
-                # Record state transition for monitoring
-                if settings.r1_unified.CIRCUIT_BREAKER_USE_DOUBLE_CHECK:
-                    record_circuit_breaker_transition("open")
+            else:
+                self._failure_count += 1
+                if self._failure_count >= self.failure_threshold:
+                    self._open()
+                    logger.warning(
+                        "circuit_breaker_opened",
+                        breaker=self.name,
+                        failure_threshold=self.failure_threshold,
+                        error=str(error),
+                    )
+                    # Record state transition for monitoring
+                    if settings.r1_unified.CIRCUIT_BREAKER_USE_DOUBLE_CHECK:
+                        record_circuit_breaker_transition("open")
 
     def _open(self) -> None:
         """Open the circuit (start rejecting requests)."""
@@ -275,7 +292,15 @@ class CircuitBreaker:
         return self._probe_token
 
     async def _admit(self) -> tuple[bool, int | None]:
-        """Admit one call and report the probe lease it claimed (or ``None``)."""
+        """Admit one call and report the probe lease it claimed (or ``None``).
+
+        The CLOSED fast path avoids taking the lock on the hottest call sites
+        (every token-cache and webhook delivery). A call admitted here owns no
+        lease; if the breaker flips to HALF_OPEN while it is in flight, its
+        ``record_*`` call is correctly treated as a non-owner.
+        """
+        if self._state is CircuitState.CLOSED:
+            return True, None
         async with self._get_lock():
             state = self.state
             if state == CircuitState.CLOSED:
@@ -319,6 +344,29 @@ class CircuitBreaker:
         return await self._admit()
 
     @asynccontextmanager
+    async def probe_gate_with_claim(self) -> AsyncIterator[tuple[bool, int | None]]:
+        """Gate one call and expose the probe lease this call owns.
+
+        Same admission semantics as :meth:`probe_gate`, but yields
+        ``(allowed, probe_token)`` so callers can pass the lease to
+        :meth:`record_success` / :meth:`record_failure`. Without that token a
+        success or failure is treated as a non-owner and cannot drive
+        HALF_OPEN recovery.
+
+        The HALF_OPEN probe slot is released on EVERY exit path — success,
+        failure, or cancellation.
+        """
+        allowed, probe_token = await self.allow_single_flight_with_claim()
+        if not allowed:
+            yield False, None
+            return
+        try:
+            yield True, probe_token
+        finally:
+            if probe_token is not None:
+                self.release_probe(probe_token)
+
+    @asynccontextmanager
     async def probe_gate(self) -> AsyncIterator[bool]:
         """Gate one call on the breaker, releasing the probe slot on every exit.
 
@@ -337,18 +385,15 @@ class CircuitBreaker:
         HALF_OPEN while that call is in flight, an unconditional release
         would clear the claim of the caller that really owns the probe.
 
-        Yields:
-            True when the call may proceed.
+        This form does not expose the lease. Callers that need to record the
+        probe outcome must use :meth:`probe_gate_with_claim`.
         """
-        allowed, probe_token = await self.allow_single_flight_with_claim()
-        if not allowed:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            if probe_token is not None:
-                self.release_probe(probe_token)
+        async with self.probe_gate_with_claim() as (allowed, _):
+            yield allowed
+
+    def _owns_probe(self, probe_token: int | None) -> bool:
+        """Whether ``probe_token`` is the live HALF_OPEN lease."""
+        return probe_token is not None and self._probe_in_progress and probe_token == self._probe_token
 
     def _release_probe_if_owned(self, probe_token: int | None) -> None:
         """Drop the lease only when ``probe_token`` is the current one.

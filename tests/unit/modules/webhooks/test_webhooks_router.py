@@ -372,6 +372,7 @@ async def test_get_signing_secret(mock_service_cls, mock_db, mock_tenant, mock_u
     assert result.signing_secret.startswith("whsec_")
     assert "…" in result.signing_secret
     assert result.endpoint_created_at is not None
+    assert result.created_at == result.endpoint_created_at
 
 
 @pytest.mark.asyncio

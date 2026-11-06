@@ -90,6 +90,17 @@ SECURITY_BUDGET_KEYS: tuple[str, ...] = (
     "ai_chat",
 )
 
+#: Benchmark-only limit overrides. A relaxed run writes these; a production run
+#: must clear any inherited value BEFORE ``load_dotenv`` so a shell/CI value
+#: from a prior relaxed run cannot survive when ``src/.env`` omits the key.
+BENCHMARK_LIMIT_ENV_KEYS: tuple[str, ...] = (
+    "SECURITY_BUDGETS",
+    "TIER_RATE_LIMITS",
+    "DEFAULT_AUTHENTICATED_LIMIT",
+    "DEFAULT_ANONYMOUS_LIMIT",
+    "ANONYMOUS_IP_AGGREGATE_LIMIT",
+)
+
 
 def bootstrap(*, relaxed: bool = True) -> None:
     """Put the process where the profiler needs it.
@@ -104,6 +115,11 @@ def bootstrap(*, relaxed: bool = True) -> None:
     finish the run.
     """
     os.chdir(ROOT)
+    # Clear inherited benchmark overrides before loading the dotenv file. If
+    # ``src/.env`` omits a key, the inherited shell/CI value would otherwise
+    # remain active even though this run is labelled ``relaxed: false``.
+    for key in BENCHMARK_LIMIT_ENV_KEYS:
+        os.environ.pop(key, None)
     load_dotenv(ROOT / "src" / ".env", override=True)
     os.environ.setdefault("ENVIRONMENT", "local")
 
@@ -124,7 +140,9 @@ def bootstrap(*, relaxed: bool = True) -> None:
         os.environ["ANONYMOUS_IP_AGGREGATE_LIMIT"] = "[1000000, 3600]"
     else:
         # Explicit, so a stale shell/CI value cannot silently keep the legacy
-        # split-path limiter this run is meant to avoid.
+        # split-path limiter this run is meant to avoid. The limit overrides
+        # were cleared above, so the values now come from src/.env or the
+        # settings defaults, never from a prior relaxed run.
         os.environ["AUTO_BAN_ENABLED"] = "true"
 
 

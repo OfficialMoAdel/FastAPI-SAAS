@@ -442,7 +442,7 @@ async def deliver(db: AsyncSession, delivery_id: UUID, endpoint: WebhookEndpoint
 
             if 200 <= response.status_code < 300:  # HTTP success range
                 # Success - record with circuit breaker
-                await breaker.record_success()
+                await breaker.record_success(probe_claimed)
                 delivery.status = WebhookDeliveryStatus.DELIVERED
                 delivery.delivered_at = datetime.now(UTC)
                 delivery.error_message = None
@@ -453,7 +453,7 @@ async def deliver(db: AsyncSession, delivery_id: UUID, endpoint: WebhookEndpoint
                 )
             else:
                 # HTTP error - record failure and retry if attempts remain
-                await breaker.record_failure(Exception(f"HTTP {response.status_code}"))
+                await breaker.record_failure(Exception(f"HTTP {response.status_code}"), probe_claimed)
                 delivery.error_message = f"HTTP {response.status_code}"
 
                 # SECURITY FIX: Do not retry non-transient 4xx errors (e.g. 400, 422)
@@ -480,7 +480,7 @@ async def deliver(db: AsyncSession, delivery_id: UUID, endpoint: WebhookEndpoint
         elif http_error is not None:
             # Network/timeout error - record failure and retry
             logger.error("Webhook delivery failed", delivery_id=delivery_id, http_error=http_error)
-            await breaker.record_failure(http_error)
+            await breaker.record_failure(http_error, probe_claimed)
             delivery.attempt_count += 1
             delivery.response_body = str(http_error)[:1000]
             delivery.error_message = str(http_error)[:1000]

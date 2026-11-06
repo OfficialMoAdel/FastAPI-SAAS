@@ -31,15 +31,19 @@ from src.app.core.events import EventBus, EventPriority
 
 
 @asynccontextmanager
-async def _refusing_gate() -> AsyncIterator[bool]:
-    """Stand-in for ``CircuitBreaker.probe_gate`` while the circuit is OPEN.
+async def _healthy_gate() -> AsyncIterator[tuple[bool, int | None]]:
+    """Stand-in for ``CircuitBreaker.probe_gate_with_claim`` while CLOSED."""
+    yield True, None
 
-    The real gate is an async context manager: it yields False while OPEN and
-    releases the HALF_OPEN probe on exit. Patching ``allow_single_flight``
-    instead would leave the bus calling a plain MagicMock and the fallback
-    would never run, which is a test defect rather than a bus defect.
+
+@asynccontextmanager
+async def _refusing_gate() -> AsyncIterator[tuple[bool, int | None]]:
+    """Stand-in for ``CircuitBreaker.probe_gate_with_claim`` while OPEN.
+
+    The real gate is an async context manager: it yields ``(False, None)``
+    while OPEN and releases the HALF_OPEN probe on exit.
     """
-    yield False
+    yield False, None
 
 
 class TestP14EventBusPrerequisites:
@@ -109,14 +113,14 @@ class TestP14EventBusParallelEnqueue:
         handlers = [handler1, handler2, handler3]
 
         # Mock circuit breaker as closed (healthy).
-        # K9: the enqueue gate is now the async allow_single_flight() probe.
+        # The enqueue gate is the async probe_gate_with_claim() context manager.
         # Disable batch enqueue so this test exercises the parallel path.
         with (
             patch("src.app.core.events.arq_circuit") as mock_circuit,
             patch("src.app.core.events.settings") as mock_settings,
         ):
             mock_circuit.is_closed = True
-            mock_circuit.allow_single_flight = AsyncMock(return_value=True)
+            mock_circuit.probe_gate_with_claim = _healthy_gate
             mock_circuit.record_success = AsyncMock()
             mock_settings.r1_unified.EVENT_BUS_USE_BATCH_ENQUEUE = False
 
@@ -163,7 +167,7 @@ class TestP14EventBusParallelEnqueue:
                 # timeout breaks its internal `timeout <= 0` comparison.
                 mock_settings.events.EVENT_HANDLER_TIMEOUT_SECONDS = 5
                 mock_circuit.is_closed = True
-                mock_circuit.allow_single_flight = AsyncMock(return_value=True)
+                mock_circuit.probe_gate_with_claim = _healthy_gate
                 mock_circuit.record_success = AsyncMock()
                 mock_circuit.record_failure = AsyncMock()
 
@@ -202,8 +206,7 @@ class TestP14EventBusParallelEnqueue:
             patch("src.app.core.events.settings") as mock_settings,
         ):
             mock_circuit.is_closed = True
-            # K9: gate is the async allow_single_flight() probe
-            mock_circuit.allow_single_flight = AsyncMock(return_value=True)
+            mock_circuit.probe_gate_with_claim = _healthy_gate
             mock_circuit.record_success = AsyncMock()
             mock_settings.r1_unified.EVENT_BUS_USE_BATCH_ENQUEUE = False
 
@@ -242,8 +245,8 @@ class TestP14EventBusIsomorphism:
             patch("src.app.core.events.settings") as mock_settings,
         ):
             mock_circuit.is_closed = False  # Circuit OPEN
-            # K9: the gate is probe_gate(), not allow_single_flight()
-            mock_circuit.probe_gate = _refusing_gate
+            # The gate is probe_gate_with_claim(), not allow_single_flight().
+            mock_circuit.probe_gate_with_claim = _refusing_gate
             mock_settings.r1_unified.EVENT_BUS_USE_BATCH_ENQUEUE = False
 
             await bus._publish_async(

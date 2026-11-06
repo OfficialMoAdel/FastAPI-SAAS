@@ -173,6 +173,14 @@ class SigningSecretViewResponse(BaseModel):
     webhook_endpoint_id: UUID
     signing_secret: str
     endpoint_created_at: datetime
+    created_at: datetime = Field(
+        ...,
+        deprecated=True,
+        description=(
+            "Deprecated alias of endpoint_created_at, kept for v1 client "
+            "compatibility. Use endpoint_created_at instead."
+        ),
+    )
     message: str = "Store this secret securely. It will not be shown again."
 
 

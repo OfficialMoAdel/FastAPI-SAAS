@@ -198,13 +198,11 @@ class TestEnvironmentValidator:
         mock_response.status_code = 500
         mock_get.return_value = mock_response
 
-        env_vars = {
-            "AI_ENABLED": "true",
-            "AI_ACTIVE_PROVIDER": "ollama",
-            "OLLAMA_BASE_URL": "http://localhost:11434",
-        }
+        with mock.patch("src.app.core.config.settings.ai") as ai:
+            ai.AI_ENABLED = True
+            ai.AI_ACTIVE_PROVIDER = "ollama"
+            ai.OLLAMA_BASE_URL = "http://localhost:11434"
 
-        with mock.patch.dict(os.environ, env_vars):
             results = EnvironmentValidator._check_ai_providers()
             assert len(results) == 1
             assert results[0].key == "OLLAMA_BASE_URL"
@@ -218,12 +216,10 @@ class TestEnvironmentValidator:
         mock_response.status_code = 200
         mock_get.return_value = mock_response
 
-        env_vars = {
-            "AI_ENABLED": "true",
-            "AI_ACTIVE_PROVIDER": "ollama",
-            "OLLAMA_BASE_URL": "http://localhost:11434",
-        }
+        with mock.patch("src.app.core.config.settings.ai") as ai:
+            ai.AI_ENABLED = True
+            ai.AI_ACTIVE_PROVIDER = "ollama"
+            ai.OLLAMA_BASE_URL = "http://localhost:11434"
 
-        with mock.patch.dict(os.environ, env_vars):
             results = EnvironmentValidator._check_ai_providers()
             assert len(results) == 0
