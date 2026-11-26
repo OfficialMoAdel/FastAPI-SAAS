@@ -1,5 +1,5 @@
 import asyncio
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import SecretStr
@@ -145,6 +145,32 @@ async def test_send_email_circuit_open(smtp_provider, email_message):
 
         result = await smtp_provider.send_email(email_message)
         assert result is False
+
+
+@pytest.mark.asyncio
+async def test_send_email_circuit_open_redacts_recipient(smtp_provider, email_message):
+    """The circuit-open warning carries a peppered reference, never the raw
+    recipient address. Assert on the logger call itself rather than captured
+    output: setup_logging() drains records through a background QueueListener
+    thread, so capsys/caplog capture is timing-dependent and tests the logging
+    config rather than this code path."""
+    from src.app.core.security.jwt_service import subject_log_ref
+
+    expected_ref = subject_log_ref("test@example.com")
+    mock_logger = MagicMock()
+
+    with (
+        patch("src.app.core.utils.circuit_breaker.email_circuit") as mock_circuit,
+        patch("src.app.core.logger.get_logger", return_value=mock_logger),
+    ):
+        mock_circuit.is_closed = False
+        mock_circuit.allow_single_flight_with_claim = AsyncMock(return_value=(False, False))
+        result = await smtp_provider.send_email(email_message)
+
+    assert result is False
+    mock_logger.warning.assert_called_once_with("email_circuit_open_skipping", to_ref=expected_ref)
+    call_str = str(mock_logger.warning.call_args)
+    assert "test@example.com" not in call_str
 
 
 @pytest.mark.asyncio

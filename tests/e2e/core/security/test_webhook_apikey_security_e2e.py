@@ -10,6 +10,7 @@ Tests validate webhook and API key security features including:
 """
 
 from datetime import datetime, timedelta
+from typing import Any
 
 import pytest
 from fastapi import status
@@ -236,6 +237,7 @@ class TestWebhookSignature:
         self,
         async_client: AsyncClient,
         auth_headers: dict,
+        redis_client: Any,
     ) -> None:
         """Test webhook signature can be verified via test endpoint."""
         # Create endpoint
@@ -249,15 +251,23 @@ class TestWebhookSignature:
         )
         endpoint_id = create_resp.json()["id"]
 
+        # A shared run can leave the rate-limit counter hot for this caller, so
+        # the delivery below would be metered by an earlier test's traffic.
+        # Clear both prefixes the tree uses: `ratelimit:` (src/app/core/utils/
+        # rate_limit.py:49) and `rate_limit:*` (the e2e cleanup fixture).
+        stale: list[bytes] = []
+        for pattern in ("ratelimit:*", "rate_limit:*"):
+            async for key in redis_client.scan_iter(match=pattern):
+                stale.append(key)
+        if stale:
+            await redis_client.delete(*stale)
+
         # Trigger test delivery
         test_resp = await async_client.post(
             f"/api/v1/webhooks/{endpoint_id}/test",
             json={"event_type": "test.event", "payload": {"test": "data", "event": "test"}},
             headers=auth_headers,
         )
-
-        if test_resp.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
-            pytest.skip("Webhook test endpoint rate-limited in shared test run")
 
         assert test_resp.status_code in [
             status.HTTP_200_OK,
@@ -604,6 +614,7 @@ class TestWebhookAPIKeyIntegration:
         self,
         async_client: AsyncClient,
         auth_headers: dict,
+        get_test_app,
     ) -> None:
         """Test that API key scopes are enforced for webhook operations."""
         # Create API key with limited scope
@@ -619,6 +630,15 @@ class TestWebhookAPIKeyIntegration:
         limited_key = create_resp.json()["key"]
         limited_auth = {"Authorization": f"Bearer {limited_key}"}
 
+        # Drop the test principal before the API-key request. `auth_headers`
+        # installs one (tests/helpers/auth.py) and that override answers every
+        # request with the same superuser context, so the API key was never
+        # resolved and its scopes never checked — the 201 came from the
+        # superuser bypass, not from the scope gate.
+        from tests.helpers.auth import clear_test_principal
+
+        clear_test_principal(get_test_app)
+
         # Try to create webhook with limited scope key
         response = await async_client.post(
             "/api/v1/webhooks",
@@ -629,12 +649,9 @@ class TestWebhookAPIKeyIntegration:
             headers=limited_auth,
         )
 
-        # In this test module auth dependency may be overridden to a fake superuser,
-        # which bypasses token scope evaluation.
-        if response.status_code == status.HTTP_201_CREATED:
-            pytest.skip("get_current_user override bypasses API-key scope enforcement in this test context")
-
-        # Should be denied when scope enforcement is active.
+        # A key scoped to read:users must not create a webhook. With the test
+        # principal cleared, the real auth seam resolves the key and
+        # `enforce_api_key_scope` (src/app/api/deps/auth.py:378) denies it.
         assert response.status_code in [status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN]
 
     @pytest.mark.e2e

@@ -42,7 +42,7 @@ The project follows a modular monolith approach:
 
 ### Prerequisites
 
-- Python 3.11+
+- Python 3.13+
 - [uv](https://github.com/astral-sh/uv) (recommended)
 - PostgreSQL and Redis
 

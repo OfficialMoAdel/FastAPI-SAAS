@@ -159,16 +159,42 @@ class TestSecurityMiddlewareIntegration:
         self,
         async_client: AsyncClient,
         redis_client: Any,
-        auth_headers: dict[str, str],
+        get_test_app,
         override_settings,
     ):
-        """Verify rate limit exhaustion triggers auto-ban."""
+        """Verify rate limit exhaustion triggers auto-ban.
+
+        The principal is installed directly (``tests/helpers/auth.py``) instead
+        of via the ``auth_headers`` fixture: that fixture depends on
+        ``full_mock_context``, which patches
+        ``rate_limiter.check_rate_limit`` to always return ``(False, 0)``.
+        With that patch active no request can ever be limited, so the control
+        under test was disabled before the first request was sent.
+
+        The budget knobs are the ones request admission actually reads
+        (``settings.rate_limit.DEFAULT_*_LIMIT``); ``DEFAULT_RATE_LIMIT_LIMIT``
+        has no production reader and overriding it changed nothing.
+        """
+        from tests.helpers.auth import install_test_principal
+
+        install_test_principal(
+            get_test_app,
+            {
+                "id": 2,
+                "username": "rate_limit_user",
+                "email": "rate_limit@example.com",
+                "is_superuser": False,
+                "is_active": True,
+            },
+            "test-tenant-integration",
+        )
+
         with override_settings(
             IP_WHITELIST_ENABLED=False,
             IP_BLACKLIST_ENABLED=True,
             AUTO_BAN_ENABLED=True,
-            DEFAULT_RATE_LIMIT_LIMIT=5,
-            DEFAULT_RATE_LIMIT_PERIOD=3600,
+            DEFAULT_ANONYMOUS_LIMIT=(5, 3600),
+            DEFAULT_AUTHENTICATED_LIMIT=(5, 3600),
             AUTO_BAN_THRESHOLD=3,
         ):
             test_ip = "192.168.100.102"
@@ -179,7 +205,7 @@ class TestSecurityMiddlewareIntegration:
                 response = await async_client.get(
                     "/api/v1/users",
                     headers={
-                        **auth_headers,
+                        "X-Tenant-ID": "test-tenant-integration",
                         "X-Forwarded-For": test_ip,
                     },
                 )
@@ -191,8 +217,12 @@ class TestSecurityMiddlewareIntegration:
 
                 await asyncio.sleep(0.05)
 
-            if not saw_protection:
-                pytest.skip("Rate-limit protection did not trigger in this environment")
+            assert saw_protection, (
+                "Rate limiting never engaged: 40 requests to /api/v1/users with "
+                "DEFAULT_ANONYMOUS_LIMIT=(5, 3600) and DEFAULT_AUTHENTICATED_LIMIT=(5, 3600) "
+                "all returned something other than 403/429. Request admission or the "
+                "per-path policy is not enforcing."
+            )
 
             # Verify blacklist if implementation escalates to auto-ban in this environment
             filter_service = IPFilterService()
@@ -276,8 +306,10 @@ class TestSecurityMiddlewareIntegration:
                         "X-Forwarded-For": test_ip,
                     },
                 )
-                if response.status_code == 200:
-                    pytest.skip("Attack detection block mode not enforced in this runtime")
+                assert response.status_code != 200, (
+                    "ATTACK_DETECTION_MODE='block' served a 200 for a SQL-injection "
+                    "probe on /api/v1/users. Block mode is not being enforced."
+                )
                 assert response.status_code in (400, 403), "Block phase should reject malicious request"
                 assert any(term in response.text.lower() for term in ("attack", "bad request", "forbidden", "banned"))
 

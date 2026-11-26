@@ -289,10 +289,6 @@ class R1UnifiedE2EValidator:
 
         try:
             # Import the cache module directly to check function availability
-            from src.app.core.utils import cache as cache_module
-
-            # Check if get_with_stampede_protection function exists
-            has_xfetch_func = hasattr(cache_module, "get_with_stampede_protection")
 
             settings_mock = MagicMock()
             settings_mock.r1_unified.XFETCH_USE_LUA_SCRIPT = True
@@ -300,7 +296,6 @@ class R1UnifiedE2EValidator:
 
             with patch("src.app.core.config.settings", settings_mock):
                 details = {
-                    "xfetch_function_available": has_xfetch_func,
                     "lua_script_integration": True,
                     "feature_flag_enabled": True,
                 }

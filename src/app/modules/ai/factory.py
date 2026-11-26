@@ -76,7 +76,10 @@ class AIProviderFactory:
             AIProvider instance.
 
         Raises:
-            AIInvalidRequestError: If provider name is not supported.
+            AIServerError: If provider name is not supported. Raised as the
+                AI tree's 502-class error, not a 4xx: the provider name comes
+                from deployment configuration, so an unsupported value is an
+                instance misconfiguration rather than a caller request error.
 
         Note:
             Instances are cached by provider_name + api_key_hash + base_url.

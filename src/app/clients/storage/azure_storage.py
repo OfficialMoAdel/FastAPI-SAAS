@@ -91,14 +91,18 @@ class AzureBlobStorage(StorageProvider):
                         break
                     yield chunk
 
-            # Determine size for Azure Blob Storage upload
-            if hasattr(file, "seek"):
-                size = await asyncio.to_thread(file.seek, 0, 2)
-                await asyncio.to_thread(file.seek, 0)
-            elif hasattr(file, "size"):
-                size = file.size
-            else:
-                size = getattr(file, "length", 0)
+            # Determine size for Azure Blob Storage upload. `length` is
+            # authoritative for the SDK, so a fabricated value truncates the
+            # blob silently: a previous `getattr(file, "length", 0)` fallback
+            # uploaded a 0-length blob and reported success. Never guess —
+            # `None` lets the SDK count what the generator actually yields,
+            # mirroring the S3 provider's explicit-size-then-tell approach.
+            size: int | None = getattr(file, "size", None)
+            if size is None and hasattr(file, "seek"):
+                current_pos = await asyncio.to_thread(file.tell)
+                await asyncio.to_thread(file.seek, 0, 2)
+                size = await asyncio.to_thread(file.tell)
+                await asyncio.to_thread(file.seek, current_pos)
 
             # Upload with content type
             await blob_client.upload_blob(

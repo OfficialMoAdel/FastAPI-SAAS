@@ -227,7 +227,10 @@ async def test_quota_query_fusion(file_service_from_phase2, mock_db):
 
         # Mock provider upload
         mock_provider = AsyncMock()
-        mock_provider.upload.return_value.success = True
+        mock_upload_result = MagicMock()
+        mock_upload_result.success = True
+        mock_upload_result.size = 1024
+        mock_provider.upload.return_value = mock_upload_result
         # B6: upload resolves the provider synchronously from the already-fetched settings.
         mock_admin.get_provider_for_settings = MagicMock(return_value=mock_provider)
         mock_admin.resolve = AsyncMock(

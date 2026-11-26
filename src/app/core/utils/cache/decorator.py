@@ -42,10 +42,8 @@ def _record_read(start_time: float, *, is_hit: bool) -> None:
     """Record one cache read into the shared XFetch hit/miss series.
 
     The decorator is the main producer of endpoint-cache traffic, so without
-    this the ``xfetch_hit_rate`` on /api/metrics describes only the (nearly
-    unused) ``get_with_stampede_protection`` reader and the endpoint cache
-    looks either infinitely effective or entirely idle. Recorded once per
-    read, on the OUTCOME: a request deduped onto another caller's value did
+    this the ``xfetch_hit_rate`` on /api/metrics describes only the endpoint cache.
+    Recorded once per read, on the OUTCOME: a request deduped onto another caller's value did
     not hit a warm key on its first read, but it did not recompute either.
     """
     _state.record_xfetch_latency(time.perf_counter() - start_time, is_hit=is_hit)

@@ -16,8 +16,6 @@ from __future__ import annotations
 
 import inspect
 
-import pytest
-
 
 class TestP23CacheBytesPrerequisites:
     """Pre-implementation tests for cache bytes storage."""
@@ -30,12 +28,10 @@ class TestP23CacheBytesPrerequisites:
 
     def test_orjson_available(self) -> None:
         """Verify orjson is available for serialization."""
-        try:
-            import orjson  # noqa: F401
+        import orjson
 
-            assert True
-        except ImportError:
-            pytest.fail("orjson not installed")
+        assert callable(orjson.dumps)
+        assert callable(orjson.loads)
 
     def test_cache_warming_module_exists(self) -> None:
         """Verify cache warming module exists."""

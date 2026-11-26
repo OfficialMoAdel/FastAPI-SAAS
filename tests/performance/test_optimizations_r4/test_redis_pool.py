@@ -16,29 +16,22 @@ from __future__ import annotations
 
 import inspect
 
-import pytest
-
 
 class TestP22RedisQueuePoolPrerequisites:
     """Pre-implementation tests for Redis queue pool."""
 
     def test_redis_available(self) -> None:
         """Verify Redis client is available."""
-        try:
-            from redis.asyncio import Redis  # noqa: F401
+        from redis.asyncio import Redis
 
-            assert True
-        except ImportError:
-            pytest.fail("redis.asyncio not available")
+        assert Redis is not None
 
     def test_arq_available(self) -> None:
         """Verify ARQ is available."""
-        try:
-            from arq.connections import RedisSettings, create_pool  # noqa: F401
+        from arq.connections import RedisSettings, create_pool
 
-            assert True
-        except ImportError:
-            pytest.fail("arq not available")
+        assert RedisSettings is not None
+        assert callable(create_pool)
 
     def test_queue_settings_exist(self) -> None:
         """Verify queue settings exist in config."""
@@ -142,3 +135,4 @@ class TestP22RedisQueuePoolIsomorphism:
         # P2-2 + P1-#3: Host/port are handled by the shared pool factory, not here
         # Verify the function uses the shared pool pattern
         assert "get_redis_pool" in source
+

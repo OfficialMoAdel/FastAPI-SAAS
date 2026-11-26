@@ -24,6 +24,7 @@ from fastapi import UploadFile
 
 from src.app.api.deps.request_context import RequestContext
 from src.app.core.tenancy.context import TenantContext
+from src.app.modules.storage.errors import StorageBackendError
 from src.app.modules.storage.routers.files import (
     MAX_ORIGINAL_NAME_LENGTH,
     upload_file,
@@ -93,7 +94,8 @@ def _real_service_capturing_key(tenant_id: uuid.UUID) -> tuple[StorageService, l
 
     async def _upload(_file: object, path: str, *_a: object, **_kw: object) -> MagicMock:
         captured.append(path)
-        return MagicMock(success=True)
+        data = _file.getvalue()  # type: ignore[attr-defined]
+        return MagicMock(success=True, size=len(data))
 
     provider.upload = AsyncMock(side_effect=_upload)
 
@@ -210,3 +212,25 @@ async def test_truncated_hostile_filename_still_stores_bounded_name() -> None:
     String(255) — including a name that is both hostile and over-long."""
     forwarded = await _drive_router("../" * 200 + "secret.txt")
     assert len(forwarded) == 255
+
+
+class _SeeklessStream:
+    """A stream with ``read`` but no ``seek``/``tell``."""
+
+    def read(self, size: int = -1) -> bytes:
+        return b"payload"
+
+
+@pytest.mark.asyncio
+async def test_put_refuses_non_seekable_stream_with_clear_error() -> None:
+    """``put`` must fail fast when size cannot be measured, not pass a
+    fabricated ``size_bytes=0`` to ``upload_file`` only to fail downstream."""
+    svc = StorageService.__new__(StorageService)
+
+    with pytest.raises(StorageBackendError, match="seekable stream"):
+        await svc.put(
+            tenant_id=uuid.uuid4(),
+            user_id=1,
+            file=_SeeklessStream(),  # type: ignore[arg-type]
+            filename="blob.bin",
+        )

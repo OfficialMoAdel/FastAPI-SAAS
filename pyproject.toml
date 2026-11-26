@@ -15,7 +15,6 @@ dependencies = [
     "uuid6>=2024.1.12",
     "alembic>=1.13.1",
     "asyncpg>=0.29.0",
-    "SQLAlchemy-Utils>=0.41.1",
     "PyJWT>=2.8.0",
     "SQLAlchemy>=2.0.25",
     "python-multipart>=0.0.9",
@@ -38,7 +37,6 @@ dependencies = [
     "structlog>=24.1.0",
     "aiosmtplib>=3.0.0",
     # "py_webauthn>=2.0.0",
-    "authlib>=1.3.0",
     "webauthn>=2.0.0",
     # Storage & Observability (Phase 4/7)
     "azure-storage-blob>=12.0.0",
@@ -62,7 +60,6 @@ dependencies = [
     # Unix-only async event loop (not available on Windows)
     "uvloop>=0.19.0; sys_platform != 'win32'",
     "xxhash>=3.6.0",
-    "bitarray>=3.8.0",
     "cachetools>=6.2.4",
     # Attack-scan prefilter (Aho-Corasick); pure-stdlib str.find fallback if absent
     "pyahocorasick>=2.0.0",
@@ -73,7 +70,6 @@ dependencies = [
     "openai>=1.0.0",
     "anthropic>=0.20.0",
     "filetype>=1.2.0",
-    "pytest-timeout>=2.4.0",
     "tiktoken>=0.14.0",
 ]
 
@@ -81,7 +77,6 @@ dependencies = [
 dev = [
     "pytest>=7.4.2",
     "pytest-mock>=3.14.0",
-    "pytest-timeout>=2.3.0",
     "faker>=26.0.0",
     "mypy>=1.8.0",
     # No `types-redis`. It is a stub package for redis 4.x, and it SHADOWS the
@@ -361,6 +356,14 @@ dev = [
     "ruff>=0.11.13",
     "mypy>=1.16.0",
     "locust>=2.43.0",
+    # `timeout = 300` / `timeout_method = "thread"` in [tool.pytest.ini_options]
+    # are pytest-timeout options: without the plugin a hung test hangs the suite
+    # instead of being killed with a traceback. Test-only — nothing under src/
+    # imports it, and it was previously declared twice at conflicting bounds.
+    "pytest-timeout>=2.4.0",
+    # Sole import site: tests/benchmarks/bench_r1_opus.py, behind a
+    # `skipif(BloomFilter is None)` guard. Test-only; no src/ reference.
+    "bitarray>=3.8.0",
 ]
 
 [tool.mypy]

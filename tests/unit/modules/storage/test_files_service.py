@@ -76,6 +76,7 @@ async def test_upload_file_success(file_service, mock_db, mock_storage_service):
     mock_provider = MagicMock()
     mock_upload_result = MagicMock()
     mock_upload_result.success = True
+    mock_upload_result.size = 100
     mock_provider.upload = AsyncMock(return_value=mock_upload_result)
     mock_storage_service.get_provider_for_settings.return_value = mock_provider
 
@@ -120,6 +121,7 @@ async def test_upload_file_txn_split_ends_read_txn_before_upload(file_service, m
 
     mock_upload_result = MagicMock()
     mock_upload_result.success = True
+    mock_upload_result.size = 100
     mock_provider = MagicMock()
     mock_storage_service.get_provider_for_settings.return_value = mock_provider
 
@@ -176,6 +178,7 @@ async def test_upload_file_flag_off_keeps_single_txn(file_service, mock_db, mock
     mock_provider = MagicMock()
     mock_upload_result = MagicMock()
     mock_upload_result.success = True
+    mock_upload_result.size = 100
     mock_provider.upload = AsyncMock(return_value=mock_upload_result)
     mock_storage_service.get_provider_for_settings.return_value = mock_provider
 
@@ -213,6 +216,7 @@ async def test_upload_file_default_splits_txn(file_service, mock_db, mock_storag
     mock_provider = MagicMock()
     mock_upload_result = MagicMock()
     mock_upload_result.success = True
+    mock_upload_result.size = 100
     mock_provider.upload = AsyncMock(return_value=mock_upload_result)
     mock_storage_service.get_provider_for_settings.return_value = mock_provider
 

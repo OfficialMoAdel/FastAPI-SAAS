@@ -6,7 +6,7 @@ This guide covers different ways to install and set up the FastAPI Boilerplate d
 
 Before you begin, ensure your system meets these requirements:
 
-- **Python**: 3.11 or higher
+- **Python**: 3.13 or higher
 - **Operating System**: Linux, macOS, or Windows (with WSL2 recommended)
 - **Memory**: Minimum 4GB RAM (8GB recommended)
 - **Disk Space**: At least 2GB free space
@@ -56,8 +56,8 @@ If you prefer to set up manually:
 # Copy configuration files for local development
 cp scripts/local_with_uvicorn/Dockerfile Dockerfile
 cp scripts/local_with_uvicorn/docker-compose.yml docker-compose.yml  
-cp scripts/local_with_uvicorn/.env.example src/.env
-# Edit src/.env with your configuration if needed
+cp scripts/local_with_uvicorn/.env.example .env
+# Edit .env with your configuration if needed — the app reads ./.env from the repo root
 ```
 
 1. **Verify installation**:
@@ -82,15 +82,15 @@ For more control or development purposes, you can install everything manually.
 
 ### Prerequisites
 
-1. **Install Python 3.11+**:
+1. **Install Python 3.13+**:
 
    ```bash
    # On Ubuntu/Debian
    sudo apt update
-   sudo apt install python3.11 python3.11-pip
+   sudo apt install python3.13 python3.13-pip
 
    # On macOS (with Homebrew)
-   brew install python@3.11
+   brew install python@3.13
 
    # On Windows
    # Download from python.org

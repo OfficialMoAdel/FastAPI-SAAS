@@ -33,8 +33,6 @@ from src.app.core.utils.cache import (
     _format_prefix,
     _infer_resource_id,
     _pattern_index_key,
-    _refresh_cache,
-    _refresh_cache_with_lock,
     _tenant_index_key,
     _tenant_prefix_index_key,
     add_to_tenant_index,
@@ -44,7 +42,6 @@ from src.app.core.utils.cache import (
     delete_tenant_cache,
     get_tenant_cache,
     get_tenant_index_size,
-    get_with_stampede_protection,
     invalidate_by_pattern,
     invalidate_tenant_cache,
     migrate_tenant_cache_index,
@@ -294,96 +291,6 @@ async def test_migrate_tenant_cache_index_iteration_limit(client: MagicMock) -> 
     assert result == {"tenants_migrated": 0, "keys_indexed": 0}
 
 
-# ---------------------------------------------------------------------------
-# Stampede protection
-# ---------------------------------------------------------------------------
-
-
-async def test_get_with_stampede_no_client() -> None:
-    with patch.object(cache_mod, "client", None):
-        fetch = AsyncMock(return_value={"a": 1})
-        assert await get_with_stampede_protection("k", fetch) == {"a": 1}
-
-
-async def test_get_with_stampede_hit(client: MagicMock) -> None:
-    client.get = AsyncMock(return_value='{"a": 1}')
-    client.ttl = AsyncMock(return_value=100)
-    with (
-        patch.object(cache_mod, "settings") as settings,
-        patch("src.app.core.utils.cache.random.random", return_value=1.0),
-    ):
-        settings.r1_unified.XFETCH_USE_LUA_SCRIPT = False
-        result = await get_with_stampede_protection("k", AsyncMock(), ttl=3600)
-    assert result == {"a": 1}
-
-
-async def test_get_with_stampede_miss_refresh(client: MagicMock) -> None:
-    client.get = AsyncMock(return_value=None)
-    client.ttl = AsyncMock(return_value=-1)
-    client.set = AsyncMock(return_value=True)
-    fetch = AsyncMock(return_value={"b": 2})
-    with patch.object(cache_mod, "settings") as settings:
-        settings.r1_unified.XFETCH_USE_LUA_SCRIPT = False
-        result = await get_with_stampede_protection("k", fetch, ttl=3600)
-    assert result == {"b": 2}
-
-
-async def test_get_with_stampede_lua_path(client: MagicMock) -> None:
-    client.get = AsyncMock(return_value='{"a": 1}')
-    client.ttl = AsyncMock(return_value=100)
-    lua = AsyncMock()
-    lua.execute = AsyncMock(return_value=[b'{"a": 1}', 100])
-    with (
-        patch.object(cache_mod, "settings") as settings,
-        patch("src.app.core.utils.cache.get_lua_manager", return_value=lua),
-        patch("src.app.core.utils.cache.random.random", return_value=1.0),
-    ):
-        settings.r1_unified.XFETCH_USE_LUA_SCRIPT = True
-        result = await get_with_stampede_protection("k", AsyncMock(), ttl=3600)
-    assert result == {"a": 1}
-
-
-async def test_get_with_stampede_lua_fallback(client: MagicMock) -> None:
-    client.get = AsyncMock(return_value='{"a": 1}')
-    client.ttl = AsyncMock(return_value=100)
-    lua = AsyncMock()
-    lua.execute = AsyncMock(side_effect=RuntimeError("boom"))
-    with (
-        patch.object(cache_mod, "settings") as settings,
-        patch("src.app.core.utils.cache.get_lua_manager", return_value=lua),
-        patch("src.app.core.utils.cache.random.random", return_value=1.0),
-    ):
-        settings.r1_unified.XFETCH_USE_LUA_SCRIPT = True
-        result = await get_with_stampede_protection("k", AsyncMock(), ttl=3600)
-    assert result == {"a": 1}
-
-
-async def test_get_with_stampede_lock_timeout(client: MagicMock) -> None:
-    # cache miss, lock not acquired, polling finds nothing -> fetch anyway
-    client.get = AsyncMock(return_value=None)
-    client.ttl = AsyncMock(return_value=-1)
-    client.set = AsyncMock(return_value=False)  # lock not acquired
-    fetch = AsyncMock(return_value={"c": 3})
-    with (
-        patch.object(cache_mod, "settings") as settings,
-        patch("src.app.core.utils.cache.asyncio.sleep", new=AsyncMock()),
-    ):
-        settings.r1_unified.XFETCH_USE_LUA_SCRIPT = False
-        result = await get_with_stampede_protection("k", fetch, ttl=3600)
-    assert result == {"c": 3}
-
-
-async def test_refresh_cache_no_client() -> None:
-    with patch.object(cache_mod, "client", None):
-        fetch = AsyncMock(return_value={"x": 1})
-        assert await _refresh_cache("k", fetch, 100) == {"x": 1}
-
-
-async def test_refresh_cache_ok(client: MagicMock) -> None:
-    fetch = AsyncMock(return_value={"x": 1})
-    assert await _refresh_cache("k", fetch, 100) == {"x": 1}
-
-
 def _stub_cache(*, client: Any | object = object(), hit: bytes | None = None, get_sequence: list | None = None):
     """A minimal CacheClient double for driving the REAL read-through seam.
 
@@ -415,17 +322,6 @@ def _stub_cache(*, client: Any | object = object(), hit: bytes | None = None, ge
     cache.set_json = AsyncMock()
     cache.release_lock_if_owned = AsyncMock(return_value=True)
     return cache
-
-
-async def test_refresh_cache_with_lock_no_client() -> None:
-    with patch.object(cache_mod, "client", None):
-        fetch = AsyncMock(return_value={"x": 1})
-        assert await _refresh_cache_with_lock("k", fetch, 100, "lk") == {"x": 1}
-
-
-async def test_refresh_cache_with_lock_ok(client: MagicMock) -> None:
-    fetch = AsyncMock(return_value={"x": 1})
-    assert await _refresh_cache_with_lock("k", fetch, 100, "lk") == {"x": 1}
 
 
 async def test_read_through_no_client() -> None:
@@ -1024,51 +920,8 @@ async def test_async_get_redis_ok(client: MagicMock) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Extra branch coverage (stampede background refresh, lock polling, decorator edges)
+# Extra branch coverage (decorator edges)
 # ---------------------------------------------------------------------------
-
-
-async def test_get_with_stampede_background_refresh(client: MagicMock) -> None:
-    client.get = AsyncMock(return_value=b'{"a": 1}')
-    client.ttl = AsyncMock(return_value=10)  # delta = 3600-10 > 0
-    client.set = AsyncMock(return_value=True)  # lock acquired
-    fetch = AsyncMock(return_value={"refreshed": True})
-    with (
-        patch.object(cache_mod, "settings") as settings,
-        patch("src.app.core.utils.cache.random.random", return_value=0.0),
-    ):
-        settings.r1_unified.XFETCH_USE_LUA_SCRIPT = False
-        result = await get_with_stampede_protection("k", fetch, ttl=3600)
-    assert result == {"a": 1}
-    # allow the background task to run/cleanup
-    await asyncio.sleep(0.05)
-
-
-async def test_get_with_stampede_background_refresh_locked(client: MagicMock) -> None:
-    client.get = AsyncMock(return_value=b'{"a": 1}')
-    client.ttl = AsyncMock(return_value=10)
-    client.set = AsyncMock(return_value=False)  # lock NOT acquired
-    with (
-        patch.object(cache_mod, "settings") as settings,
-        patch("src.app.core.utils.cache.random.random", return_value=0.0),
-    ):
-        settings.r1_unified.XFETCH_USE_LUA_SCRIPT = False
-        result = await get_with_stampede_protection("k", AsyncMock(), ttl=3600)
-    assert result == {"a": 1}
-
-
-async def test_get_with_stampede_miss_polling_hit(client: MagicMock) -> None:
-    # cache miss, lock not acquired, polling eventually finds value
-    client.get = AsyncMock(side_effect=[None, None, b'{"c": 3}'])
-    client.ttl = AsyncMock(return_value=-1)
-    client.set = AsyncMock(return_value=False)
-    with (
-        patch.object(cache_mod, "settings") as settings,
-        patch("src.app.core.utils.cache.asyncio.sleep", new=AsyncMock()),
-    ):
-        settings.r1_unified.XFETCH_USE_LUA_SCRIPT = False
-        result = await get_with_stampede_protection("k", AsyncMock(), ttl=3600)
-    assert result == {"c": 3}
 
 
 async def test_cache_get_refresh_lock_path(client: MagicMock) -> None:

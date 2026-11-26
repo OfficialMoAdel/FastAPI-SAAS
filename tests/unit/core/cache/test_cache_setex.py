@@ -63,10 +63,6 @@ class TestSetexUsage:
         # miss path claims the key, one caller fetches, and the value is stored
         # atomically (SETEX via the adapter's ``set``).
         assert "read_through" in source
-        stampede_path = (
-            Path(__file__).parents[4] / "src" / "app" / "core" / "utils" / "cache" / "stampede.py"
-        )
-        assert "setex" in stampede_path.read_text()
 
 
 class TestSetexAtomicity:

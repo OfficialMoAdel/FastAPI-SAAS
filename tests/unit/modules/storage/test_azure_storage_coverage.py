@@ -62,6 +62,40 @@ def mocked_storage():
         yield storage, blob_client
 
 
+class _SeeklessStream:
+    """A binary stream with no `seek` and no `size` — the fallback branch."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = list(chunks)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._chunks.pop(0) if self._chunks else b""
+
+
+class TestUploadSizeFallback:
+    """What length does the provider claim for a stream it cannot measure?"""
+
+    async def test_a_seekless_stream_reports_the_fallback_length(self, mocked_storage) -> None:
+        storage, blob_client = mocked_storage
+
+        result = await storage.upload(_SeeklessStream([b"payload"]), "path/blob.txt", "text/plain")
+
+        assert result.success is True
+        assert blob_client.upload_blob.await_args.kwargs["length"] is None
+        assert result.size is None
+
+    async def test_a_seekable_stream_reports_its_measured_size(self, mocked_storage) -> None:
+        import io
+
+        storage, blob_client = mocked_storage
+
+        result = await storage.upload(io.BytesIO(b"0123456789"), "path/blob.txt", "text/plain")
+
+        assert result.success is True
+        assert result.size == 10
+        assert blob_client.upload_blob.await_args.kwargs["length"] == 10
+
+
 async def test_upload_success(mocked_storage) -> None:
     storage, blob_client = mocked_storage
     f = io.BytesIO(b"data" * 100)

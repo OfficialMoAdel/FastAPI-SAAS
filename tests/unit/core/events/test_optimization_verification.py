@@ -1,12 +1,10 @@
 import asyncio
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 
-import src.app.core.utils.cache as cache_module
 from src.app.core.config import settings
 from src.app.core.events import EventBus, EventPriority
-from src.app.core.utils.cache import _refresh_cache_with_lock, get_with_stampede_protection
 
 
 def _acm(pipe):
@@ -82,85 +80,19 @@ async def test_concurrency_semaphore():
     bus.register_handler("test.sync", slow_handler)
     bus.register_handler("test.sync", slow_handler)
 
-    # Execute sync
+    # Execute sync. `_publish_sync` ends in `await asyncio.gather(*tasks)`
+    # (src/app/core/events/bus.py:562-563) and this call is awaited, so both
+    # handlers have completed by the time control returns here — no sleep and
+    # no task juggling is needed to read the final counter.
     await bus._publish_sync("test.sync", {}, bus.get_handlers("test.sync"))
 
-    # Wait for tasks to complete (since _publish_sync uses create_task)
-    await asyncio.sleep(0.3)
-
-    # Should only run 1 at a time due to semaphore=1
-    # NOTE: _publish_sync launches tasks in background, but the semaphore
-    # inside _call_handler will limit concurrency.
-    # However, since we don't await the tasks in _publish_sync, we can't easily assert
-    # on max_active without careful timing or proper await.
-    # In this simple test, we just verify no crash.
-    assert True
-
-
-@pytest.mark.asyncio
-async def test_stampede_protection_lock():
-    # Mock cache_module.client
-    mock_client = AsyncMock()
-    cache_module.client = mock_client
-
-    # Mock settings to disable LUA script for simpler path (restore after test)
-    with patch.object(settings.r1_unified, "XFETCH_USE_LUA_SCRIPT", False):
-        # Mock get/ttl/set results
-        mock_client.get.return_value = b'{"data": "stale"}'
-        mock_client.ttl.return_value = 100  # TTL 100s left, Total 3600 -> delta=3500 -> prob ~ 1.0 if beta=1
-
-        # Mock set (lock acquisition) - returns True (lock acquired)
-        mock_client.set.return_value = True
-
-        # Mock fetch func
-        fetch_called = False
-
-        async def fetch_func():
-            nonlocal fetch_called
-            fetch_called = True
-            return {"data": "fresh"}
-
-        # We need to mock asyncio.create_task to run synchronously or inspect it
-        with patch("asyncio.create_task") as mock_create_task:
-            await get_with_stampede_protection(
-                "test:key",
-                fetch_func,
-                ttl=3600,
-                beta=100.0,  # Force high probability
-            )
-
-            # Check if lock was attempted (with a unique ownership token)
-            set_args, set_kwargs = mock_client.set.call_args
-            assert set_args[0] == "test:key:refresh_lock"
-            assert isinstance(set_args[1], str) and len(set_args[1]) > 8  # unique token, not constant "1"
-            assert set_kwargs == {"nx": True, "ex": 5}
-
-            # Check if background task was created
-            mock_create_task.assert_called_once()
-
-            # Now verify what happens inside _refresh_cache_with_lock
-            # We can call it manually to verify it releases lock only when owned.
-            await _refresh_cache_with_lock("test:key", fetch_func, 3600, "test:key:refresh_lock", "token123")
-            assert fetch_called
-
-        # Test lock contention (lock not acquired)
-        mock_client.set.return_value = False
-        mock_create_task.reset_mock()
-
-        await get_with_stampede_protection(
-            "test:key",
-            fetch_func,
-            ttl=3600,
-            beta=100.0,
-        )
-
-        # Lock attempt made (with ownership token)
-        set_args2, set_kwargs2 = mock_client.set.call_args
-        assert set_args2[0] == "test:key:refresh_lock"
-        assert isinstance(set_args2[1], str) and len(set_args2[1]) > 8
-        assert set_kwargs2 == {"nx": True, "ex": 5}
-        # But no background task created
-        mock_create_task.assert_not_called()
+    # The whole point of the test: with the semaphore at 1, `_call_handler`
+    # (bus.py:524) must never admit a second handler at a time. Two handlers
+    # were registered, so an unbounded dispatch would report max_active == 2.
+    assert max_active == 1, (
+        f"concurrency bound breached: max_active={max_active}, expected 1 with "
+        "EventBus._concurrency_semaphore = Semaphore(1) and two registered handlers"
+    )
 
 
 # =============================================================================
@@ -253,5 +185,4 @@ class TestEventPipeline:
 if __name__ == "__main__":
     asyncio.run(test_batch_enqueue())
     asyncio.run(test_concurrency_semaphore())
-    asyncio.run(test_stampede_protection_lock())
     print("Tests passed!")

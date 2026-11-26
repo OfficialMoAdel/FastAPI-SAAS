@@ -181,6 +181,7 @@ class SMTPProvider(EmailProvider):
         from email.utils import formataddr
 
         from src.app.core.logger import get_logger
+        from src.app.core.security.jwt_service import subject_log_ref
         from src.app.core.utils.circuit_breaker import email_circuit
 
         logger = get_logger(__name__)
@@ -194,7 +195,7 @@ class SMTPProvider(EmailProvider):
         # the job is retried.
         allowed, probe_claimed = await email_circuit.allow_single_flight_with_claim()
         if not allowed:
-            logger.warning("email_circuit_open_skipping", to=message.to_email)
+            logger.warning("email_circuit_open_skipping", to_ref=subject_log_ref(message.to_email))
             return False
 
         try:

@@ -125,12 +125,22 @@ class StorageService:
         description: str | None = None,
         is_public: bool = False,
     ) -> StoredObject:
-        """Store a file in one atomic operation."""
-        size_bytes = 0
-        if hasattr(file, "seek") and hasattr(file, "tell"):
-            await asyncio.to_thread(file.seek, 0, 2)
-            size_bytes = await asyncio.to_thread(file.tell)
-            await asyncio.to_thread(file.seek, 0)
+        """Store a file in one atomic operation.
+
+        The size must be measurable up front: ``upload_file`` verifies the
+        provider's byte count against it and refuses an unverified upload, so a
+        fabricated ``0`` would only move the failure downstream. A non-seekable
+        stream cannot be measured without consuming it, so refuse here with a
+        clear error rather than guess.
+        """
+        if not (hasattr(file, "seek") and hasattr(file, "tell")):
+            raise StorageBackendError(
+                "put() requires a seekable stream to measure size before upload; "
+                "use upload_file() with an explicit size_bytes for non-seekable input"
+            )
+        await asyncio.to_thread(file.seek, 0, 2)
+        size_bytes = await asyncio.to_thread(file.tell)
+        await asyncio.to_thread(file.seek, 0)
 
         record = await self.upload_file(
             tenant_id=tenant_id,
@@ -226,6 +236,24 @@ class StorageService:
             result = await provider.upload(file, storage_path, mime_type)
             if not result.success:
                 raise StorageBackendError(f"Storage upload failed: {result.error}")
+
+            # The provider's own byte count is the only evidence that the whole
+            # stream reached storage. Azure's SDK treats a caller-supplied
+            # `length` as authoritative, so a provider that cannot measure the
+            # stream can store an empty object and still report success — and
+            # the row below would then record `size_bytes` and charge quota for
+            # bytes that were never written. A provider that cannot measure
+            # reports `None`; refuse rather than guess.
+            if result.size is None:
+                raise StorageBackendError(
+                    f"Storage provider '{provider_name}' could not determine the stored size; "
+                    "refusing to record an unverified upload"
+                )
+            if result.size != size_bytes:
+                raise StorageBackendError(
+                    f"Storage provider '{provider_name}' stored {result.size} bytes but "
+                    f"{size_bytes} were declared; refusing to record a truncated upload"
+                )
 
             file_record = File(
                 tenant_id=tenant_id,

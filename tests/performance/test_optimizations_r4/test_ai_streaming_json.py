@@ -15,30 +15,21 @@ from __future__ import annotations
 
 import inspect
 
-import pytest
-
 
 class TestP15AIStreamingPrerequisites:
     """Pre-implementation tests for AI streaming."""
 
     def test_ai_streaming_exists(self) -> None:
         """Verify AI streaming functionality exists."""
-        # Check for AI module
-        try:
-            from src.app.modules.ai import service  # noqa: F401
+        from src.app.modules.ai import service
 
-            assert True
-        except ImportError:
-            pytest.skip("AI module not available")
+        assert service is not None
 
     def test_orjson_available(self) -> None:
         """Verify orjson is installed."""
-        try:
-            import orjson  # noqa: F401
+        import orjson
 
-            assert True
-        except ImportError:
-            pytest.fail("orjson is not installed")
+        assert callable(orjson.dumps)
 
     def test_json_utils_uses_orjson(self) -> None:
         """Verify json_utils uses orjson internally."""

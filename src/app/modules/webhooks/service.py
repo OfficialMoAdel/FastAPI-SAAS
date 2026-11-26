@@ -647,7 +647,7 @@ class WebhookService:
         prevents timing-based endpoint enumeration (404s still consume
         quota).
         """
-        from src.app.core.security.rate_policy import consume
+        from src.app.core.security.rate_policy import consume, window_reset_seconds
         from src.app.core.utils.path_utils import sanitize_path
         from src.app.modules.tiers.entitlement import resolve_path_limit
         from src.app.shared.exceptions import RateLimitExceededError
@@ -665,11 +665,14 @@ class WebhookService:
         # Cross the one rate-policy seam so this budget honours
         # RATE_LIMIT_ALGORITHM (it previously pinned the fixed-window engine
         # regardless of configuration).
-        is_limited, _remaining, _retry_after, _degraded = await consume(
+        is_limited, _remaining, retry_after, _degraded = await consume(
             f"webhook:test:{tenant_id}", limit, period
         )
         if is_limited:
-            raise RateLimitExceededError(f"Rate limit exceeded: {limit} tests per {period} seconds", retry_after=period)
+            raise RateLimitExceededError(
+                f"Rate limit exceeded: {limit} tests per {period} seconds",
+                retry_after=retry_after or window_reset_seconds(period),
+            )
 
     # ------------------------------------------------------------------
     # Delivery lifecycles live in webhooks/delivery.py (enqueue/deliver/

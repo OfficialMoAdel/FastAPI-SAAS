@@ -5,7 +5,6 @@ one submodule per concern:
 
 - :mod:`.keys` — cache-key construction (tenant scoping)
 - :mod:`.tenant_index` — set-based tenant index for O(|S|) invalidation
-- :mod:`.stampede` — XFetch probabilistic + lock-based stampede protection
 - :mod:`.decorator` — the ``@cache`` endpoint decorator and its key helpers
 - :mod:`.patterns` — O(1) pattern-based invalidation registry
 
@@ -84,11 +83,6 @@ from .patterns import (  # noqa: E402,F401
     invalidate_by_pattern,
     register_key_patterns,
     set_cache_with_patterns,
-)
-from .stampede import (  # noqa: E402,F401
-    _refresh_cache,
-    _refresh_cache_with_lock,
-    get_with_stampede_protection,
 )
 from .tenant_index import (  # noqa: E402,F401
     _tenant_index_key,

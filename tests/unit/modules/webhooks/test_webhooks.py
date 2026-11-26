@@ -276,3 +276,48 @@ async def test_deliver_webhook_task_execution():
 
                 # Delivery runs behind the delivery-module seam, no service involved
                 mock_deliver.assert_called_once_with(mock_tenant_db, delivery_id)
+
+
+@pytest.mark.asyncio
+async def test_webhook_test_retry_after_uses_engine_remainder(webhook_service):
+    """Engine-supplied retry hint wins over the window reset."""
+    from src.app.shared.exceptions import RateLimitExceededError
+
+    current_user = MagicMock(tier=None, tier_id=None)
+    with (
+        patch(
+            "src.app.modules.tiers.entitlement.resolve_path_limit",
+            new=AsyncMock(return_value=(10, 60)),
+        ),
+        patch(
+            "src.app.core.security.rate_policy.consume",
+            new=AsyncMock(return_value=(True, 0, 7, False)),
+        ),
+    ):
+        with pytest.raises(RateLimitExceededError) as exc_info:
+            await webhook_service.check_test_rate_limit(uuid4(), current_user)
+    assert exc_info.value.retry_after == 7
+    assert exc_info.value.http_headers()["Retry-After"] == "7"
+
+
+@pytest.mark.asyncio
+async def test_webhook_test_retry_after_falls_back_to_window_reset(webhook_service):
+    """When the engine supplies no hint, the window remainder is used."""
+    from src.app.core.security.rate_policy import window_reset_seconds
+    from src.app.shared.exceptions import RateLimitExceededError
+
+    current_user = MagicMock(tier=None, tier_id=None)
+    with (
+        patch(
+            "src.app.modules.tiers.entitlement.resolve_path_limit",
+            new=AsyncMock(return_value=(10, 60)),
+        ),
+        patch(
+            "src.app.core.security.rate_policy.consume",
+            new=AsyncMock(return_value=(True, 0, 0, False)),
+        ),
+    ):
+        with pytest.raises(RateLimitExceededError) as exc_info:
+            await webhook_service.check_test_rate_limit(uuid4(), current_user)
+    assert exc_info.value.retry_after == window_reset_seconds(60)
+    assert 0 <= exc_info.value.retry_after <= 60
