@@ -156,11 +156,16 @@ class TestBillingCatalogRoutesRequireAuthentication:
     ]
 
     def _resolve(self, path_template: str):
+        from fastapi.routing import _iter_routes_with_context
+
         from src.app.main import app
 
-        for route in app.routes:
-            if getattr(route, "path", None) == path_template:
-                methods = getattr(route, "methods", set()) or set()
+        for route, ctx in _iter_routes_with_context(app.routes):
+            path = ctx.path if ctx is not None else getattr(route, "path", None)
+            if path == path_template:
+                methods = (
+                    ctx.methods if ctx is not None else getattr(route, "methods", set())
+                ) or set()
                 if "GET" in methods:
                     return route
         return None

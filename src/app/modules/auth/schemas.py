@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -159,7 +159,7 @@ ForgotPasswordResponse = MessageResponse
 # ============================================================================
 
 
-class SSOProvider(str, Enum):
+class SSOProvider(StrEnum):
     GOOGLE = "google"
     GITHUB = "github"
     MICROSOFT = "microsoft"

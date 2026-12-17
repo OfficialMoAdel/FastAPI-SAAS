@@ -368,7 +368,7 @@ class BaseService(Generic[T, ReadSchemaT]):
                         return_as_model=True,
                     ),
                 )
-            result = await self.crud.create(db=self.db, object=kwargs)
+            result = cast(Any, await self.crud.create(db=self.db, object=kwargs))
         return cast("ReadSchemaT | dict[str, Any] | None", result)
 
     async def update(self, id: Any, **kwargs: Any) -> ReadSchemaT | dict[str, Any] | None:
@@ -508,7 +508,7 @@ async def fetch_page_with_total(
         return {"data": [], "total_count": int(total)}
 
 
-def get_base_service(model: type[T]) -> Callable[[AsyncSession], BaseService[T]]:
+def get_base_service[T](model: type[T]) -> Callable[[AsyncSession], BaseService[T]]:
     """Factory function for creating service instances via DI.
 
     Args:

@@ -123,6 +123,10 @@ def verify_token_digest(candidate: str, stored: str) -> bool:
     so existing rows keep authenticating until rotated. Returns False on
     any mismatch; timing-safe for both paths.
     """
+    # compare_digest raises TypeError on non-ASCII str operands; a stored
+    # digest is hex by construction, so anything else cannot match.
+    if not isinstance(stored, str) or not stored.isascii():
+        return False
     return any(hmac.compare_digest(d, stored) for d in token_digest_candidates(candidate))
 
 

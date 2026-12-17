@@ -7,14 +7,14 @@ the application to enable consistent monitoring, alerting, and forensic analysis
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from src.app.core.json_utils import json_dumps
 from src.app.core.logger import get_logger
 
 
-class SecurityEventType(str, Enum):
+class SecurityEventType(StrEnum):
     """Enumeration of all security event types.
 
     Covers all security features in the application for consistent categorization.

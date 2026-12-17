@@ -504,7 +504,7 @@ class AuditLogService:
             model=AuditLog,
             scope=ExplicitTenant(tenant_id=tenant_id, reason="audit:query_logs_with_total"),
         )
-        rows = result.unique().all()
+        rows: Any = result.unique().all()
         if rows:
             total = int(rows[0][1])
             logs = [row[0] for row in rows]

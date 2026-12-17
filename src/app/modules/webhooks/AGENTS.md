@@ -76,7 +76,7 @@ Scheduling decisions go through `get_retry_delays()` (reads live settings — th
 
 ### Send-time signing and idempotency
 
-The signature is computed at send time, per attempt, from the stored payload. The transmitted bytes are exactly the signed bytes (`content=payload_bytes`, never `json=`). The active secret is `signing_secret` when present, otherwise the legacy `secret`. A delivery lock (`webhook:deliver_lock:{delivery_id}`, 60 s TTL, ownership token) serializes concurrent attempts; a delivery already in a terminal state is never POSTed again. A non-2xx response records a breaker failure. A `4xx` other than `408` and `429` is permanent failure with no retry; every other outcome goes through `_handle_failure`. The retry enqueue happens after the commit that persists `attempt_count`/`next_retry_at`/`status`.
+The signature is computed at send time, per attempt, from the stored payload. The transmitted bytes are exactly the signed bytes (`content=payload_bytes`, never `json=`). The active secret is `signing_secret` when present, otherwise the legacy `secret`. A delivery lock (`webhook:deliver_lock:{delivery_id}`, 60 s TTL, ownership token) serializes concurrent attempts; a delivery already in a terminal state is never POSTed again. A non-2xx response records a breaker failure. A `4xx` other than `408` and `429` is permanent failure with no retry; every other outcome goes through `_handle_failure`. The retry enqueue happens after the commit that persists `attempt_count`/`next_retry_at`/`status`. `deliver` delegates request serialization/signing to `_build_delivery_request` and HTTP outcome bookkeeping to `_record_delivery_outcome`; `_handle_failure` returns the enqueue tuple and never spawns it.
 
 ### Stuck-delivery recovery
 

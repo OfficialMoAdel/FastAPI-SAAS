@@ -21,13 +21,16 @@ _webhook_http_client: httpx.AsyncClient | None = None
 
 # Webhook-specific timeout configuration
 # Longer timeout for webhook delivery (external endpoints may be slow)
-# INFO-W-config FIX: values now come from settings.webhooks (were hardcoded).
-from src.app.core.config import settings as _webhook_settings
+# INFO-W-config FIX: values come from settings.webhooks (were hardcoded).
+# Built lazily from live settings (not frozen at import time) so settings
+# overrides applied after import are honoured when the client is created.
+def _webhook_timeout() -> httpx.Timeout:
+    from src.app.core.config import settings as _webhook_settings
 
-WEBHOOK_TIMEOUT = httpx.Timeout(
-    timeout=float(_webhook_settings.webhooks.WEBHOOK_HTTP_TIMEOUT_SECONDS),
-    connect=float(_webhook_settings.webhooks.WEBHOOK_HTTP_CONNECT_TIMEOUT_SECONDS),
-)
+    return httpx.Timeout(
+        timeout=float(_webhook_settings.webhooks.WEBHOOK_HTTP_TIMEOUT_SECONDS),
+        connect=float(_webhook_settings.webhooks.WEBHOOK_HTTP_CONNECT_TIMEOUT_SECONDS),
+    )
 
 # Connection pool limits for webhook delivery
 WEBHOOK_LIMITS = httpx.Limits(
@@ -94,7 +97,7 @@ async def get_webhook_http_client() -> httpx.AsyncClient:
                 )
                 _webhook_http_client = httpx.AsyncClient(
                     transport=transport,
-                    timeout=WEBHOOK_TIMEOUT,
+                    timeout=_webhook_timeout(),
                     follow_redirects=False,  # Don't follow redirects for security
                 )
                 logger.debug("Created shared webhook HTTP client")

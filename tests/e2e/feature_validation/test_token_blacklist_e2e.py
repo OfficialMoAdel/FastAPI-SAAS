@@ -15,9 +15,9 @@ Test Flow:
 import logging
 import time
 
+import jwt
 import pytest
 from httpx import AsyncClient
-from jose import jwt
 
 from src.app.core.utils import cache as _cache_module
 
@@ -83,7 +83,7 @@ async def test_token_blacklist_full_flow(authenticated_user: dict, client: Async
         blacklist_key = "token:blacklist"
 
         # Check if token in sorted set
-        decoded = jwt.get_unverified_claims(token)
+        decoded = jwt.decode(token, options={"verify_signature": False})
         jti_key = f"jti:{decoded.get('jti')}"
         score = await redis_client.zscore(blacklist_key, jti_key)
         log_step("Redis blacklist check", token_found=score is not None, score=score)
@@ -129,7 +129,7 @@ async def test_blacklist_expiration(authenticated_user: dict, client: AsyncClien
     if redis_client:
         log_step("Verifying token in Redis blacklist")
         blacklist_key = "token:blacklist"
-        decoded = jwt.get_unverified_claims(token)
+        decoded = jwt.decode(token, options={"verify_signature": False})
         jti_key = f"jti:{decoded.get('jti')}"
         score = await redis_client.zscore(blacklist_key, jti_key)
         assert score is not None, "Token should be in blacklist"

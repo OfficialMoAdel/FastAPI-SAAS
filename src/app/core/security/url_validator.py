@@ -30,9 +30,14 @@ BLOCKED_NETWORKS = [
     ipaddress.ip_network("240.0.0.0/4"),  # Reserved for future use
     ipaddress.ip_network("255.255.255.255/32"),  # Broadcast
     # IPv6 equivalents
+    ipaddress.ip_network("::/128"),  # IPv6 unspecified
     ipaddress.ip_network("::1/128"),  # IPv6 loopback
     ipaddress.ip_network("fc00::/7"),  # IPv6 unique local
     ipaddress.ip_network("fe80::/10"),  # IPv6 link-local
+    ipaddress.ip_network("ff00::/8"),  # IPv6 multicast
+    ipaddress.ip_network("64:ff9b::/96"),  # NAT64 well-known prefix (RFC 6052)
+    ipaddress.ip_network("2002::/16"),  # 6to4 (RFC 3056)
+    ipaddress.ip_network("2001::/32"),  # Teredo (RFC 4380)
     ipaddress.ip_network("fd00:ec2::254/128"),  # AWS IPv6 metadata
     # Container / Orchestration networks (Phase 1 Fix)
     ipaddress.ip_network("10.244.0.0/14"),  # Kubernetes pods (Flannel)
@@ -65,6 +70,27 @@ class SSRFProtectionError(Exception):
     pass
 
 
+_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _extract_embedded_ipv4s(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> list[ipaddress.IPv4Address]:
+    """Extract any IPv4 addresses embedded inside IPv6 transition mechanisms."""
+    if not isinstance(ip_obj, ipaddress.IPv6Address):
+        return []
+    embedded: list[ipaddress.IPv4Address] = []
+    if ip_obj.ipv4_mapped:
+        embedded.append(ip_obj.ipv4_mapped)
+    if ip_obj.sixtofour:
+        embedded.append(ip_obj.sixtofour)
+    if ip_obj.teredo:
+        embedded.extend(ip_obj.teredo)
+    if ip_obj in _NAT64_PREFIX:
+        embedded.append(ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF))
+    return embedded
+
+
 def is_ip_blocked(ip: str) -> bool:
     """Check if an IP address is in a blocked range.
 
@@ -77,11 +103,13 @@ def is_ip_blocked(ip: str) -> bool:
     """
     try:
         ip_obj = ipaddress.ip_address(ip)
-        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
-            ip_obj = ip_obj.ipv4_mapped
-        for network in BLOCKED_NETWORKS:
-            if ip_obj in network:
+        candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj, *_extract_embedded_ipv4s(ip_obj)]
+        for candidate in candidates:
+            if not candidate.is_global:
                 return True
+            for network in BLOCKED_NETWORKS:
+                if candidate in network:
+                    return True
         return False
     except ValueError:
         # Invalid IP address format
@@ -106,9 +134,8 @@ def is_metadata_ip(ip: str) -> bool:
         ip_obj = ipaddress.ip_address(ip)
     except ValueError:
         return True
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
-        ip_obj = ip_obj.ipv4_mapped
-    return any(ip_obj in network for network in METADATA_NETWORKS)
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj, *_extract_embedded_ipv4s(ip_obj)]
+    return any(candidate in network for candidate in candidates for network in METADATA_NETWORKS)
 
 
 async def validate_webhook_url(url: str, allow_internal: bool = False) -> str:

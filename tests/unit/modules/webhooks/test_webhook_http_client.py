@@ -7,7 +7,7 @@ import pytest
 from src.app.modules.webhooks import http_client
 from src.app.modules.webhooks.http_client import (
     WEBHOOK_LIMITS,
-    WEBHOOK_TIMEOUT,
+    _webhook_timeout,
     close_webhook_http_client,
     get_webhook_http_client,
     reset_webhook_http_client,
@@ -27,9 +27,10 @@ class TestWebhookHttpClientConfig:
 
     def test_timeout_constants(self):
         """Should have correct timeout constants."""
-        # WEBHOOK_TIMEOUT is an httpx.Timeout object
-        assert WEBHOOK_TIMEOUT.read == 30.0
-        assert WEBHOOK_TIMEOUT.connect == 10.0
+        # _webhook_timeout() builds an httpx.Timeout from live settings
+        timeout = _webhook_timeout()
+        assert timeout.read == 30.0
+        assert timeout.connect == 10.0
 
     def test_limit_constants(self):
         """Should have correct connection limit constants."""

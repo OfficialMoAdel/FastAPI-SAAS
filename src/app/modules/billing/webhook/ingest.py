@@ -54,8 +54,12 @@ def derive_and_attach_tenant(event: Any) -> None:
     stripe_subscription_id / invoice / charge id — never trust this field
     for authorization or writes.
     """
-    obj = event.get("data", {}).get("object", {}) if isinstance(event, dict) else {}
-    metadata_tenant = obj.get("metadata", {}).get("tenant_id") or obj.get("client_reference_id")
+    raw_data = event.get("data") if isinstance(event, dict) else None
+    raw_obj = raw_data.get("object") if isinstance(raw_data, dict) else None
+    obj = raw_obj if isinstance(raw_obj, dict) else {}
+    raw_meta = obj.get("metadata")
+    meta = raw_meta if isinstance(raw_meta, dict) else {}
+    metadata_tenant = meta.get("tenant_id") or obj.get("client_reference_id")
     if metadata_tenant:
         try:
             hint = str(UUID(str(metadata_tenant)))

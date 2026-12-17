@@ -55,6 +55,7 @@ def get_file_service(db: AsyncSession = Depends(async_get_db)) -> StorageService
     response_model=FileUploadResponse,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(requires_permission(Permission.FILES_WRITE))],
+    form_limits={"max_files": 1},
 )
 async def upload_file(
     ctx: RequestContextDep,

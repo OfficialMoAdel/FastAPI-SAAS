@@ -254,12 +254,12 @@ import count_broad_excepts as counter  # noqa: E402
 # behind one Lua call; any script error must fall back to the two sequential
 # calls rather than fail open, which added 6 broad-except sites:
 # jwt_service.py (+3), token_blacklist_cache.py (+2), auth/service.py (+1).
-#: 391 -> 389. Lowered, RE-MEASURED, by deleting the dead
-#: ``core/utils/cache/stampede.py`` (plan 003): nothing imported
-#: ``get_with_stampede_protection`` any more, and the module carried two blind
-#: ``except Exception`` handlers that went with it. Re-measured with
-#: scripts/count_broad_excepts.py.
-BROAD_EXCEPT_BASELINE = 389
+#: 389 -> 390. Raised, deliberately and RE-MEASURED, by the two
+#: ``except BaseException`` cleanup guards in ``local_storage.py::upload``
+#: (removing a half-written temp file before re-raising), offset by one
+#: removed ``except Exception`` in ``billing/webhook/idempotency.py``.
+#: Re-measured with scripts/count_broad_excepts.py.
+BROAD_EXCEPT_BASELINE = 390
 
 #: The files muse 22 triaged. BLE001 is enforced on each (the per-file-ignores
 #: in pyproject.toml no longer blanket-exempt them), so these are also the

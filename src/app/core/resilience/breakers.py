@@ -109,8 +109,9 @@ def reset_all_circuit_breakers() -> None:
     it lazily for the existing import sites.
     """
     from src.app.core.resilience.db_circuit_breaker import db_circuit
+    from src.app.core.security.token_blacklist_cache import token_cache_circuit
 
-    for breaker in (webhook_circuit, email_circuit, arq_circuit, db_circuit):
+    for breaker in (webhook_circuit, email_circuit, arq_circuit, db_circuit, token_cache_circuit):
         breaker.reset()
         breaker.reset_lock()
     # P2-B: scoped webhook breakers are registry-owned test-isolation state too.

@@ -84,6 +84,8 @@ def _coerce_to_field_type(key: str, value: Any) -> Any:
     is the single declaration of which fields are overridable.
     """
     field = type(settings.security).model_fields[key]
+    if field.annotation is None:
+        raise ValueError(f"security field {key!r} has no annotation to coerce to")
     raw = value.strip() if isinstance(value, str) else value
     return TypeAdapter(field.annotation).validate_python(raw)
 

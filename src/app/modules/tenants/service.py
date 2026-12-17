@@ -1,7 +1,7 @@
 """Tenant service layer - encapsulates all tenant business logic."""
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
@@ -272,6 +272,7 @@ class TenantService(BaseService[Tenant]):
             created_tenant = await self.crud.create(
                 db=self.db,
                 object=tenant,
+                schema_to_select=TenantResponse,
             )
         except IntegrityError:
             logger.warning(
@@ -281,11 +282,15 @@ class TenantService(BaseService[Tenant]):
             raise DuplicateError("slug", tenant.slug)
 
         # P2-5: Always use optimized dict construction
-        result = _tenant_to_dict(created_tenant)  # type: ignore[arg-type]
+        result = (
+            created_tenant
+            if isinstance(created_tenant, dict)
+            else _tenant_to_dict(cast(Tenant, created_tenant))
+        )
 
         # FIXED: Cache the newly created tenant for immediate lookup
-        if created_tenant is not None:
-            await self._cache_tenant(created_tenant)
+        if result:
+            await self._cache_tenant(result)
 
         # Invalidate the negative cache so newly created tenants aren't hidden
         # (adapter is None-safe: noop when Redis is down).

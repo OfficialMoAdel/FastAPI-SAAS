@@ -7,11 +7,11 @@ consistent state management across the application.
 """
 
 from collections.abc import Mapping
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 
-class SubscriptionStatus(str, Enum):
+class SubscriptionStatus(StrEnum):
     """Valid subscription statuses.
 
     Maps to UserSubscription.status field values.

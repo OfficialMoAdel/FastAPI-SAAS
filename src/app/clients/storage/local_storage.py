@@ -14,6 +14,8 @@ Usage:
 
 
 import asyncio
+import os
+import uuid
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import BinaryIO
@@ -64,6 +66,9 @@ class LocalStorage(StorageProvider):
         Raises:
             ValueError: If path attempts directory traversal.
         """
+        if not path or not path.strip() or path.endswith(("/", "\\")):
+            raise ValueError("Invalid path: must reference a file inside base_path")
+
         # Prevent directory traversal attacks.
         # BUG FIX: Use Path.is_relative_to() (Python 3.9+) which is both
         # cross-platform (works with both / and \ separators) and semantically
@@ -74,16 +79,19 @@ class LocalStorage(StorageProvider):
         # BUG FIX: Handle Windows path casing issues during concurrent directory creation.
         # Path.resolve() can return different drive letter casing (e.g. C: vs c:)
         # depending on whether the path exists at the exact microsecond it is called.
-        import os
         if os.name == "nt":
             norm_full = os.path.normcase(str(full_path))
             norm_base = os.path.normcase(str(resolved_base))
+            if norm_full == norm_base:
+                raise ValueError("Invalid path: must reference a file inside base_path")
             # Compare against base + separator: a bare startswith(norm_base)
             # would accept sibling dirs sharing the prefix (C:\uploads2 passes
             # a C:\uploads check) — the exact traversal this guard must block.
-            if norm_full != norm_base and not norm_full.startswith(norm_base + os.sep):
+            if not norm_full.startswith(norm_base + os.sep):
                 raise ValueError("Invalid path: directory traversal detected")
         else:
+            if full_path == resolved_base:
+                raise ValueError("Invalid path: must reference a file inside base_path")
             if not full_path.is_relative_to(resolved_base):
                 raise ValueError("Invalid path: directory traversal detected")
 
@@ -111,21 +119,36 @@ class LocalStorage(StorageProvider):
             # Create parent directories
             await aiofiles.os.makedirs(full_path.parent, exist_ok=True)
 
-            # Stream content to file to prevent memory exhaustion
+            # Stream content to a unique temp file and atomically replace on success
+            # so a mid-stream failure never leaves a truncated file at full_path.
+            tmp_path = full_path.parent / f".{full_path.name}.{uuid.uuid4().hex}.tmp"
             size = 0
-            async with aiofiles.open(full_path, "wb") as f:
-                while True:
-                    # Read chunk in thread to avoid blocking event loop
-                    chunk = await asyncio.to_thread(file.read, CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    await f.write(chunk)
-                    size += len(chunk)
+            try:
+                async with aiofiles.open(tmp_path, "wb") as f:
+                    while True:
+                        # Read chunk in thread to avoid blocking event loop
+                        chunk = await asyncio.to_thread(file.read, CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        await f.write(chunk)
+                        size += len(chunk)
+                await asyncio.to_thread(os.replace, tmp_path, full_path)
+            except BaseException:
+                if await aiofiles.os.path.exists(tmp_path):
+                    await aiofiles.os.remove(tmp_path)
+                raise
 
             # Store metadata (mime type) in a sidecar file
             meta_path = full_path.with_suffix(full_path.suffix + ".meta")
-            async with aiofiles.open(meta_path, "w") as f:
-                await f.write(mime_type)
+            meta_tmp_path = meta_path.parent / f".{meta_path.name}.{uuid.uuid4().hex}.tmp"
+            try:
+                async with aiofiles.open(meta_tmp_path, "w") as f:
+                    await f.write(mime_type)
+                await asyncio.to_thread(os.replace, meta_tmp_path, meta_path)
+            except BaseException:
+                if await aiofiles.os.path.exists(meta_tmp_path):
+                    await aiofiles.os.remove(meta_tmp_path)
+                raise
 
             logger.info("Uploaded file", path=path, size=size)
             return StorageResult(success=True, path=path, size=size)
@@ -231,11 +254,14 @@ class LocalStorage(StorageProvider):
             # Ensure base path exists
             await aiofiles.os.makedirs(self._base_path, exist_ok=True)
 
-            # Test write access with a temp file
-            test_file = self._base_path / ".write_test"
-            async with aiofiles.open(test_file, "w") as f:
-                await f.write("test")
-            await aiofiles.os.remove(test_file)
+            # Test write access with a unique temp file so concurrent health checks never race
+            test_file = self._base_path / f".write_test.{uuid.uuid4().hex}"
+            try:
+                async with aiofiles.open(test_file, "w") as f:
+                    await f.write("test")
+            finally:
+                if await aiofiles.os.path.exists(test_file):
+                    await aiofiles.os.remove(test_file)
 
             return True
         except Exception as e:

@@ -184,7 +184,7 @@ class TestAuthServiceLockout:
 
             # Check Lua script received 900 seconds as lockout duration arg
             call_args = mock_redis.eval.call_args
-            assert call_args[0][4] == "900"  # ARGV[2] = lockout duration (str)
+            assert call_args[0][3] == "900"  # ARGV[1] = lockout duration (str)
 
     @pytest.mark.asyncio
     async def test_successful_login_clears_lockout_counter(

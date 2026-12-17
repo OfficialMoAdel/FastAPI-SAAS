@@ -145,6 +145,9 @@ class CredentialEncryption:
                 logger.warning("Failed to initialize previous key", error=e)
 
         self._multi_fernet = MultiFernet(fernets)
+        # Instance key state for diagnostics. Stored here because the Rust
+        # MultiFernet exposes no public/introspectable fernets list.
+        self._has_previous_key = len(fernets) > 1
 
     def encrypt_credential(self, credential_data: bytes) -> bytes:
         """Encrypt credential data with version prefix.
@@ -191,11 +194,20 @@ class CredentialEncryption:
             DecryptionError: If the data is tampered or from a different key.
         """
         try:
-            # Check for version prefix
-            if encrypted_data.startswith(b"v") and b":" in encrypted_data[:5]:
+            # Check for version prefix. Only treat "v<digits>:" as a version
+            # prefix; legacy ciphertext that merely starts with b"v" and has an
+            # early ":" (e.g. b"vabc:...") must fall through to the legacy path
+            # instead of raising ValueError in int().
+            _prefix_end = encrypted_data.index(b":") + 1 if b":" in encrypted_data[:5] else -1
+            _version_segment = encrypted_data[1 : _prefix_end - 1] if _prefix_end > 0 else b""
+            if (
+                encrypted_data.startswith(b"v")
+                and _prefix_end > 0
+                and _version_segment.isdigit()
+            ):
                 # Parse version
-                prefix_end = encrypted_data.index(b":") + 1
-                version = int(encrypted_data[1 : prefix_end - 1])
+                prefix_end = _prefix_end
+                version = int(_version_segment)
                 actual_encrypted = encrypted_data[prefix_end:]
 
                 logger.debug(
@@ -232,7 +244,10 @@ class CredentialEncryption:
                 # Tell the operator which key state produced this verdict, without
                 # leaking key material: whether a rotation key is configured at
                 # all is the single most useful fact here.
-                has_previous_key=_get_previous_key_from_settings() is not None,
+                # Reflect this instance's actual key state (a previous key
+                # loaded into the MultiFernet at construction), not a
+                # re-read of settings.
+                has_previous_key=self._has_previous_key,
             )
             raise DecryptionError(
                 "Failed to decrypt: this row was encrypted with a different key. The usual cause is a "

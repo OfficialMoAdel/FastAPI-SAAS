@@ -14,12 +14,12 @@ for why the outbound package must not eagerly import the vendor adapters.
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 
 __all__ = ["StorageProviderType"]
 
 
-class StorageProviderType(str, Enum):
+class StorageProviderType(StrEnum):
     """Supported storage provider types."""
 
     S3 = "s3"

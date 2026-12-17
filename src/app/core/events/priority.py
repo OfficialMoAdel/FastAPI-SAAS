@@ -1,9 +1,9 @@
 """Event priority levels."""
 
-from enum import Enum
+from enum import StrEnum
 
 
-class EventPriority(str, Enum):
+class EventPriority(StrEnum):
     """Event priority levels."""
 
     CRITICAL = "CRITICAL"

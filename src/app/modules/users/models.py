@@ -2,7 +2,7 @@ import uuid as uuid_pkg
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from uuid6 import uuid7
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 class User(Base, kw_only=True):
     __tablename__ = "users"
-    __table_args__: tuple[Index | UniqueConstraint, ...] = (
+    __table_args__ = (
         # SECURITY FIX: Use partial unique indexes to allow re-registration of soft-deleted emails/usernames
         # This prevents "unique constraint slots" being occupied by deleted records.
         Index(

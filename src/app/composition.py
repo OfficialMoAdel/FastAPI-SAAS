@@ -474,6 +474,16 @@ def create_application(
     if lifespan is None:
         lifespan = lifespan_factory(settings, create_tables_on_start=create_tables_on_start)
 
+    # P0.2: Default multipart parser limits inherited by all routes
+    kwargs.setdefault(
+        "form_limits",
+        {
+            "max_files": settings.app.MULTIPART_MAX_FILES,
+            "max_fields": settings.app.MULTIPART_MAX_FIELDS,
+            "max_part_size": settings.app.MULTIPART_MAX_PART_SIZE,
+        },
+    )
+
     application = FastAPI(lifespan=lifespan, **kwargs)
     # S-21 / #11: the admin panel mounts during the lifespan, which runs
     # AFTER this function returns — so `_init_admin` is reached via the phase

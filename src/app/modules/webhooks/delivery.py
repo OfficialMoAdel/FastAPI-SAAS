@@ -173,7 +173,206 @@ def _spawn_enqueue(delivery_id: UUID, defer_by: int, tenant_id: UUID | None) -> 
 # ---------------------------------------------------------------------------
 
 
-async def deliver(db: AsyncSession, delivery_id: UUID, endpoint: WebhookEndpoint | None = None) -> WebhookDelivery:  # noqa: C901
+def _build_delivery_request(
+    delivery: WebhookDelivery, endpoint: WebhookEndpoint
+) -> tuple[bytes, dict[str, str]]:
+    """Serialize and sign the payload at send time, returning body and headers.
+
+    CRITICAL: uses pre-serialized bytes (content=) instead of json= to prevent
+    httpx double serialization, and the payload is serialized ONCE with
+    sort_keys=True to match the HMAC signature.
+    """
+    # W1+W2+S-4 FIX: serialize and sign AT SEND TIME, per attempt.
+    #
+    # Previously the signature was computed at trigger time over a
+    # pre-persistence dict while transmitted bytes were re-serialized after
+    # a JSONB round-trip - any value/type normalization silently broke
+    # consumer-side HMAC. The timestamp header came from delivery.created_at,
+    # so retries older than the 300s replay tolerance were always rejected.
+    #
+    # Now: one serialization of stored payload, signed with a fresh timestamp
+    # (Stripe-style `t=...,v1=...`), so sign/send share identical bytes and
+    # retries carry a valid stamp.
+    import time as _time
+
+    send_timestamp = int(_time.time())
+    # R3-01: canonical bytes owned by signer; reused for HTTP content so
+    # transmitted bytes == signed bytes (json.dumps sort_keys contract).
+    payload_bytes = canonical_payload_bytes(delivery.payload)
+    # P1-5 FIX: prefer signing_secret (what rotate_signing_secret rotates)
+    # over the legacy secret - mirroring the trigger path's preference in
+    # service.py. Previously the wire signature was always computed from
+    # endpoint.secret, so rotation never took effect on delivered headers and
+    # a compromised secret could not be revoked.
+    if endpoint.signing_secret:
+        active_secret = decrypt_data(endpoint.signing_secret)
+    else:
+        active_secret = decrypt_data(endpoint.secret)
+    signature_header = sign_canonical_bytes(payload_bytes, active_secret, send_timestamp)
+    if (
+        endpoint.old_signing_secret
+        and endpoint.old_secret_expires_at
+        and isinstance(endpoint.old_secret_expires_at, datetime)
+    ):
+        expires_at = endpoint.old_secret_expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        if expires_at > datetime.now(UTC):
+            try:
+                # P0-5: Stripe rotation format is ONE timestamp with
+                # multiple signatures: t=<ts>,v1=<active>,v1=<old>.
+                # Appending a full second `t=...,v1=...` pair produced
+                # `t=A,v1=X,t=A,v1=Y`, which third-party Stripe-compatible
+                # verifiers reject. The in-repo verifier accepts both
+                # forms (it collects every v1= segment).
+                old_digest = sign_canonical_bytes(
+                    payload_bytes, decrypt_data(endpoint.old_signing_secret), send_timestamp
+                )
+                signature_header = f"{signature_header},v1={old_digest.split('v1=', 1)[1]}"
+            except Exception as old_sig_err:
+                logger.error(
+                    "webhook_old_signing_secret_decryption_failed",
+                    endpoint_id=str(endpoint.id),
+                    error=old_sig_err,
+                )
+
+    headers = {
+        "Content-Type": "application/json",
+        "X-Webhook-Signature": signature_header,
+        "X-Webhook-Event": delivery.event_type,
+        "X-Webhook-ID": str(delivery.id),
+        "X-Webhook-Timestamp": str(send_timestamp),
+    }
+    return payload_bytes, headers
+
+
+async def _load_delivery_for_attempt(
+    db: AsyncSession,
+    delivery_id: UUID,
+    endpoint: WebhookEndpoint | None,
+) -> tuple[WebhookDelivery, WebhookEndpoint | None]:
+    """Load delivery + endpoint; return ``(delivery, None)`` if already terminal."""
+    if endpoint is None:
+        stmt = (
+            select(WebhookDelivery)
+            .options(selectinload(WebhookDelivery.webhook_endpoint))
+            .where(WebhookDelivery.id == delivery_id)
+        )
+    else:
+        stmt = select(WebhookDelivery).where(WebhookDelivery.id == delivery_id)
+
+    result = await db.execute(stmt)
+    delivery = result.unique().scalar_one_or_none()
+    if not delivery:
+        raise ModelNotFoundError("WebhookDelivery", delivery_id)
+
+    # E8: a delivery that already reached a terminal state must not be
+    # POSTed again. The delivery lock serialises CONCURRENT attempts; it
+    # does not stop a LATER one (the recovery sweep and the retry ladder
+    # both re-enqueue). Without this check a DELIVERED row could be sent
+    # a second time and the receiver would see the same payload twice
+    # under the same X-Webhook-ID.
+    if delivery.status in (WebhookDeliveryStatus.DELIVERED, WebhookDeliveryStatus.FAILED):
+        logger.info(
+            "webhook_delivery_already_terminal",
+            delivery_id=str(delivery_id),
+            status=delivery.status.value,
+        )
+        return delivery, None
+
+    if endpoint is None:
+        endpoint = delivery.webhook_endpoint
+    if not endpoint:
+        raise ModelNotFoundError("WebhookEndpoint", delivery.webhook_endpoint_id)
+    return delivery, endpoint
+
+
+def _defer_for_open_circuit(delivery: WebhookDelivery, breaker: Any, delivery_id: UUID) -> int:
+    """Update delivery for a circuit-open deferral and return the delay in seconds."""
+    import time
+
+    current_time = time.time()
+    # Clamp at 0: a breaker opened without a recorded failure time
+    # (or clock adjustments) otherwise yields a hugely negative window,
+    # scheduling next_retry_at in the past.
+    recovery_time = max(0.0, breaker.recovery_timeout - (current_time - breaker.last_failure_time))
+    logger.warning(
+        "webhook_circuit_open_delivery_skipped",
+        delivery_id=delivery_id,
+        recovery_in_s=recovery_time,
+    )
+    # W4 FIX: a circuit-open skip is NOT a delivery attempt. Previously
+    # attempt_count was incremented here, so ~6 consecutive open ticks
+    # exhausted WEBHOOK_RETRY_DELAYS and pushed the delivery to
+    # permanent FAILED with zero HTTP attempts ever made. Now we only
+    # defer until the breaker recovers, keeping the retry budget intact.
+    recovery_delay = max(1, int(recovery_time))
+    delivery.next_retry_at = datetime.now(UTC) + timedelta(seconds=recovery_delay)
+    delivery.response_body = f"Circuit breaker open. Skipped. Recovery in {recovery_time:.1f}s"
+    return recovery_delay
+
+
+async def _validate_ssrf_or_mark_failed(
+    delivery: WebhookDelivery,
+    endpoint: WebhookEndpoint,
+) -> str | None:
+    """Validate endpoint URL for SSRF; mark delivery FAILED and return None if blocked."""
+    # W8 FIX: the HTTPS scheme check is always enforced; the
+    # WEBHOOK_ALLOW_INTERNAL_URLS kill switch only relaxes the
+    # private-IP/hostname checks, it no longer disables validation.
+    # Returns the pinned IP used via httpx extensions to prevent DNS rebinding.
+    try:
+        return await validate_webhook_url(
+            endpoint.url,
+            allow_internal=settings.app.WEBHOOK_ALLOW_INTERNAL_URLS,
+        )
+    except SSRFProtectionError as e:
+        logger.error(
+            "webhook_ssrf_blocked",
+            delivery_id=str(delivery.id),
+            endpoint_url=endpoint.url,
+            error=str(e),
+        )
+        await audit(
+            action="webhook.ssrf_blocked",
+            entity_type="webhook_delivery",
+            entity_id=delivery.id,
+            tenant_id=endpoint.tenant_id,
+            details={"endpoint_url": endpoint.url, "error": str(e)},
+            guarantee=AuditGuarantee.BEST_EFFORT,
+        )
+        delivery.status = WebhookDeliveryStatus.FAILED
+        delivery.response_body = f"SSRF protection: {e}"
+        return None
+
+
+async def _attempt_http_delivery(
+    endpoint_url: str,
+    payload_bytes: bytes,
+    headers: dict[str, str],
+    validated_ip: str,
+) -> tuple[Any, Exception | None, Exception | None]:
+    """Execute the HTTP POST with the pinned IP, returning ``(response, circuit_error, http_error)``."""
+    from src.app.core.utils.circuit_breaker import CircuitBreakerOpen
+
+    try:
+        client = await get_webhook_http_client()
+        # CRIT-2 FIX: Use content= with pre-serialized bytes instead of json=
+        # This ensures the transmitted bytes match what was signed
+        response = await client.post(
+            endpoint_url,
+            content=payload_bytes,
+            headers=headers,
+            extensions={"resolved_ip": validated_ip},
+        )
+        return response, None, None
+    except CircuitBreakerOpen as e:
+        return None, e, None
+    except Exception as e:
+        return None, None, e
+
+
+async def deliver(db: AsyncSession, delivery_id: UUID, endpoint: WebhookEndpoint | None = None) -> WebhookDelivery:
     """Deliver a webhook (called by background task).
 
     Implements retry logic with exponential backoff and circuit breaker protection.
@@ -181,7 +380,6 @@ async def deliver(db: AsyncSession, delivery_id: UUID, endpoint: WebhookEndpoint
     CRITICAL: Uses content= instead of json= to prevent httpx double serialization.
     The payload is serialized ONCE with sort_keys=True to match the HMAC signature.
     """
-
     # P2.17 FIX: serialize delivery by id to prevent double delivery when the
     # same delivery_id is enqueued twice (e.g. a retry scheduled while the
     # original is still in flight). A short-lived Redis lock ensures only one
@@ -190,7 +388,7 @@ async def deliver(db: AsyncSession, delivery_id: UUID, endpoint: WebhookEndpoint
     # down the claim reports not-held and delivery proceeds unserialized).
     from src.app.core.cache.client import cache_client
     from src.app.core.resilience.registry import get_webhook_breaker
-    from src.app.core.utils.circuit_breaker import CircuitBreakerOpen, CircuitState
+    from src.app.core.utils.circuit_breaker import CircuitState
 
     _lock_key = f"webhook:deliver_lock:{delivery_id}"
     # D8: the lock carries an OWNERSHIP TOKEN, and the release is
@@ -209,305 +407,140 @@ async def deliver(db: AsyncSession, delivery_id: UUID, endpoint: WebhookEndpoint
     # before the try so the finally below can release the slot on EVERY exit
     # path — including the ones that never reach the gate.
     breaker: Any = None
-    # The LEASE this delivery claimed, or None. The gate returns an ownership
-    # token (not a bool), so the release below cannot clear a claim another
-    # delivery took after this one's admission.
     probe_claimed: int | None = None
 
     try:
-        # Get delivery record (skips selectinload if endpoint is already pre-resolved)
-        if endpoint is None:
-            stmt = (
-                select(WebhookDelivery)
-                .options(selectinload(WebhookDelivery.webhook_endpoint))
-                .where(WebhookDelivery.id == delivery_id)
-            )
-        else:
-            stmt = select(WebhookDelivery).where(WebhookDelivery.id == delivery_id)
-
-        result = await db.execute(stmt)
-        delivery = result.unique().scalar_one_or_none()
-        if not delivery:
-            raise ModelNotFoundError("WebhookDelivery", delivery_id)
-
-        # E8: a delivery that already reached a terminal state must not be
-        # POSTed again. The delivery lock serialises CONCURRENT attempts; it
-        # does not stop a LATER one (the recovery sweep and the retry ladder
-        # both re-enqueue). Without this check a DELIVERED row could be sent
-        # a second time and the receiver would see the same payload twice
-        # under the same X-Webhook-ID.
-        if delivery.status in (WebhookDeliveryStatus.DELIVERED, WebhookDeliveryStatus.FAILED):
-            logger.info(
-                "webhook_delivery_already_terminal",
-                delivery_id=str(delivery_id),
-                status=delivery.status.value,
-            )
+        delivery, resolved_endpoint = await _load_delivery_for_attempt(db, delivery_id, endpoint)
+        if resolved_endpoint is None:
             return delivery
 
-        # Access pre-resolved or eagerly loaded endpoint
-        if endpoint is None:
-            endpoint = delivery.webhook_endpoint
-        if not endpoint:
-            raise ModelNotFoundError("WebhookEndpoint", delivery.webhook_endpoint_id)
-        # Check circuit breaker before attempting delivery
-        # P2-B: scoped per endpoint — one dead receiver must not trip deliveries
-        # for every other tenant/endpoint sharing the process.
-        breaker = get_webhook_breaker(str(endpoint.id))
-        # D7: `is_closed` is True during the virtual HALF_OPEN, so every
-        # concurrent delivery passed the gate and a recovering endpoint took
-        # the whole burst. The breaker now admits every delivery while
-        # CLOSED, none while OPEN, and exactly ONE while HALF_OPEN (the
-        # probe); the deliveries that are not the probe are deferred to the
-        # retry ladder, exactly as an OPEN circuit defers them.
-        # Fast path: CLOSED admits without the lock and owns no probe. Every
-        # other state goes through the gate, which returns the lease token.
+        # P2-B: circuit breaker scoped per endpoint — one dead receiver must not
+        # trip deliveries for every other tenant/endpoint sharing the process.
+        # D7: CLOSED admits without the lock; HALF_OPEN admits exactly ONE probe.
+        breaker = get_webhook_breaker(str(resolved_endpoint.id))
         if breaker.state == CircuitState.CLOSED:
             allowed, probe_claimed = True, None
         else:
             allowed, probe_claimed = await breaker.allow_single_flight_with_claim()
         if not allowed:
-            import time
-
-            current_time = time.time()
-            # Clamp at 0: a breaker opened without a recorded failure time
-            # (or clock adjustments) otherwise yields a hugely negative window,
-            # scheduling next_retry_at in the past.
-            recovery_time = max(0.0, breaker.recovery_timeout - (current_time - breaker.last_failure_time))
-            logger.warning(
-                "webhook_circuit_open_delivery_skipped",
-                delivery_id=delivery_id,
-                recovery_in_s=recovery_time,
-            )
-            # W4 FIX: a circuit-open skip is NOT a delivery attempt. Previously
-            # attempt_count was incremented here, so ~6 consecutive open ticks
-            # exhausted WEBHOOK_RETRY_DELAYS and pushed the delivery to
-            # permanent FAILED with zero HTTP attempts ever made. Now we only
-            # defer until the breaker recovers, keeping the retry budget intact.
-            recovery_delay = max(1, int(recovery_time))
-            delivery.next_retry_at = datetime.now(UTC) + timedelta(seconds=recovery_delay)
-            delivery.response_body = f"Circuit breaker open. Skipped. Recovery in {recovery_time:.1f}s"
+            recovery_delay = _defer_for_open_circuit(delivery, breaker, delivery_id)
             await db.commit()
-            # F25: _spawn_enqueue catches RuntimeError internally and never
-            # re-raises — the outer handler was dead code. Call directly; a
-            # lost enqueue is the recovery cron's job (safety net by design).
+            # F25: _spawn_enqueue catches RuntimeError internally; a lost enqueue
+            # is the recovery cron's job (safety net by design).
             _spawn_enqueue(delivery_id, recovery_delay, delivery.tenant_id)
             return delivery
 
-        # D6: the probe slot is released on EVERY exit path below (success,
-        # failure, the SSRF early return, a cancellation). A claim that is
-        # never released blocks this endpoint's next recovery window.
-        # `probe_claimed` comes from the gate itself: a call admitted while
-        # CLOSED does not own a probe and must not release one on exit. The
-        # release is ownership-checked, so it is a no-op when the lease has
-        # already been released or belongs to a newer claim.
+        payload_bytes, headers = _build_delivery_request(delivery, resolved_endpoint)
 
-        # W1+W2+S-4 FIX: serialize and sign AT SEND TIME, per attempt.
-        #
-        # Previously the signature was computed at trigger time over a
-        # pre-persistence dict while transmitted bytes were re-serialized after
-        # a JSONB round-trip - any value/type normalization silently broke
-        # consumer-side HMAC. The timestamp header came from delivery.created_at,
-        # so retries older than the 300s replay tolerance were always rejected.
-        #
-        # Now: one serialization of stored payload, signed with a fresh timestamp
-        # (Stripe-style `t=...,v1=...`), so sign/send share identical bytes and
-        # retries carry a valid stamp.
-        import time as _time
-
-        send_timestamp = int(_time.time())
-        # R3-01: canonical bytes owned by signer; reused for HTTP content so
-        # transmitted bytes == signed bytes (json.dumps sort_keys contract).
-        payload_bytes = canonical_payload_bytes(delivery.payload)
-        # P1-5 FIX: prefer signing_secret (what rotate_signing_secret rotates)
-        # over the legacy secret — mirroring the trigger path's preference in
-        # service.py. Previously the wire signature was always computed from
-        # endpoint.secret, so rotation never took effect on delivered headers and
-        # a compromised secret could not be revoked.
-        if endpoint.signing_secret:
-            active_secret = decrypt_data(endpoint.signing_secret)
-        else:
-            active_secret = decrypt_data(endpoint.secret)
-        signature_header = sign_canonical_bytes(payload_bytes, active_secret, send_timestamp)
-        if (
-            endpoint.old_signing_secret
-            and endpoint.old_secret_expires_at
-            and isinstance(endpoint.old_secret_expires_at, datetime)
-        ):
-            expires_at = endpoint.old_secret_expires_at
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=UTC)
-            if expires_at > datetime.now(UTC):
-                try:
-                    # P0-5: Stripe rotation format is ONE timestamp with
-                    # multiple signatures: t=<ts>,v1=<active>,v1=<old>.
-                    # Appending a full second `t=...,v1=...` pair produced
-                    # `t=A,v1=X,t=A,v1=Y`, which third-party Stripe-compatible
-                    # verifiers reject. The in-repo verifier accepts both
-                    # forms (it collects every v1= segment).
-                    old_digest = sign_canonical_bytes(
-                        payload_bytes, decrypt_data(endpoint.old_signing_secret), send_timestamp
-                    )
-                    signature_header = f"{signature_header},v1={old_digest.split('v1=', 1)[1]}"
-                except Exception as old_sig_err:
-                    logger.error(
-                        "webhook_old_signing_secret_decryption_failed",
-                        endpoint_id=str(endpoint.id),
-                        error=old_sig_err,
-                    )
-
-        # Prepare request headers
-        headers = {
-            "Content-Type": "application/json",
-            "X-Webhook-Signature": signature_header,
-            "X-Webhook-Event": delivery.event_type,
-            "X-Webhook-ID": str(delivery.id),
-            "X-Webhook-Timestamp": str(send_timestamp),
-        }
-
-        # Validate URL for SSRF protection before making request.
-        # W8 FIX: the HTTPS scheme check is always enforced; the
-        # WEBHOOK_ALLOW_INTERNAL_URLS kill switch only relaxes the
-        # private-IP/hostname checks, it no longer disables validation.
-        try:
-            validated_ip = await validate_webhook_url(
-                endpoint.url,
-                allow_internal=settings.app.WEBHOOK_ALLOW_INTERNAL_URLS,
-            )  # noqa: E501 - pinned IP, use extensions to prevent DNS rebinding
-        except SSRFProtectionError as e:
-            logger.error(
-                "webhook_ssrf_blocked",
-                delivery_id=str(delivery_id),
-                endpoint_url=endpoint.url,
-                error=str(e),
-            )
-
-            await audit(
-                action="webhook.ssrf_blocked",
-                entity_type="webhook_delivery",
-                entity_id=delivery_id,
-                tenant_id=endpoint.tenant_id,
-                details={"endpoint_url": endpoint.url, "error": str(e)},
-                guarantee=AuditGuarantee.BEST_EFFORT,
-            )
-
-            delivery.status = WebhookDeliveryStatus.FAILED
-            delivery.response_body = f"SSRF protection: {e}"
+        validated_ip = await _validate_ssrf_or_mark_failed(delivery, resolved_endpoint)
+        if validated_ip is None:
             await db.commit()
             return delivery
 
-        # Extract data needed for HTTP call before releasing DB connection
-        endpoint_url = endpoint.url
-
+        endpoint_url = resolved_endpoint.url
         # Release DB connection before making HTTP call to avoid holding
         # connection during network I/O (can take 100ms-30s)
         await db.commit()
 
-        # Attempt delivery with circuit breaker tracking (DB connection released)
-        response = None
-        http_error: Exception | None = None
-        circuit_error: Exception | None = None
-
-        try:
-            client = await get_webhook_http_client()
-            # CRIT-2 FIX: Use content= with pre-serialized bytes instead of json=
-            # This ensures the transmitted bytes match what was signed
-            response = await client.post(
-                endpoint_url,
-                content=payload_bytes,
-                headers=headers,
-                extensions={"resolved_ip": validated_ip},
-            )
-        except CircuitBreakerOpen as e:
-            circuit_error = e
-        except Exception as e:
-            http_error = e
+        response, circuit_error, http_error = await _attempt_http_delivery(
+            endpoint_url, payload_bytes, headers, validated_ip
+        )
 
         # Re-fetch delivery to re-attach to session after HTTP call
-        delivery = await db.get(WebhookDelivery, delivery_id)
-        if not delivery:
+        refetched = await db.get(WebhookDelivery, delivery_id)
+        if not refetched:
             raise ModelNotFoundError("WebhookDelivery", delivery_id)
+        delivery = refetched
 
         # S-41 FIX: accumulator for the post-commit retry enqueue.
-        pending_retry: tuple[UUID, int, UUID | None] | None = None
-
-        # Process HTTP result
-        if response is not None:
-            delivery.attempt_count += 1
-            delivery.response_status = response.status_code
-            delivery.response_status_code = response.status_code
-            # F26: response.text re-decodes per charset and raises on
-            # undecodable binary (job 500s instead of recording failure).
-            # Decode raw bytes with replacement so any payload is recordable.
-            delivery.response_body = bytes(response.content[:10000]).decode("utf-8", errors="replace")
-
-            if 200 <= response.status_code < 300:  # HTTP success range
-                # Success - record with circuit breaker
-                await breaker.record_success(probe_claimed)
-                delivery.status = WebhookDeliveryStatus.DELIVERED
-                delivery.delivered_at = datetime.now(UTC)
-                delivery.error_message = None
-                logger.info(
-                    "webhook_delivered",
-                    delivery_id=str(delivery_id),
-                    attempt_count=delivery.attempt_count,
-                )
-            else:
-                # HTTP error - record failure and retry if attempts remain
-                await breaker.record_failure(Exception(f"HTTP {response.status_code}"), probe_claimed)
-                delivery.error_message = f"HTTP {response.status_code}"
-
-                # SECURITY FIX: Do not retry non-transient 4xx errors (e.g. 400, 422)
-                if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
-                    delivery.status = WebhookDeliveryStatus.FAILED
-                    logger.error(
-                        "Webhook failed with permanent 4xx error, skipping retries",
-                        delivery_id=delivery_id,
-                        status_code=response.status_code,
-                    )
-                else:
-                    pending_retry = await _handle_failure(db, delivery)
-
-        elif circuit_error is not None:
-            # Circuit opened during delivery attempt
-            logger.warning("webhook_circuit_opened", error=str(circuit_error))
-            delivery.attempt_count += 1
-            delivery.response_body = str(circuit_error)[:1000]
-            delivery.error_message = str(circuit_error)[:1000]
-            pending_retry = await _handle_failure(
-                db, delivery, override_delay=getattr(circuit_error, "recovery_in", None)
-            )
-
-        elif http_error is not None:
-            # Network/timeout error - record failure and retry
-            logger.error("Webhook delivery failed", delivery_id=delivery_id, http_error=http_error)
-            await breaker.record_failure(http_error, probe_claimed)
-            delivery.attempt_count += 1
-            delivery.response_body = str(http_error)[:1000]
-            delivery.error_message = str(http_error)[:1000]
-            pending_retry = await _handle_failure(db, delivery)
-
+        pending_retry = await _record_delivery_outcome(
+            db, delivery, breaker, probe_claimed, response, circuit_error, http_error
+        )
         await db.commit()
 
         # S-41 FIX: enqueue only now that the attempt_count / next_retry_at /
-        # status writes are DURABLE. Spawning earlier raced the commit and could
-        # re-POST the same payload to the customer (see _handle_failure).
+        # status writes are DURABLE.
         if pending_retry is not None:
             _spawn_enqueue(*pending_retry)
 
         return delivery
     finally:
-        # D6: release the HALF_OPEN probe slot on every exit path. The
-        # claim is what makes exactly one delivery probe a recovering
-        # endpoint; a claim that is never released blocks this endpoint's
-        # next recovery window (the delivery ladder would defer every
-        # delivery for a whole window).
+        # D6: release the HALF_OPEN probe slot on every exit path.
         if probe_claimed and breaker is not None:
             breaker.release_probe(probe_claimed)
-        # F6: every exit path releases the claim (covers the raises the
-        # inline releases missed: missing endpoint, re-fetch miss,
-        # decrypt/commit/breaker failures). Double-release is a harmless
-        # second DEL of a 60s-TTL key.
+        # F6: every exit path releases the claim.
         await _release_delivery_lock(_lock_key, _lock_token, delivery_id)
+
+
+async def _record_delivery_outcome(
+    db: Any,
+    delivery: WebhookDelivery,
+    breaker: Any,
+    probe_claimed: int | None,
+    response: Any,
+    circuit_error: Exception | None,
+    http_error: Exception | None,
+) -> tuple[UUID, int, UUID | None] | None:
+    """Apply one HTTP attempt's outcome to the row and schedule any retry."""
+    delivery_id = delivery.id
+
+    if response is not None:
+        delivery.attempt_count += 1
+        delivery.response_status = response.status_code
+        delivery.response_status_code = response.status_code
+        # F26: response.text re-decodes per charset and raises on
+        # undecodable binary (job 500s instead of recording failure).
+        # Decode raw bytes with replacement so any payload is recordable.
+        delivery.response_body = bytes(response.content[:10000]).decode("utf-8", errors="replace")
+
+        if 200 <= response.status_code < 300:  # HTTP success range
+            # Success - record with circuit breaker
+            await breaker.record_success(probe_claimed)
+            delivery.status = WebhookDeliveryStatus.DELIVERED
+            delivery.delivered_at = datetime.now(UTC)
+            delivery.error_message = None
+            logger.info(
+                "webhook_delivered",
+                delivery_id=str(delivery_id),
+                attempt_count=delivery.attempt_count,
+            )
+            return None
+
+        # HTTP error - record failure and retry if attempts remain
+        await breaker.record_failure(Exception(f"HTTP {response.status_code}"), probe_claimed)
+        delivery.error_message = f"HTTP {response.status_code}"
+
+        # SECURITY FIX: Do not retry non-transient 4xx errors (e.g., 400, 422)
+        if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
+            delivery.status = WebhookDeliveryStatus.FAILED
+            logger.error(
+                "Webhook failed with permanent 4xx error, skipping retries",
+                delivery_id=delivery_id,
+                status_code=response.status_code,
+            )
+            return None
+        return await _handle_failure(db, delivery)
+
+    if circuit_error is not None:
+        # Circuit opened during delivery attempt
+        logger.warning("webhook_circuit_opened", error=str(circuit_error))
+        delivery.attempt_count += 1
+        delivery.response_body = str(circuit_error)[:1000]
+        delivery.error_message = str(circuit_error)[:1000]
+        return await _handle_failure(
+            db, delivery, override_delay=getattr(circuit_error, "recovery_in", None)
+        )
+
+    if http_error is not None:
+        # Network/timeout error - record failure and retry
+        logger.error("Webhook delivery failed", delivery_id=delivery_id, http_error=http_error)
+        await breaker.record_failure(http_error, probe_claimed)
+        delivery.attempt_count += 1
+        delivery.response_body = str(http_error)[:1000]
+        delivery.error_message = str(http_error)[:1000]
+        return await _handle_failure(db, delivery)
+
+    return None
 
 
 async def _handle_failure(

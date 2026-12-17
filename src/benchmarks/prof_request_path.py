@@ -392,7 +392,7 @@ def phase_testclient(tw: Tripwire, n_get: int, n_post: int) -> dict:
     app = m.app
 
     print("\n=== registered middleware (execution order, outer->inner) ===")
-    reg = [w.cls.__name__ for w in app.user_middleware]
+    reg = [getattr(w.cls, "__name__", repr(w.cls)) for w in app.user_middleware]
     for i, nm in enumerate(reg):
         print(f"  {i}: {nm}")
 

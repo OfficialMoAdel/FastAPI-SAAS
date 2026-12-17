@@ -1,87 +1,30 @@
-"""Security budget seam — one owner for identity keying, leg composition, and refusal.
+"""Security budget seam: one owner for identity keying, leg composition, and refusal.
 
-CONTEXT.md names the concept: a **Security budget** is an identity-keyed
-brute-force budget checked after routing, at the endpoint layer, once the
-identity is known; it is distinct from **Path policy**, the ``(limit, period)``
-resolved for a path + tier and checked at the edge. Both are expressed as a
-**Verdict** — the outcome of ONE counter check — and this module is the single
-place a Verdict for a security budget is assembled.
+A Security budget (CONTEXT.md) is an identity-keyed brute force budget checked
+after routing, at the endpoint layer. It is distinct from Path policy, the
+``(limit, period)`` resolved for a path + tier at the edge. Both produce a
+Verdict — the outcome of ONE counter check — and this module is the only place
+a security budget's Verdict is assembled.
 
-Before this module, every door composed its own key::
+A door supplies an :class:`Identity` (facts about who is acting) and a
+:class:`SecurityAction`. The leg set, key namespace, fail-closed policy, and
+refusal all come from :data:`BUDGETS`. A door cannot add, drop, or re-key a
+leg, assemble a key, or pass a free-form identity string. The namespace half
+comes from ``leg.budget``, never from the action or caller input.
 
-    check_security_budget("mfa_verify", str(ctx.user_id))            # routers/mfa.py
-    check_security_budget("mfa_verify", request.mfa_token)          # services/mfa.py
-    check_security_budget("mfa_verify_global", f"user:{uid}")       # services/mfa.py
+The three MFA actions stay three doors: ``POST /mfa/verify`` is a session
+step-up, ``POST /mfa/complete-login`` is unauthenticated mid-login. They meter
+separately and converge only on the durable Lua lockout in
+``MFAService._check_mfa_lockout``, which the definitions declare rather than
+compose — composing it would couple a generic module to one feature.
 
-Three doors, three hand-assembled key forms, and a fourth decision — which
-budget name to charge for the per-account leg — taken by reading
-``SECURITY_BUDGETS`` at the call site. A door could also pass any string it
-liked as the identity, so the key namespace was caller-reachable.
-
-A door now supplies an :class:`Identity` — facts about who is acting — and a
-:class:`SecurityAction`. The leg set, the key namespace, the fail-closed
-policy, and the refusal all come from :data:`BUDGETS` and this module. A door
-cannot add, drop, or re-key a leg, and cannot assemble a key.
-
-**The three MFA actions are three doors, not one defense with a duplicate
-key.** ``POST /mfa/verify`` authenticates by session (step-up re-verification
-for a logged-in user); ``POST /mfa/complete-login`` is unauthenticated
-mid-login and only learns the account after peeking the pending token. They
-meter separately and stay separate. They converge only on the durable Lua
-lockout, which both reach through ``verify_totp_token``.
-
-Key layout is unchanged. The namespace half is derived from ``leg.budget`` —
-the ``SECURITY_BUDGETS`` entry supplying the leg's limit and period — and never
-from the action or from caller input, so ``MFA_VERIFY_ACCOUNT`` keys on
-``budget:mfa_verify_global`` while the two ``mfa_verify`` legs key on
-``budget:mfa_verify``.
-
-Deliberately *not* composed here: the durable MFA lockout. It is a different
-mechanism — a Lua increment over ``mfa_attempts:{user_id}`` that refuses with
-401 rather than 429 — owned by ``MFAService._check_mfa_lockout``. Composing it
-would couple a generic security module to one feature's internals, so the
-budget definitions *declare* it and ``test_security_budget_contract.py`` pins
-that the declared owner still exists and that both MFA doors still route
-through it.
-
-Only the interface above the engine changed. ``consume``, ``build_verdict``,
-``build_rate_limit_key``, ``RateLimitVerdict``, ``SECURITY_BUDGETS`` and
-``SECURITY_BUDGETS_FAIL_CLOSED`` are used exactly as they were.
-
-**Tenant scope: DELIBERATELY GLOBAL — AND NOW STRUCTURALLY SO.** ``check``
-and ``probe`` no longer accept a ``tenant_id`` at all, so every budget key is
-installation-wide and there is no code path that could scope one. That is a
-decision, not an oversight, for three reasons:
-
-1. **The two edge doors cannot supply a tenant.** ``GUARD_ORDER``
-   (``core/guard/ordering.py``) executes ``RateLimit`` BEFORE ``Tenant``, so
-   ``core/security/request_admission.py`` (``probe(REFRESH, ...)``) and
-   ``modules/auth/rate_limit.py`` (``check(AUTH, ...)``) run before any
-   tenant context exists. They are structurally unable to pass it.
-2. **Scoping the IP-keyed login budgets would be a security regression.**
-   ``AUTH``, ``PASSKEY_LOGIN`` and ``REFRESH`` cap brute force per source
-   address. Tenant-scoping them would let an attacker mint a fresh budget by
-   varying the tenant header — turning one global cap into a per-tenant one.
-3. **Enabling scoping needs a coordinated Redis key migration.**
-   ``build_tenant_key`` (``core/utils/cache/keys.py``) prefixes the key when a
-   tenant is supplied, so scoping changes every live key; and
-   ``core/security/rate_policy.py`` already records that this was
-   deliberately left off pending that migration.
-
-**P1-9 decision: Option B — the parameter was REMOVED, not threaded.** The
-parameter was accepted by every door and supplied by none, which made
-``test_security_budget_contract.py::test_golden_key_is_tenant_scoped`` a green
-test proving a capability with zero production effect — the most misleading
-kind of test. Option A (threading ``ctx.tenant_id`` through the user-identity
-doors) was rejected: reason 2 shows per-tenant budgets are a security
-regression, and doing it for *some* budgets would leave the property
-inconsistent and invisible. The contract test now pins the global key as the
-only reachable form.
-
-Enabling tenant scope remains a separate, coordinated change: migrate the
-Redis keys (resetting every in-flight counter), then reintroduce the
-parameter deliberately. ``test_security_budget_contract.py`` pins the global
-keys so that change is a visible act rather than an accident.
+Tenant scope is DELIBERATELY GLOBAL, and now structurally so: ``check`` and
+``probe`` take no ``tenant_id``, so no code path can scope a key. The edge
+doors cannot supply one (``GUARD_ORDER`` runs RateLimit before Tenant), and
+scoping the IP-keyed AUTH/PASSKEY_LOGIN/REFRESH budgets would let an attacker
+mint a fresh budget per tenant header. Enabling scoping needs a coordinated
+Redis key migration; the contract test pins today's global keys so that
+becomes a visible act, not an accident.
 """
 
 from __future__ import annotations
@@ -116,15 +59,13 @@ __all__ = [
 class SecurityAction(StrEnum):
     """The security action being attempted. Names a *budget*, not a path.
 
-    Derived from the CONTEXT.md seam vocabulary: a security budget is endpoint
-    semantics keyed on identity, so the caller names the action and the budget
-    definition names the meters.
+    A security budget is endpoint semantics keyed on identity, so the caller
+    names the action and the budget definition names the meters.
 
-    Values are unique per *door* and are deliberately NOT the meter names. Two
-    doors meter ``mfa_verify`` at different identity kinds, so action names
-    would alias each other here and collapse their BUDGETS entries; keeping
-    them distinct also makes it visible at a glance that the key namespace
-    comes from ``leg.budget`` and never from this enum.
+    Values are unique per *door* and are NOT the meter names: two doors meter
+    ``mfa_verify`` at different identity kinds, so meter-shaped names would
+    alias and collapse their BUDGETS entries. Distinct values also make it
+    visible that the key namespace comes from ``leg.budget``, never this enum.
     """
 
     AUTH = "auth"
@@ -332,11 +273,10 @@ BUDGETS: Mapping[SecurityAction, BudgetDef] = {
 def validate_budget_definitions() -> None:
     """Assert every leg names a CONFIGURED and FAIL-CLOSED budget. Boot gate.
 
-    Leg budget names come from this table, so an operator who removes
-    ``mfa_verify_global`` from ``SECURITY_BUDGETS`` would otherwise hit a
-    ``KeyError`` on the first MFA verification in production. This turns that
-    into a boot failure. It also retires the old call-site behaviour, where a
-    door sniffed ``SECURITY_BUDGETS`` and silently fell back to a different
+    Leg budget names come from this table, so an operator who removes one from
+    ``SECURITY_BUDGETS`` would otherwise hit a ``KeyError`` on the first
+    request that meters it. This turns that into a boot failure, and retires
+    the old call-site fallback where a door silently substituted a different
     budget name when the preferred one was absent.
     """
     configured = settings.rate_limit.SECURITY_BUDGETS
@@ -353,14 +293,10 @@ def validate_budget_definitions() -> None:
             + f". Configured: {sorted(configured)}"
         )
 
-    # A budget that is configured but absent from SECURITY_BUDGETS_FAIL_CLOSED
-    # still boots clean and then silently fails OPEN on a Redis outage —
-    # consumed at :371 as `fail_closed=leg.budget in ..._FAIL_CLOSED`.
-    #
-    # Each BudgetDef declares its required posture (fail_closed=True by
-    # default), so adding a budget without declaring a posture is now a boot
-    # failure rather than a silent downgrade of a brute-force control. The
-    # check runs both ways, so the table and the config cannot disagree.
+    # A budget configured here but absent from SECURITY_BUDGETS_FAIL_CLOSED
+    # still boots clean, then fails OPEN on a Redis outage. Each BudgetDef
+    # declares its posture, so the two config lists and this table cannot
+    # disagree without a boot failure.
     fail_closed_cfg = settings.rate_limit.SECURITY_BUDGETS_FAIL_CLOSED
     wrong_posture = sorted(
         f"{action} leg {leg.kind} -> {leg.budget} "
@@ -392,15 +328,15 @@ def _definition(action: SecurityAction) -> BudgetDef:
 def _render_leg(leg: Leg, identity: Identity, action: SecurityAction) -> str:
     """Render one leg's identity fact, or fail loud when it is missing.
 
-    A falsy fact is treated as absent, which preserves today's bytes for an
-    optional leg: the doors used to pass ``client_ip or "unknown"``, so an
-    empty string and a None both keyed the literal ``unknown`` bucket. For a
-    required leg a falsy fact now fails loud instead of silently landing in
-    ``build_rate_limit_key``'s anonymous branch, which is the fail-loud
-    behaviour the seam is for.
+    A missing fact is ``None`` or ``""``, which preserves today's bytes for an
+    optional leg: the doors used to pass ``client_ip or "unknown"``, so both
+    keyed the literal ``unknown`` bucket. Falsy-but-present facts
+    (``user_id=0``) are NOT absent and render normally. For a required leg a
+    missing fact fails loud instead of silently landing in
+    ``build_rate_limit_key``'s anonymous branch.
     """
     fact = identity.fact_for(leg.kind)
-    if not fact:
+    if fact is None or fact == "":
         if leg.required:
             raise ValueError(
                 f"security action {str(action)!r} requires identity fact "
@@ -413,17 +349,11 @@ def _render_leg(leg: Leg, identity: Identity, action: SecurityAction) -> str:
 def _leg_key(leg: Leg, rendered: str) -> str:
     """Build one leg's Redis key.
 
-    The namespace half comes from ``leg.budget`` — never from the action and
-    never from caller input. ``rendered`` is non-empty by construction, so
-    this always takes the identifier branch of ``build_rate_limit_key`` and
-    can never silently land in the anonymous bucket.
-
-    P1-9: ``tenant_id`` is gone. Every budget key is installation-wide, and
-    that is a decision, not an oversight — see the module docstring
-    ("Tenant scope: DELIBERATELY GLOBAL AT EVERY CALL SITE") for the three
-    reasons. Keeping an accepted-but-never-supplied parameter produced a
-    contract test that proved tenant scoping "works" with zero production
-    effect; removing it makes the global scope the only reachable behaviour.
+    The namespace half comes from ``leg.budget``, never from the action or
+    caller input. ``rendered`` is non-empty by construction, so this always
+    takes the identifier branch of ``build_rate_limit_key`` and cannot silently
+    land in the anonymous bucket. No ``tenant_id``: keys are installation-wide
+    by design (see the module docstring).
     """
     return build_rate_limit_key(f"budget:{leg.budget}", user_id=rendered)
 
@@ -491,18 +421,13 @@ async def check(
     """Meter ``action`` against ``identity``; raise on the first limited leg.
 
     The single refusal site for security budgets. Returns None when every leg
-    has remaining capacity.
+    has remaining capacity. No ``tenant_id``: keys are installation-wide by
+    design (see the module docstring).
 
     Raises:
         RateLimitExceededError: a leg is over its limit (429, Retry-After).
         ValueError: a required identity fact was not supplied.
         KeyError: unknown action.
-
-    Note:
-        P1-9: there is no ``tenant_id`` parameter. Every budget key is
-        installation-wide by design; the three reasons, and the Redis key
-        migration that would change it, are in the module docstring under
-        "Tenant scope: DELIBERATELY GLOBAL AT EVERY CALL SITE".
     """
     from src.app.shared.exceptions import RateLimitExceededError
 
@@ -525,18 +450,12 @@ async def probe(
 
     For the two callers whose transport response is shaped by the numbers —
     admission (an ``AdmissionOutcome``) and the AI Depends (an
-    ``HTTPException`` carrying ``X-RateLimit-*``). Those two must not be given
-    a bare exception, and the six others must not be given a Verdict to raise
-    by hand, so both entry points exist and share one evaluator.
+    ``HTTPException`` carrying ``X-RateLimit-*``). Those two must not be handed
+    a bare exception, and the six others must not raise a Verdict by hand, so
+    both entry points exist and share one evaluator.
 
     Returns the first limited leg's Verdict, or the first leg's when nothing is
     limited — the latter carries ``limit``/``remaining`` for response headers.
-
-    Note:
-        P1-9: there is no ``tenant_id`` parameter. Every budget key is
-        installation-wide by design; the three reasons, and the Redis key
-        migration that would change it, are in the module docstring under
-        "Tenant scope: DELIBERATELY GLOBAL AT EVERY CALL SITE".
     """
     _, _, verdict = await _evaluate(action, identity, limiter=limiter)
     return verdict

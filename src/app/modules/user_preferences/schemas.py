@@ -9,7 +9,7 @@ Schemas for:
 """
 
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -22,7 +22,7 @@ from src.app.modules._base import BaseCreate, BaseRead, BaseUpdate
 # ============================================================================
 
 
-class ThemeOption(str, Enum):
+class ThemeOption(StrEnum):
     """Valid theme options."""
 
     SYSTEM = "system"

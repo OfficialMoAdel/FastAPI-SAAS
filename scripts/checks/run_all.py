@@ -44,6 +44,8 @@ def _run_gate(path: Path) -> bool:
         print(f"PASS {path.stem}")
         return True
     print(f"FAIL {path.stem} (exit {result.returncode})")
+    if result.stdout:
+        print(result.stdout, file=sys.stderr)
     if result.stderr:
         print(result.stderr, file=sys.stderr)
     return False

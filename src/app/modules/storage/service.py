@@ -16,10 +16,11 @@ import re
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from dataclasses import dataclass
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, cast
 from uuid import UUID
 
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
@@ -135,8 +136,7 @@ class StorageService:
         """
         if not (hasattr(file, "seek") and hasattr(file, "tell")):
             raise StorageBackendError(
-                "put() requires a seekable stream to measure size before upload; "
-                "use upload_file() with an explicit size_bytes for non-seekable input"
+                "put() requires a seekable stream to measure size and verify magic bytes before upload"
             )
         await asyncio.to_thread(file.seek, 0, 2)
         size_bytes = await asyncio.to_thread(file.tell)
@@ -489,7 +489,7 @@ class StorageService:
                 model=File,
                 scope=ExplicitTenant(tenant_id=tenant_id, reason="legacy-criterion:File"),
             )
-            rows = result.all()
+            rows: Any = result.all()
             files = [row[0] for row in rows]
             if rows:
                 total_count = rows[0][1]
@@ -665,7 +665,7 @@ class StorageService:
                 .execution_options(synchronize_session=False)
             )
             result = await self.db.execute(stmt)
-            if result.rowcount == 0:
+            if cast(CursorResult[Any], result).rowcount == 0:
                 raise QuotaExceededError("Upload failed: strict quota limits exceeded.")
         else:
             stmt = (

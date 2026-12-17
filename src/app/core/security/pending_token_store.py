@@ -1,7 +1,7 @@
 """Generic one-time token store backed by Redis."""
 
 import hashlib
-from typing import Any, cast
+from typing import Any
 
 import orjson
 from redis.asyncio import Redis
@@ -70,9 +70,12 @@ class PendingTokenStore:
             return None
 
         try:
-            return cast(dict[str, Any], orjson.loads(data))
+            parsed = orjson.loads(data)
         except orjson.JSONDecodeError:
             return None
+        # Runtime check (not cast-only): a non-dict payload is a corrupt
+        # entry, treated as a miss so callers fall back safely.
+        return parsed if isinstance(parsed, dict) else None
 
     async def peek(self, token: str) -> dict[str, Any] | None:
         """Retrieve token data without deleting it (GET).
@@ -90,9 +93,12 @@ class PendingTokenStore:
             return None
 
         try:
-            return cast(dict[str, Any], orjson.loads(data))
+            parsed = orjson.loads(data)
         except orjson.JSONDecodeError:
             return None
+        # Runtime check (not cast-only): a non-dict payload is a corrupt
+        # entry, treated as a miss so callers fall back safely.
+        return parsed if isinstance(parsed, dict) else None
 
     async def remaining_ttl(self, token: str) -> int:
         """Remaining TTL in seconds for a token's key.

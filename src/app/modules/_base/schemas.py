@@ -18,7 +18,7 @@ Usage:
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Generic, TypeVar
+from typing import TypeVar
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -74,7 +74,7 @@ class BaseUpdate(BaseModel):
     model_config = {"from_attributes": True, "populate_by_name": True, "extra": "forbid"}
 
 
-class BaseList(BaseModel, Generic[T]):
+class BaseList[T: BaseModel](BaseModel):
     """Base schema for paginated list responses.
 
     Generic type parameter T specifies the item type.

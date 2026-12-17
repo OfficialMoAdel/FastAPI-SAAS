@@ -1,6 +1,6 @@
 import uuid as uuid_pkg
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 
 from sqlalchemy import Boolean, DateTime, String, Text, text
 from sqlalchemy.dialects.postgresql import UUID
@@ -10,7 +10,7 @@ from uuid6 import uuid7
 from src.app.core.db.database import Base
 
 
-class AuditAction(str, Enum):
+class AuditAction(StrEnum):
     CREATE = "create"
     READ = "read"
     UPDATE = "update"
@@ -20,13 +20,13 @@ class AuditAction(str, Enum):
     FAILED_LOGIN = "failed_login"
 
 
-class NotificationStatus(str, Enum):
+class NotificationStatus(StrEnum):
     PENDING = "pending"
     SENT = "sent"
     FAILED = "failed"
 
 
-class WebhookDeliveryStatus(str, Enum):
+class WebhookDeliveryStatus(StrEnum):
     PENDING = "pending"
     DELIVERED = "delivered"
     FAILED = "failed"

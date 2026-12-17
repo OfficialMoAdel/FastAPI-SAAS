@@ -93,8 +93,8 @@ class _RateLimitContext(NamedTuple):
 class RequestAdmissionService:
     async def evaluate(self, request: Request) -> AdmissionOutcome:
         client_ip = get_client_ip_state(request.state) or get_client_ip(request)
-        # R1-OPT: request.url.path is the already-parsed path — urlparse(str(request.url))
-        # re-serialized then re-parsed the full URL per request for an identical result.
+        # R1-OPT: request.url.path is already parsed; re-serializing and
+        # re-parsing the full URL per request returned an identical result.
         norm_path = request.url.path.rstrip("/").lower() or "/"
         if request.method == "OPTIONS":
             return await self._passthrough_unless_banned(client_ip)
@@ -143,22 +143,12 @@ class RequestAdmissionService:
 
         ctx = await self._get_rate_limit_config(request)
         degraded = False
-        # Bead g4my. A caller presenting X-API-Key and no bearer credential is
-        # on the API-key budget, not the anonymous one, and is therefore not
-        # ANONYMOUS traffic: it must not spend the anonymous aggregate ceiling
-        # and its violation must not earn an auto-ban. Recorded HERE, before the
-        # S-17 rebind below clears `ctx.user_id`, because after that rebind a
-        # revoked bearer token and an API-key caller are indistinguishable - and
-        # they must stay distinguishable: S-17 lowers a revoked session to
-        # anonymous, and that downgrade is the stricter outcome.
-        #
-        # Bead hfps: `user_id is None` is deliberately NOT part of this. A
-        # resolved API-key identity populates `user_id` (that is how the owner's
-        # tier budget is reached), and a flag that went false there would
-        # re-enable auto-ban for every caller behind a shared NAT - the exact
-        # outcome g4my's oracle exists to forbid. The question this flag answers
-        # is "which CREDENTIAL was presented", and an API-key credential is not
-        # anonymous whether or not anybody has looked it up yet.
+        # An X-API-Key caller is not anonymous traffic: no aggregate ceiling,
+        # no auto-ban. Recorded before the S-17 rebind below clears
+        # `ctx.user_id`, after which an API-key caller and a revoked-token
+        # caller look identical. `user_id` stays out of this on purpose: a
+        # resolved API-key identity populates it, and gating on it would
+        # re-enable auto-ban for everyone behind a shared NAT.
         api_key_metered = bool(ctx.api_key) and ctx.token is None
         # The merged composite hard-codes GCRA arithmetic — that is what buys
         # its single round-trip. Taking it while the operator configured the
@@ -195,9 +185,7 @@ class RequestAdmissionService:
                     user_id=ctx.user_id,
                     treated_as_anonymous=True,
                 )
-                # S-17 FIX (second site): Sets the revoked-token downgrade flag for the GCRA seam.
-                # Previously hard-coded to False, which bypassed the anonymous aggregate ceiling
-                # for requests holding revoked tokens re-keyed into the anonymous bucket.
+                # S-17: flag the downgrade so the GCRA seam applies the anonymous ceiling.
                 downgraded_to_anonymous = True
             if ban_info.is_banned:
                 return AdmissionOutcome("reject_banned", client_ip, ban_info=ban_info)
@@ -245,11 +233,9 @@ class RequestAdmissionService:
                         return AdmissionOutcome("reject_banned", client_ip, ban_info=ban_info)
                 is_limited, remaining, retry_after, degraded = await consume(key, limit, period)
 
-        # S-17 FIX: Revoked tokens downgrade to anonymous (`_resolve_legacy_config` / GCRA seam).
-        # Previously, `ctx.user_id` retained the pre-downgrade `sub`, causing downstream checks
-        # (`not ctx.user_id`) to treat revoked callers as authenticated and incorrectly skip the
-        # anonymous per-path ceiling (enabling token rotation attacks).
-        # The resolver explicitly reports this decision rather than mutating `ctx` internally to maintain transparency.
+        # S-17: a revoked token is anonymous from here on. Clear the pre-
+        # downgrade `sub` so downstream `not ctx.user_id` checks apply the
+        # anonymous ceiling instead of treating the caller as authenticated.
         if downgraded_to_anonymous:
             ctx = ctx._replace(user_id=None)
 
@@ -260,18 +246,17 @@ class RequestAdmissionService:
                 limit=limit,
                 period=period,
             )
-        # Run-3 N-1: Per-path buckets alone cannot bound anonymous traffic because `sanitize_path`
-        # only collapses numeric/UUID segments, allowing attackers to rotate string segments and bypass auto-bans.
-        # An IP-keyed aggregate ceiling—applied only to anonymous traffic when the per-path check
-        # passes—enforces a total bound using a constant path token. Authenticated callers are
-        # unaffected (keyed by user ID / tier budget).
+        # Run-3 N-1: per-path buckets alone cannot bound anonymous traffic, because
+        # `sanitize_path` only collapses numeric/UUID segments, so an attacker can
+        # rotate string segments and dodge auto-bans. An IP-keyed aggregate ceiling
+        # applied to anonymous traffic (only when the per-path check passes) bounds
+        # the total under a constant path token. Authenticated callers are unaffected.
         #
         # F-10: when the GCRA branch folded the ceiling into its composite call
-        # (`aggregate is not None`), this is a READ of that result — no second
-        # Redis round-trip. Otherwise (fixed-window operators, the authed
-        # composite branch) the ceiling is evaluated separately, exactly as
-        # before. The fold is skipped when the per-path leg already rejected,
-        # which is the same short-circuit the separate call had.
+        # (`aggregate is not None`) this is a READ of that result, not a second
+        # round-trip. Otherwise (fixed-window operators, the authed composite
+        # branch) the ceiling is evaluated separately. The fold is skipped when the
+        # per-path leg already rejected, matching the separate call's short-circuit.
         if aggregate is None and not is_limited and not ctx.user_id and not api_key_metered:
             aggregate = await self._check_anonymous_aggregate(client_ip)
         if aggregate is not None and aggregate[0]:
@@ -295,10 +280,11 @@ class RequestAdmissionService:
         )
         if is_limited:
             if api_key_metered:
-                # Deliberately excluded from auto-bans (matching `_evaluate_refresh_budget` rationale):
-                # integration traffic typically originates from a shared NAT, so a single over-budget caller
-                # would ban the IP and disrupt all other integrations behind it for `AUTO_BAN_DURATION`.
-                # Returns 429 + Retry-After instead of issuing an IP ban.
+                # Deliberately excluded from auto-bans (same rationale as
+                # `_evaluate_refresh_budget`): integration traffic usually comes from
+                # a shared NAT, so one over-budget caller would ban the IP for every
+                # other integration behind it for `AUTO_BAN_DURATION`. Answers with
+                # 429 + Retry-After instead.
                 return AdmissionOutcome("limited", client_ip, verdict)
             return await self._handle_violation(client_ip, verdict)
         return AdmissionOutcome("admit", client_ip, verdict)
@@ -401,15 +387,13 @@ class RequestAdmissionService:
         return AdmissionOutcome("limited", client_ip, verdict)
 
     async def _get_rate_limit_config(self, request: Request) -> _RateLimitContext:
-        # Identity comes from the verified token payload, never from
-        # request.state. Admission runs before routing (core/guard/ordering.py
-        # places RateLimit ahead of Tenant), so the endpoint-level auth
-        # dependency cannot have written identity attributes by this point.
-        # Four reads of request.state.user_id / tier_name / tenant_id / tier_id
-        # sat here and always resolved to None — a state contract no production
-        # writer honoured, which is what let a test that fabricated those
-        # fields look load-bearing. jwt_payload is the one identity carrier on
-        # request.state with a real writer (extract_jwt_claims_to_state).
+        # Identity comes from the verified token payload, never from request.state.
+        # Admission runs before routing (core/guard/ordering.py places RateLimit
+        # ahead of Tenant), so the auth dependency has not written identity
+        # attributes yet. Reading them here always resolved to None — a state
+        # contract no production writer honoured, which let a test fabricating
+        # those fields look load-bearing. jwt_payload is the one identity carrier
+        # on request.state with a real writer (extract_jwt_claims_to_state).
         auth_header = request.headers.get("Authorization", "")
         token = auth_header[7:] if auth_header.lower().startswith("bearer ") else None
         cached_payload = get_cached_jwt_payload(request)
@@ -432,21 +416,27 @@ class RequestAdmissionService:
         # is exactly why the budget it selects is keyed by source IP.
         api_key_header = request.headers.get("x-api-key")
         api_key = api_key_header is not None
-        # Bead hfps / ADR-0023: resolve the key ONCE here, at the edge, instead
-        # of leaving the owner's identity (and therefore the owner's tier)
-        # invisible to the budget decision. One Redis GET on an entry every
-        # API-key request already reads; `get_user_by_api_key` consumes the
-        # result below instead of re-probing, so the request pays the same one
-        # GET it paid before. The binding on request.state is what makes that
-        # possible - admission runs first, so this is the only place a warm
-        # resolution can be produced for the request.
+        # Bead hfps / ADR-0023: resolve the key ONCE here, at the edge, so the
+        # owner's identity (and tier) is not invisible to the budget decision. One
+        # Redis GET on an entry every API-key request already reads, and
+        # `get_user_by_api_key` consumes the result below instead of re-probing —
+        # the request pays the same one GET it paid before. Admission runs first,
+        # so binding on request.state is the only way to make that possible.
         #
         # An EMPTY header value is a presented-but-unusable key: it stays
         # `api_key` (so it is metered, not served anonymously) and resolves to
         # nothing (so it cannot name a bucket).
         identity: ApiKeyIdentity | None = None
         if api_key and token is None and api_key_header:
-            identity = await resolve_api_key_identity(api_key_header)
+            from redis.exceptions import RedisError
+
+            from src.app.core.exceptions.cache_exceptions import MissingClientError
+
+            try:
+                identity = await resolve_api_key_identity(api_key_header)
+            except (RedisError, MissingClientError, ValueError, TypeError, KeyError, OSError) as exc:
+                logger.warning("api_key_identity_prefetch_failed", error=str(exc))
+                identity = None
             set_api_key_identity(request.state, identity)
         # A bearer credential wins for metering, which is what g4my's
         # `ctx.token is None` condition already meant and is unchanged here.
@@ -500,12 +490,10 @@ class RequestAdmissionService:
         # one explicit "unknown" bucket instead of colliding with (or
         # fragmenting around) a literal IP-looking string.
         anonymous_ip = raw_ip if isinstance(raw_ip, str) and raw_ip and raw_ip != "unknown" else None
-        # Bead g4my: Callers presenting `X-API-Key` without a bearer credential receive a direct named
-        # budget fallback (mirroring `resolve_rate_limits`) to prevent valid accounts from being incorrectly
-        # restricted to `DEFAULT_ANONYMOUS_LIMIT` (10/3600s vs Pro tier 1000, per M-7).
-        # Conditions are strictly bounded: `ctx.token is None` keeps dual-credential requests on the JWT path,
-        # and `user_id is None` preserves S-17 revoked-token anonymous downgrades
-        # (revocation must never elevate rate limits).
+        # X-API-Key without a bearer token gets the named API-key budget
+        # instead of the anonymous limit. `ctx.token is None` keeps dual-
+        # credential requests on the JWT path; `user_id is None` preserves
+        # S-17 downgrades (revocation must never raise a caller's limit).
         if ctx.api_key and ctx.token is None and user_id is None:
             api_key_limit, api_key_period = settings.rate_limit.API_KEY_LIMIT
             return api_key_limit, api_key_period, build_api_key_rate_limit_key(ctx.path, anonymous_ip), False

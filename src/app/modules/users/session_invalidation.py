@@ -11,7 +11,7 @@ The security invariant this captures:
 """
 
 from collections.abc import Sequence
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import select
@@ -27,7 +27,7 @@ from src.app.modules.users.cache_keys import build_user_invalidation_delete_keys
 logger = get_logger(__name__)
 
 
-class InvalidationReason(str, Enum):
+class InvalidationReason(StrEnum):
     """Why a user's cache/session state is being invalidated."""
 
     PROFILE_EDIT = "profile_edit"
@@ -306,7 +306,7 @@ async def _fetch_fresh_token_versions(
             )
         else:
             result = await db.execute(stmt)
-        rows = result.all()
+        rows: Any = result.all()
         fresh: dict[Any, int] = {}
         for row in rows:
             try:

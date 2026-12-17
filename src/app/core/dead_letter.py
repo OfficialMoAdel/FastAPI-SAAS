@@ -227,14 +227,15 @@ class DeadLetterQueue:
             error=error,
         )
 
-    @staticmethod
-    def _update_size(size: int, max_size: int | None = None) -> None:
-        from src.app.core import monitoring
+    async def _publish_size(self, client: Any) -> None:
+        """Re-publish the size gauge after a removal (retry/clear).
 
-        if max_size is None:
-            monitoring.update_dlq_size(size)
-        else:
-            monitoring.update_dlq_size(size, max_size)
+        ``add_*`` already publishes on append; removals previously did not,
+        so the gauge drifted upward until the next append.
+        """
+        bounded, max_size, _ = self._settings()
+        size = int(await client.llen(self.key))
+        update_dlq_size(size, max_size if bounded else None)
 
     @staticmethod
     def _warn_near_capacity(size: int, max_size: int, threshold_pct: float) -> None:
@@ -293,6 +294,9 @@ class DeadLetterQueue:
 
         if source is None:
             return matched
+        if limit < 0:
+            # Whole filtered list from offset (unbounded size() counts).
+            return matched[offset:]
         return matched[offset : offset + limit]
 
     async def size(self, *, source: str | None = None) -> int:
@@ -314,8 +318,12 @@ class DeadLetterQueue:
         if source is None:
             return int(await client.llen(self.key))
 
-        _, max_size, _ = self._settings()
-        return len(await self.read(source=source, limit=max(1, max_size)))
+        bounded, max_size, _ = self._settings()
+        if bounded:
+            return len(await self.read(source=source, limit=max(1, max_size)))
+        # Unbounded queues may exceed DLQ_MAX_SIZE, so that limit would
+        # truncate the count; scan the whole filtered list instead.
+        return len(await self.read(source=source, limit=-1))
 
     async def retry(self, source: str | None = None) -> dict[str, Any] | None:
         """Remove and return the oldest entry, optionally filtered by source."""
@@ -325,7 +333,10 @@ class DeadLetterQueue:
 
         if source is None:
             raw = await client.rpop(self.key)
-            return self.decode(raw) if raw else None
+            if not raw:
+                return None
+            await self._publish_size(client)
+            return self.decode(raw)
 
         raw = await get_lua_manager().execute_or_fallback(
             client,
@@ -334,7 +345,10 @@ class DeadLetterQueue:
             args=[source],
             fallback_fn=lambda: self._retry_scan(client, source),
         )
-        return self.decode(raw) if raw else None
+        if not raw:
+            return None
+        await self._publish_size(client)
+        return self.decode(raw)
 
     async def _retry_scan(self, client: Any, source: str) -> str | None:
         """Remove the oldest entry matching ``source`` (the Lua-less path).
@@ -365,6 +379,7 @@ class DeadLetterQueue:
         if source is None:
             count = int(await client.llen(self.key))
             await client.delete(self.key)
+            await self._publish_size(client)
             return count
 
         cleared = await get_lua_manager().execute_or_fallback(
@@ -374,6 +389,8 @@ class DeadLetterQueue:
             args=[source],
             fallback_fn=lambda: self._clear_scan(client, source),
         )
+        if cleared:
+            await self._publish_size(client)
         return int(cleared or 0)
 
     async def _clear_scan(self, client: Any, source: str) -> int:

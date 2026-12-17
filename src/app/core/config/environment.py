@@ -1,12 +1,12 @@
 """R2-03: settings split from core/config.py — environment domain."""
 
-from enum import Enum
+from enum import StrEnum
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings
 
 
-class EnvironmentOption(str, Enum):
+class EnvironmentOption(StrEnum):
     LOCAL = "local"
     STAGING = "staging"
     PRODUCTION = "production"

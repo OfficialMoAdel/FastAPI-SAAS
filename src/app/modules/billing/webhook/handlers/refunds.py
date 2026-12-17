@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 from sqlalchemy import func as _func
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -60,7 +62,7 @@ async def handle_charge_refunded(event: StripeEvent) -> None:
             # retrieve_invoice, and this tenant-less read needs exactly the
             # platform fallback, nothing more.
             invoice = await get_payment_gateway().retrieve_invoice(stripe_invoice_id)
-            stripe_subscription_id = invoice.get("subscription")
+            stripe_subscription_id = cast(dict[str, Any], invoice).get("subscription")
         except StripeError as e:
             _pkg.logger.error("Error retrieving invoice", error=e)
             raise ValueError(f"Failed to retrieve invoice {stripe_invoice_id} from Stripe") from e

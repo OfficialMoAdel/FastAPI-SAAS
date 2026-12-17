@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from fastcrud import FastCRUD
 from sqlalchemy import func, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.db.scoped import execute_scoped
@@ -454,7 +455,7 @@ async def mark_magic_link_used(
         .values(used_at=datetime.now(UTC))
     )
     result = await db.execute(stmt)
-    if result.rowcount == 0:
+    if cast(CursorResult[Any], result).rowcount == 0:
         raise MagicLinkAlreadyUsedError("Token already used")
     await db.commit()
     await db.refresh(magic_link)

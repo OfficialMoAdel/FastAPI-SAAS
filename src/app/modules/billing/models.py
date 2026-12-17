@@ -165,7 +165,7 @@ class UserSubscription(Base, kw_only=True):
 
     __tablename__ = "user_subscriptions"
 
-    __table_args__: tuple[Index, ...] = (
+    __table_args__ = (
         Index(
             "idx_subscription_tenant_user_status",
             "tenant_id",

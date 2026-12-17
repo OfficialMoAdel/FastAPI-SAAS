@@ -20,6 +20,7 @@ import json
 import threading
 import time
 import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
@@ -193,15 +194,19 @@ class TestKeyRotation:
                 return False
 
         def _urlopen(url, **_kwargs):
-            fetches.append(url)
+            fetches.append(getattr(url, "full_url", url))
             if len(fetches) > len(key_sets):
                 raise urllib.error.URLError("no more keysets")
             return _Resp(key_sets[len(fetches) - 1])
 
+        class _Opener:
+            def open(self, request, timeout=None):
+                return _urlopen(request, timeout=timeout)
+
         client = jwt.PyJWKClient("https://example.test/keys", cache_keys=True, lifespan=300, timeout=5)
 
-        original_urlopen = jwt.PyJWKClient.__init__.__globals__["urllib"].request.urlopen
-        with patch("urllib.request.urlopen", new=_urlopen):
+        original_build_opener = urllib.request.build_opener
+        with patch("urllib.request.build_opener", return_value=_Opener()):
             client.get_jwk_set()  # populates the cache
             after_first = len(fetches)
             client.get_jwk_set()  # within lifespan: served from cache
@@ -216,7 +221,7 @@ class TestKeyRotation:
         assert len(fetches) > after_first, (
             "lifespan expiry did not trigger a refetch — a rotated key would be missed"
         )
-        assert original_urlopen is not None  # sanity: we patched, not monkeyed
+        assert original_build_opener is not None  # sanity: we patched, not monkeyed
 
 
 class TestUnaffectedProviders:

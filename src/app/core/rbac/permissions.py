@@ -1,7 +1,7 @@
-from enum import Enum
+from enum import StrEnum
 
 
-class Permission(str, Enum):
+class Permission(StrEnum):
     # User Management (Example/Placeholder for now as referenced in specs)
     USERS_READ = "users:read"
     USERS_MANAGE = "users:manage"

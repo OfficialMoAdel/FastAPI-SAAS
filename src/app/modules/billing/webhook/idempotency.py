@@ -14,7 +14,10 @@ its own right. Two deliveries of the same event must never both conclude
 
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from typing import Any, cast
 from uuid import uuid4
+
+from sqlalchemy.engine import CursorResult
 
 from src.app.core.cache.client import cache_client
 from src.app.core.redis_provider import get_redis
@@ -198,7 +201,7 @@ async def _db_idempotency_check(event_id: str, lock_token: str) -> EventLockResu
                 .values(claimed_by=lock_token, claimed_at=now)
             )
             await db.commit()
-            if result.rowcount:
+            if cast(CursorResult[Any], result).rowcount:
                 _pkg.logger.warning(
                     "DB idempotency check: reclaimed an ABANDONED claim",
                     event_id=event_id,
@@ -296,7 +299,7 @@ async def mark_event_processed(event_id: str, lock_token: str | None = None) -> 
                 stmt = stmt.where(WebhookEvent.claimed_by == lock_token)
             result = await db.execute(stmt.values(completed_at=now, claimed_by=None, claimed_at=None))
 
-            if not result.rowcount:
+            if not cast(CursorResult[Any], result).rowcount:
                 # Either no claim row exists (the Redis path carried
                 # idempotency and never inserted one), or our token no longer
                 # owns the claim. Distinguish before inserting, because
@@ -411,7 +414,7 @@ async def _release_webhook_event_lock(
             result = await db.execute(stmt)
             await db.commit()
             db_ok = True
-            if not result.rowcount:
+            if not cast(CursorResult[Any], result).rowcount:
                 _pkg.logger.info(
                     "webhook_db_release_skipped_not_owner",
                     event_id=event_id,
@@ -462,19 +465,15 @@ async def _release_if_owned(key: str, lock_token: str) -> bool:
     client = get_redis()
     if client is None:
         return False
-    try:
-        from src.app.core.utils.lua_manager import get_lua_manager
+    from src.app.core.utils.lua_manager import get_lua_manager
 
-        result = await get_lua_manager().execute(
-            client,
-            "compare_and_delete",
-            keys=[key],
-            args=[lock_token],
-        )
-        return bool(int(result))
-    except Exception as e:
-        _pkg.logger.error("compare_and_delete failed for webhook lock", error=str(e))
-        return False
+    result = await get_lua_manager().execute(
+        client,
+        "compare_and_delete",
+        keys=[key],
+        args=[lock_token],
+    )
+    return bool(int(result))
 
 async def is_event_processed(event_id: str) -> bool:
     """Public facade: has this Stripe event already been processed?

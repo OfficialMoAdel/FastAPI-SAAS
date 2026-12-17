@@ -655,7 +655,7 @@ class NotificationService:
             model=Notification,
             scope=ExplicitTenant(tenant_id, reason="legacy-criterion:Notification"),
         )
-        rows = result.unique().all()
+        rows: Any = result.unique().all()
         if rows:
             total = int(rows[0][1])
             notifications = [row[0] for row in rows]

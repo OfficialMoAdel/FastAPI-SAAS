@@ -8,6 +8,7 @@ Implements ADR-0004 cross-worker L1 invalidation over Redis pub/sub with:
 """
 
 import asyncio
+import random
 from collections.abc import Callable, Sequence
 
 from src.app.core.logger import get_logger
@@ -89,28 +90,59 @@ class InvalidationChannel:
             return
 
         async def _listen() -> None:
-            pubsub = redis_client.pubsub()
+            backoff = 0.5
+            max_backoff = 30.0
             try:
-                await pubsub.subscribe(self.channel)
-                async for msg in pubsub.listen():
-                    if not isinstance(msg, dict) or msg.get("type") != "message":
-                        continue
-                    data = msg.get("data")
-                    if isinstance(data, bytes):
-                        data = data.decode("utf-8", errors="ignore")
-                    if data is not None:
-                        self.on_message(str(data))
+                await _listen_loop(backoff, max_backoff)
             except asyncio.CancelledError:
-                pass
-            except Exception as e:
-                self._logger.warning("l1_invalidation_listener_exited", channel=self.channel, error=str(e))
-            finally:
-                # Guaranteed cleanup: unsubscribe and close connection to prevent leaks
+                return
+
+        async def _listen_loop(backoff: float, max_backoff: float) -> None:
+            while True:
+                client = get_redis() or redis_client
+                if client is None or not hasattr(client, "pubsub"):
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, max_backoff)
+                    continue
+                pubsub = client.pubsub()
                 try:
-                    await pubsub.unsubscribe(self.channel)
-                    await pubsub.close()
-                except Exception:
-                    pass
+                    await pubsub.subscribe(self.channel)
+                    backoff = 0.5
+                    async for msg in pubsub.listen():
+                        if not isinstance(msg, dict) or msg.get("type") != "message":
+                            continue
+                        data = msg.get("data")
+                        if isinstance(data, bytes):
+                            data = data.decode("utf-8", errors="ignore")
+                        if data is not None:
+                            try:
+                                self.on_message(str(data))
+                            except (ValueError, TypeError, KeyError, RuntimeError) as cb_err:
+                                self._logger.warning(
+                                    "l1_invalidation_callback_failed",
+                                    channel=self.channel,
+                                    error=str(cb_err),
+                                )
+                    # listen() ended cleanly (e.g. server closed connection) — reconnect
+                except asyncio.CancelledError:
+                    return
+                except Exception as e:  # noqa: BLE001 - deliberate: reconnect on any pub/sub transport error
+                    self._logger.warning(
+                        "l1_invalidation_listener_reconnecting",
+                        channel=self.channel,
+                        error=str(e),
+                        backoff_seconds=round(backoff, 2),
+                    )
+                finally:
+                    # Guaranteed cleanup: unsubscribe and close connection to prevent leaks
+                    try:
+                        await pubsub.unsubscribe(self.channel)
+                        await pubsub.close()
+                    except Exception:  # noqa: BLE001 - deliberate: teardown failure must not mask reconnect/cancel
+                        pass
+                jitter = random.uniform(0.0, backoff * 0.25)
+                await asyncio.sleep(backoff + jitter)
+                backoff = min(backoff * 2, max_backoff)
 
         self._task = asyncio.create_task(_listen())
 

@@ -8,7 +8,7 @@ import asyncio
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from src.app.core.logger import get_logger
@@ -20,7 +20,7 @@ from src.app.core.utils.circuit_breaker import (
 logger = get_logger(__name__)
 
 
-class ServiceType(str, Enum):
+class ServiceType(StrEnum):
     """Service categories for circuit breakers."""
 
     DATABASE = "database"

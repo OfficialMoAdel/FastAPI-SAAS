@@ -69,7 +69,7 @@ class TestAccountLockout:
         async def _get(key):
             return str(counter.get(key, 0)).encode()
 
-        async def _eval(_lua, _n, key, _threshold, _ttl):
+        async def _eval(_lua, _n, key, _ttl):
             counter[key] = counter.get(key, 0) + 1
             return counter[key]
 
@@ -98,7 +98,7 @@ class TestAccountLockout:
         async def _get(key):
             return str(counter.get(key, 0)).encode()
 
-        async def _eval(_lua, _n, key, _threshold, _ttl):
+        async def _eval(_lua, _n, key, _ttl):
             counter[key] = counter.get(key, 0) + 1
             return counter[key]
 
@@ -129,7 +129,7 @@ class TestAccountLockout:
         async def _get(key):
             return str(counter.get(key, 0)).encode()
 
-        async def _eval(_lua, _n, key, _threshold, _ttl):
+        async def _eval(_lua, _n, key, _ttl):
             counter[key] = counter.get(key, 0) + 1
             return counter[key]
 

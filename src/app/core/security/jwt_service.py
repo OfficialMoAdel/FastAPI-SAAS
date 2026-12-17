@@ -21,7 +21,7 @@ import hashlib
 import hmac
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from enum import Enum
+from enum import StrEnum
 from functools import lru_cache
 from typing import Any, Protocol
 from uuid import UUID, uuid4
@@ -213,7 +213,7 @@ async def _jwt_encode(payload: dict, key: Any, algorithm: str) -> str:
     return await asyncio.to_thread(jwt.encode, payload, key, algorithm)
 
 
-class TokenType(str, Enum):
+class TokenType(StrEnum):
     ACCESS = "access"
     REFRESH = "refresh"
 

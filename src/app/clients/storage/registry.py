@@ -72,7 +72,7 @@ class StorageProviderRegistry:
         provider = factory(credentials)
         if not isinstance(provider, StorageProvider):
             raise TypeError(
-                f"factory for {provider_type} returned {type(provider).__name__}, "
+                f"factory for {provider_type.name} returned {type(provider).__name__}, "
                 f"which is not a StorageProvider"
             )
         return provider

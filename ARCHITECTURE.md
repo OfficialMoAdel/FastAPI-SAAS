@@ -107,6 +107,21 @@ from src.app.modules.users.service import UserService  # Bypasses the facade
 
 ---
 
+## Observability & OpenTelemetry Status
+
+OpenTelemetry is intentionally wired against **`opentelemetry-api` only** (no SDK or exporter installed by default):
+
+- `src/app/core/observability/tracing.py` detects `opentelemetry.sdk` once at import (`_SDK_INSTALLED`). When absent, `trace_span` yields `INVALID_SPAN` directly as a zero-allocation no-op (verified by `tests/unit/core/observability/test_trace_span_noop.py` and `tests/unit/core/observability/test_tracing_noop_allocates_nothing.py`).
+- `src/app/modules/storage/metrics.py` records metrics via the OpenTelemetry Metrics API (likewise no-op until a meter provider is configured).
+
+To activate distributed tracing and metric export in production:
+
+1. Install `opentelemetry-sdk` and your chosen exporter (e.g., `opentelemetry-exporter-otlp`).
+2. Configure a `TracerProvider` / `MeterProvider` and call `trace.set_tracer_provider(...)` during application startup in `src/app/core/setup.py`.
+3. Restart the process so `_SDK_INSTALLED` evaluates to `True` and spans begin recording automatically.
+
+---
+
 ## Doc Pointer Integrity
 
 Every rooted `src/…`, `tests/…`, `scripts/…`, `docs/…` and `.github/…`

@@ -19,7 +19,7 @@ Usage:
 # the variance without them.
 
 import uuid
-from typing import Any, Generic, TypeVar, cast
+from typing import Any, TypeVar, cast
 
 from fastcrud import FastCRUD
 from pydantic import BaseModel, ValidationError
@@ -46,16 +46,15 @@ SelectSchemaType = TypeVar("SelectSchemaType", bound=BaseModel)
 
 
 
-class TenantAwareCRUD(
+class TenantAwareCRUD[
+    ModelType,
+    CreateSchemaType: BaseModel,
+    UpdateSchemaType: BaseModel,
+    UpdateSchemaInternalType: BaseModel,
+    DeleteSchemaType: BaseModel,
+    SelectSchemaType: BaseModel,
+](
     FastCRUD[
-        ModelType,
-        CreateSchemaType,
-        UpdateSchemaType,
-        UpdateSchemaInternalType,
-        DeleteSchemaType,
-        SelectSchemaType,
-    ],
-    Generic[
         ModelType,
         CreateSchemaType,
         UpdateSchemaType,
@@ -240,7 +239,7 @@ class TenantAwareCRUD(
         async with db_circuit_guard():
             return cast(dict[Any, Any] | None, await super().get(db, **kwargs))
 
-    async def get_multi(self, db: AsyncSession, **kwargs: Any) -> dict:
+    async def get_multi(self, db: AsyncSession, **kwargs: Any) -> dict:  # type: ignore[override]
         """Get multiple records, filtered by tenant context.
 
         Args:
@@ -267,7 +266,7 @@ class TenantAwareCRUD(
         async with db_circuit_guard():
             return cast(dict[Any, Any], await super().get_multi_joined(db, **kwargs))
 
-    async def exists(self, db: AsyncSession, **kwargs: Any) -> bool:
+    async def exists(self, db: AsyncSession, **kwargs: Any) -> bool:  # type: ignore[override]
         """Check if a record exists, filtered by tenant context.
 
         Args:
@@ -355,6 +354,9 @@ class TenantAwareCRUD(
             db: The database session.
             **kwargs: Filter criteria for the delete.
         """
+        if kwargs.pop("_allow_unscoped", False) is True:
+            raise TenantContextError("Tenant-scoped delete cannot use _allow_unscoped=True")
+        self._resolve_write_tenant("delete")
         kwargs = self.inject_tenant_filter(kwargs)
         async with db_circuit_guard():
             await super().delete(db, **kwargs)
@@ -366,6 +368,9 @@ class TenantAwareCRUD(
             db: The database session.
             **kwargs: Filter criteria for the delete.
         """
+        if kwargs.pop("_allow_unscoped", False) is True:
+            raise TenantContextError("Tenant-scoped db_delete cannot use _allow_unscoped=True")
+        self._resolve_write_tenant("db_delete")
         kwargs = self.inject_tenant_filter(kwargs)
         async with db_circuit_guard():
             await super().db_delete(db, **kwargs)

@@ -1,66 +1,37 @@
 """Read-through caching: compute-or-read once per key, behind one interface.
 
-THE PROBLEM THIS SOLVES
+``CacheClient`` offers primitives only (get/set/claim), so every caller
+needing "cached value, or compute it once" composed the choreography itself,
+with its own give-up budget and jitter. This module names the thing callers
+actually want.
 
-``CacheClient`` offered primitives only — get/set/claim — so every caller that
-needed "return the cached value, or compute it once" composed the choreography
-itself. Five call sites did, with different give-up budgets, two jitter
-expressions, and one place where the lock's TTL and the waiter's patience were
-the same number by accident. The seam had a name for every primitive and no
-name for the thing callers actually wanted.
+A unified read-through loses behaviour unless it names these decisions, so
+they are parameters, not folklore:
 
-THE FIVE DECISIONS
-
-A unified read-through loses behaviour unless it names all five. They are
-parameters here, not folklore:
-
-1. ``claim`` — who is allowed to compute. ``"distributed"`` claims a Redis key
-   so one process across the fleet computes; ``"none"`` always computes (used
-   when there is no client). Local single-flight (a per-key ``asyncio.Lock``)
-   is deliberately NOT implemented here: it exists in
-   ``modules/feature_flags/service.py``, and moving it is the subject of
-   ADR-0029, which is still a design spike ("no production code is authorised").
-   Adding an unused ``"local"`` branch here would be the same zero-caller debt
-   this module replaces.
-
-2. ``freshness`` — whether a cache hit is served unconditionally. Only
-   ``"ttl"`` is implemented: every production caller wants the TTL to decide.
-   Probabilistic early expiry (XFetch) lives in
-   ``core/utils/cache/decorator.py``, which is also the producer of the
-   ``r1_xfetch_*`` series; moving it is a separate change with its own metric
-   contract. The retired ``get_with_stampede_protection`` was its only
-   standalone reader and had zero callers.
-
+1. ``claim`` — who may compute. ``"distributed"`` claims a Redis key so one
+   process across the fleet computes; ``"none"`` always computes. Local
+   single-flight is not implemented here (it lives in
+   ``modules/feature_flags/service.py``, pending ADR-0029).
+2. ``freshness`` — whether a hit is served unconditionally. Only ``"ttl"`` is
+   implemented; XFetch early expiry lives in ``core/utils/cache/decorator.py``.
 3. ``give_up_seconds`` — how long a loser waits for the winner's value before
-   computing anyway. A duplicated query is cheaper than a stalled request.
-
-4. ``lock_ttl_seconds`` — how long the claim survives a crashed holder. This is
-   SEPARATE from ``give_up_seconds``, and that separation is a correctness fix:
-   ``get_with_lock`` used one number (``lock_timeout``) for both, so waiters
-   gave up at exactly the moment the lock could expire — the instant a second
-   process was allowed to claim. A waiter must always give up BEFORE the claim
-   it is waiting on becomes claimable by someone else. ``__post_init__``
+   computing anyway. A duplicated query beats a stalled request.
+4. ``lock_ttl_seconds`` — how long a claim survives a crashed holder.
+   Separate from ``give_up_seconds`` on purpose: a waiter must give up BEFORE
+   the claim it waits on can be taken by someone else. ``__post_init__``
    enforces ``give_up_seconds < lock_ttl_seconds``.
+5. ``should_cache`` — whether the winner's value may be published. A claimer
+   may have nothing to publish; caching a caller-specific default would serve
+   it to every tenant for the whole TTL.
 
-5. ``should_cache`` — whether the value the winner computed may be published.
-   This is ADR-0029's point, generalized: a claimer may have nothing to
-   publish (the feature-flag service returns the CALLER's default, and caching
-   it would serve one caller's fallback to every tenant for the whole TTL).
-   The winner still returns its value; it just does not store it, and the next
-   caller computes its own.
-
-KEY SCOPING (the decision that stays outside)
-
-Tenant scoping — including the public namespace used when no tenant is bound —
+Tenant scoping, including the public namespace used when no tenant is bound,
 is ``CacheClient.tenant_key``'s decision, applied by the caller BEFORE calling
-here. This module never invents a key, so it cannot accidentally publish one
-tenant's data into a public slot.
-
-OWNERSHIP
+here. This module never invents a key, so it cannot publish one tenant's data
+into a public slot.
 
 The claim is released with ``release_lock_if_owned`` (compare-and-delete on a
-per-claim token). A plain ``delete`` would let a slow winner whose claim had
-already expired delete the NEXT winner's claim, and both would compute.
+per-claim token); a plain delete would let a slow winner whose claim had
+expired delete the NEXT winner's claim.
 """
 
 from __future__ import annotations
@@ -128,22 +99,12 @@ async def read_through(
 ) -> Any:
     """Return the cached value at ``key``, computing it once if absent.
 
-    Args:
-        cache: A ``CacheClient``. The claim primitives are used only when
-            ``policy.claim == "distributed"`` and the backend is available.
-        key: Fully-built cache key. Tenant scoping is the caller's job — pass
-            the result of ``cache.tenant_key(...)`` when the value is
-            tenant-scoped, so this function never chooses a namespace.
-        fetch: Async producer for the value. Called at most once per winning
-            claim (plus once per caller that gave up waiting).
-        ttl: Seconds to store the produced value.
-        policy: The five decisions. Defaults to a distributed claim with TTL
-            freshness.
-        lock_key: Claim key. Defaults to ``f"{key}:refresh"``; override only
-            when two different values share a cache key (they should not).
-
-    Returns:
-        The cached value, or the value ``fetch`` produced.
+    ``key`` is fully built: tenant scoping is the caller's job (pass
+    ``cache.tenant_key(...)`` for tenant-scoped values), so this function never
+    chooses a namespace. ``fetch`` is called at most once per winning claim,
+    plus once per caller that gave up waiting. ``lock_key`` defaults to
+    ``f"{key}:refresh"``; override only when two different values share a cache
+    key (they should not).
     """
     policy = policy or ReadThroughPolicy()
     started = time.perf_counter()
@@ -249,7 +210,10 @@ async def _wait_for_peer(
     delay = policy.base_delay_seconds
 
     while True:
-        await asyncio.sleep(delay)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(delay, remaining))
         cached = await cache.get_json(key)
         if cached is not None:
             _record(started, is_hit=True)

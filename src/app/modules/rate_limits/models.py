@@ -9,7 +9,7 @@ module is REMOVED — import ``Tier`` from ``modules.tiers.models``.
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
+from sqlalchemy import DateTime, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.app.core.db.database import Base
@@ -29,7 +29,7 @@ class RateLimit(Base, kw_only=True):
     # index this table is queried by — a separate plain index on the same
     # columns was pure write and storage cost. The creating layer declares
     # the same constraint (03_access_control.py), so both layers agree.
-    __table_args__: tuple[Index | UniqueConstraint, ...] = (
+    __table_args__ = (
         UniqueConstraint("tier_id", "path", name="uq_rate_limit_tier_path"),
     )
 

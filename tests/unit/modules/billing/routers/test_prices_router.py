@@ -193,6 +193,7 @@ def test_create_price_integration():
     # The service is imported locally in the route handler
     # We can verify the route structure instead
     from fastapi import FastAPI
+    from fastapi.routing import _iter_routes_with_context
     from fastapi.testclient import TestClient
 
     app = FastAPI()
@@ -200,7 +201,16 @@ def test_create_price_integration():
     TestClient(app)
 
     # Verify the route exists and has proper structure
-    routes = [(route.path, m) for route in app.routes for m in getattr(route, "methods", [])]
+    routes = [
+        (
+            ctx.path if ctx is not None else getattr(route, "path", None),
+            m,
+        )
+        for route, ctx in _iter_routes_with_context(app.routes)
+        for m in (
+            (ctx.methods if ctx is not None else getattr(route, "methods", [])) or []
+        )
+    ]
     assert ("/api/v1/prices", "POST") in routes
 
 

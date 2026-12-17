@@ -137,7 +137,7 @@ class IPFilterService:
             else:
                 async with get_redis_client() as client:
                     await client.set(key, json_dumps(data, as_str=True))
-        except MissingClientError:
+        except (MissingClientError, RedisError):
             logger.warning("add_to_whitelist failed: Redis unavailable", ip_address=ip_address)
             return False
         # S-39: invalidate only now that the entry is durable.
@@ -149,7 +149,7 @@ class IPFilterService:
         try:
             async with get_redis_client() as client:
                 removed = bool(await client.delete(f"{self.WHITELIST_PREFIX}{ip_address}") > 0)
-        except MissingClientError:
+        except (MissingClientError, RedisError):
             logger.warning("remove_from_whitelist failed: Redis unavailable", ip_address=ip_address)
             return False
         invalidate_ip_status_cache(ip_address)
@@ -192,7 +192,7 @@ class IPFilterService:
             else:
                 async with get_redis_client() as client:
                     await client.set(key, json_dumps(data, as_str=True))
-        except MissingClientError:
+        except (MissingClientError, RedisError):
             logger.warning("add_to_blacklist failed: Redis unavailable", ip_address=ip_address)
             return False
         # S-39: invalidate only now that the ban is durable.
@@ -204,7 +204,7 @@ class IPFilterService:
         try:
             async with get_redis_client() as client:
                 removed = bool(await client.delete(f"{self.BLACKLIST_PREFIX}{ip_address}") > 0)
-        except MissingClientError:
+        except (MissingClientError, RedisError):
             logger.warning("remove_from_blacklist failed: Redis unavailable", ip_address=ip_address)
             return False
         invalidate_ip_status_cache(ip_address)
@@ -347,7 +347,9 @@ class IPFilterService:
                     keys.extend(batch)
                     if cursor == 0:
                         break
-                return int(await client.delete(*keys)) if keys else 0
+                deleted = int(await client.delete(*keys)) if keys else 0
+                invalidate_ip_status_cache()
+                return deleted
         except (MissingClientError, RedisError):
             # R2-15: same contract as _get_list — an unreachable store reads as
             # "nothing to clear", never as a 500. A real ConnectionError is a

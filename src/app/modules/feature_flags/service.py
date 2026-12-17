@@ -102,7 +102,7 @@ _flag_cache_locks: dict[str, asyncio.Lock] = {}
 _FLAG_LOCK_CAP = 4096
 
 
-async def _with_flag_lock(key: str, coro: Awaitable[T]) -> T:
+async def _with_flag_lock[T](key: str, coro: Awaitable[T]) -> T:
     """Run `coro` under a per-key lock (singleflight)."""
     import asyncio
 

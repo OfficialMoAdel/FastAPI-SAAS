@@ -21,7 +21,7 @@ import time
 import unicodedata
 from collections.abc import Iterator
 from concurrent.futures import Executor, ProcessPoolExecutor
-from enum import Enum
+from enum import StrEnum
 
 from fastapi import Request, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -43,7 +43,7 @@ from src.app.middleware.body_limit import BodySizeLimitExceeded
 logger = get_logger(__name__)
 
 
-class AttackType(str, Enum):
+class AttackType(StrEnum):
     """Enumeration of attack types for categorization.
 
     Using str as base class for JSON serialization compatibility.
@@ -355,16 +355,12 @@ _BODY_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH"})
 def _iter_scan_matches(content: bytes) -> Iterator[tuple[int, int, str]]:
     """``(start, end, group_name)`` in ``COMBINED_ATTACK_RE.finditer`` order.
 
-    F-1: the four branches whose unbounded ``.*?`` makes ``re`` super-linear
-    are read by the linear scanner (``attack_scan_linear``); the other thirteen
-    -- already linear -- stay in ``re``. The merged sequence is identical to
-    the original single-pattern ``finditer`` (the isomorphism is proven by
+    F-1: the four branches whose unbounded ``.*?`` makes ``re`` super-linear are
+    read by the linear scanner; the other thirteen stay in ``re``. The merged
+    sequence is identical to the original single-pattern scan (proven by
     ``tests/unit/middleware/test_attack_scan_linear_differential.py``).
-
-    ``ATTACK_DETECTION_LINEAR_SCAN`` restores the original single-pattern scan
-    -- the pre-fix, super-linear behaviour -- so an operator who suspects the
-    scanner has an immediate, no-deploy kill switch (the same shape as the
-    A-1 prefilter switch).
+    ``ATTACK_DETECTION_LINEAR_SCAN`` restores the original super-linear scan as
+    a no-deploy kill switch.
     """
     if settings.attack_detection.ATTACK_DETECTION_LINEAR_SCAN:
         return iter_combined_matches(content, _LINEAR_ATTACK_RE, _GROUP_PRIORITY)
@@ -409,10 +405,8 @@ def scan_content_for_attacks(content: bytes, location: str, log_full_request: bo
 def _scan_in_worker(payload: tuple[bytes, str, bool]) -> list[dict]:
     """Worker entry point for the A-8 body-scan process pool.
 
-    Module level so it is picklable BY REFERENCE
-    (``src.app.middleware.attack_detection._scan_in_worker``). A lambda or a
-    closure would not survive the trip through the pool's serialiser, which is
-    one of the three obstacles L-13 recorded against the process arm.
+    Module level so it is picklable BY REFERENCE: a lambda or closure would not
+    survive the pool's serialiser (L-13).
     """
     content, location, log_full_request = payload
     return scan_content_for_attacks(content, location, log_full_request)
@@ -421,36 +415,23 @@ def _scan_in_worker(payload: tuple[bytes, str, bool]) -> list[dict]:
 class _BodyScanOffload:
     """A-8: run the request-body pattern scan in a worker process.
 
-    ADR-0016's fail direction is FAIL-TO-CURRENT WITH A CIRCUIT BREAKER. A
-    pool-side error (a broken pool, a pickling failure, a dead worker) falls
-    back to the in-process scan on the event loop: no request is left
-    unscanned, and no request is rejected because the pool failed. The
-    fallback is counted, so the failure is visible during an incident rather
-    than only in a log line.
+    ADR-0016's fail direction is FAIL-TO-CURRENT WITH A CIRCUIT BREAKER: any
+    pool-side error (broken pool, pickling failure, dead worker) falls back to
+    the in-process scan, so no request is left unscanned and none is rejected
+    because the pool failed. The fallback is counted so it shows up in metrics
+    during an incident.
 
     The breaker opens after more than ``_FAILURE_THRESHOLD`` failures inside
-    ``_FAILURE_WINDOW_SECONDS``; the offload then stays off until the process
-    restarts or an operator re-enables it. This is a CAPACITY lever, never a
-    detection lever: the worker returns exactly the findings the in-process
-    scan would have produced.
+    ``_FAILURE_WINDOW_SECONDS``; the offload then stays off until restart. This
+    is a CAPACITY lever, never a detection lever: the worker returns exactly the
+    findings the in-process scan would have produced.
 
-    The worker process uses the PLATFORM DEFAULT start method, which is what
-    A-11 records: ``fork`` on Linux, ``spawn`` on macOS and Windows. Fork is
-    the Linux default and A-11's trade offers "keep fork and give up
-    max_tasks_per_child" as one branch; the fork hazard A-11 names -- the
-    child inherits the parent's open sockets -- is mitigated by the worker
-    being a PURE function that opens no socket, touches no global mutable
-    state and returns its findings instead of mutating the parent's list.
-
-    The other branch of A-11's trade is "force spawn/forkserver and pay the
-    start-up cost", and it has a second, unadvertised cost that this
-    implementation measured ON THIS HOST: a spawned child re-imports the
-    parent's ``__main__`` module, and under a console-script launcher whose
-    ``__main__`` is not decodable with the default encoding, the child
-    cannot even start. That is a start-up failure, and ADR-0016's fail
-    direction is exactly what covers it: the scan falls back to the event
-    loop and the failure is counted. No start-up cost figure is quoted for
-    either start method: ``[Unverified - Needs-Linux-measure]``.
+    The worker uses the platform default start method (``fork`` on Linux,
+    ``spawn`` elsewhere, per A-11). The fork hazard — the child inheriting the
+    parent's open sockets — is mitigated by the worker being a PURE function
+    that opens no socket and returns its findings instead of mutating the
+    parent's list. Start-up cost for either method is unmeasured here:
+    ``[Unverified - Needs-Linux-measure]``.
     """
 
     _FAILURE_THRESHOLD = 5
@@ -512,8 +493,15 @@ class AttackDetectionMiddleware:
     full-body buffer/replay per POST/PUT/PATCH. The native __call__ drains the
     body once and replays it downstream via a wrapped receive channel, so
     streaming responses are never buffered and no task-group hop is incurred.
-    (Template: RateLimitMiddleware.__call__ — plain class with
-    ``async def __call__(self, scope, receive, send)``.)
+
+    Modes: ``log`` continues the request, ``block`` returns 400, ``ban`` adds
+    the IP to the blacklist and returns 403. When
+    ``request.state.ip_whitelisted`` is set, detection is skipped entirely.
+
+    Execution order is pinned by GUARD_ORDER (src/app/core/guard/ordering.py):
+    this middleware runs AFTER RateLimit (a cheap 429 skips the expensive body
+    scan) and AFTER BodyLimit (oversized payloads 413 before the scan buffers
+    them). tests/unit/test_middleware_order.py pins the sequence.
     """
 
     # P1: bodies larger than this are scanned in the executor (bytes).
@@ -523,21 +511,6 @@ class AttackDetectionMiddleware:
     # early and the remainder streams to downstream live via delegation, so
     # a 10MB chunked upload never sits fully buffered here.
     _MAX_SCAN_SIZE = 128 * 1024
-    """Middleware to detect and handle malicious attack patterns.
-
-    Execution order is pinned by GUARD_ORDER (src/app/core/guard/ordering.py):
-    this middleware runs AFTER RateLimit (a cheap 429 skips the expensive
-    body scan) and AFTER BodyLimit (oversized payloads 413 before the scan
-    buffers them). tests/unit/test_middleware_order.py pins the contract —
-    do not restate the sequence here.
-
-    Operation modes:
-    - log: Detect attacks, log them, but allow request to continue
-    - block: Detect attacks, log them, return 400 Bad Request
-    - ban: Detect attacks, log them, add IP to blacklist, return 403 Forbidden
-
-    Whitelist bypass: If request.state.ip_whitelisted is True, skip all detection.
-    """
 
     def __init__(self, app: ASGIApp, ip_rules: IpRules | None = None) -> None:
         self.app = app
@@ -573,32 +546,22 @@ class AttackDetectionMiddleware:
         )
 
     def _is_exempt_path(self, path: str) -> bool:
-        """Check if path is exempt from attack detection.
+        """True when ``path`` matches an exempt entry exactly or as a true sub-path.
 
-        *begins* with an exempt string (e.g. /docs-attack matched /docs, bypassing
-        attack scanning). Now we require either an exact match or a true sub-path
-        (path starts with exempt + "/").
+        Prefix matching alone let ``/docs-attack`` bypass detection via the
+        ``/docs`` exemption, so exempt + ``/`` is required for a sub-path.
         """
         normalized_path = posixpath.normpath(path)
-        # P2-7: delegate to the shared helper (common set is the whole
-        # contract — the old per-middleware extra frozenset was empty).
         return _shared_is_path_exempt(normalized_path)
 
     @staticmethod
     def _sanitize_input(content: bytes) -> bytes:
-        """Sanitize input bytes to defeat Unicode-based regex bypass attacks.
+        """NFKC-normalize and strip zero-width chars so regexes cannot be bypassed.
 
-        Applies:
-        1. NFKC normalization — collapses compatibility codepoints (e.g. U+FF35 → U)
-        2. Zero-width character stripping — removes invisible chars that split tokens
-
-        Falls back to raw bytes if decoding fails (binary payloads).
-
-        P1 FIX: pure-ASCII content cannot be altered by NFKC normalization or
-        zero-width stripping, so skip the decode/normalize/re-encode cycle
-        entirely. ``bytes.isascii()`` is a C-speed scan and the vast majority
-        of real headers/paths are ASCII — this removes most of the per-request
-        sanitization CPU without weakening detection.
+        Falls back to raw bytes when decoding fails (binary payloads). Pure-ASCII
+        content cannot be altered by either step, so it skips the
+        decode/normalize/re-encode cycle entirely — that early return is the
+        per-request CPU saving, not a detection weakening.
         """
         if content.isascii():
             return content
@@ -608,11 +571,7 @@ class AttackDetectionMiddleware:
         except (UnicodeDecodeError, ValueError):
             return content
 
-        # NFKC normalization: collapses fullwidth/compatibility chars to their
-        # standard ASCII equivalents (e.g. \uff35\uff2e\uff29\uff2f\uff2e → UNION)
         text = unicodedata.normalize("NFKC", text)
-
-        # Strip zero-width and invisible formatting characters
         text = _ZERO_WIDTH_RE.sub("", text)
 
         return text.encode("utf-8", errors="replace")
@@ -622,19 +581,13 @@ class AttackDetectionMiddleware:
         """Drain the request body; return (body, replay_receive).
 
         Returns ``None`` as the body when the stream already exceeds
-        ``_MAX_SCAN_SIZE`` — the caller skips the pattern scan (same verdict
-        as the oversized-body path in ``_scan_request``). In that case only
-        the prefix is buffered; ``replay_receive`` serves the buffered
-        prefix first, then delegates live to the underlying channel so the
-        remainder streams to downstream without ever being held in memory.
+        ``_MAX_SCAN_SIZE``: only the prefix is buffered and the caller skips the
+        pattern scan, while ``replay_receive`` serves that prefix then delegates
+        live so the remainder streams downstream without being held in memory.
 
-        P1-6: native ASGI has no _CachedRequest replay, so the middleware
-        drains ``receive`` itself and hands downstream a wrapped channel that
-        replays the buffered bytes once, then delegates to the underlying
-        channel so ``http.disconnect`` (and any later frames) propagate.
-        Delegation is required: swallowing disconnect breaks
-        ``StreamingResponse.listen_for_disconnect`` (hangs SSE under
-        TestClient; zombie generators on real servers).
+        The delegation is required, not incidental: swallowing
+        ``http.disconnect`` breaks ``StreamingResponse.listen_for_disconnect``
+        (hangs SSE under TestClient, zombie generators on real servers).
         """
         chunks: list[bytes] = []
         total = 0
@@ -688,17 +641,10 @@ class AttackDetectionMiddleware:
     ) -> tuple[list[dict[str, str]], Receive]:
         """Scan path, query, headers and body for attack patterns.
 
-        P1-6 scan-trim vs the old BaseHTTP version:
-        - query_string is scanned as raw scope bytes (no str(query_params)
-          decode/re-encode round-trip; percent-encoded traversal stays intact
-          for the path_enc patterns);
-        - headers are filtered in ONE pass over scope["headers"] (already
-          lowercase bytes — no per-name dict lookup + str→bytes encode);
-        - path comes from scope["path"] (no Request.url construction).
-        Body handling (MAX_SCAN_SIZE skip, executor offload) is unchanged.
-
-        Returns (detected attacks, receive) where receive replays the body
-        for POST/PUT/PATCH and is the original channel otherwise.
+        Path, query string and headers are scanned as raw scope bytes for every
+        method; only the body is method-gated. Returns (detected attacks,
+        receive) where receive replays the body for POST/PUT/PATCH and is the
+        original channel otherwise.
         """
         detected_attacks: list[dict] = []
 
@@ -725,42 +671,12 @@ class AttackDetectionMiddleware:
                     detected_attacks,
                 )
 
-        # nrgi.3: the body scan is method-gated, and this is the only skip in
-        # the scan that was silent. Path, query string and headers are scanned
-        # ABOVE, for every method: a GET carrying SQLi in its query string is
-        # still detected, so this skip removes no attack coverage.
-        # See docs/adr/0008.
-        #
-        # The guard below is the correct shape -- ask the logging stack whether
-        # DEBUG is wanted instead of assuming -- and it is now, finally, the
-        # cheap short-circuit it used to be documented as.
-        #
-        # HISTORY, because the two halves of this comment have been wrong at
-        # different times and only the first one was retracted. This block
-        # previously claimed a bare logger.debug() cost ~44.6us against a 6.7us
-        # scan and that the guard cost ~1.9us. Those figures did not reproduce,
-        # and the reason was real: structlog.configure set no wrapper_class, so
-        # the bound logger was BoundLoggerFilteringAtNotset and
-        # is_enabled_for(logging.DEBUG) returned True whatever the stdlib root
-        # level was. The predicate genuinely gated nothing, and the debug call
-        # WAS made on every bodyless GET.
-        #
-        # That is no longer true. core/logger.py::LevelAwareBoundLogger (A-3,
-        # FastAPI_saas-49yx) makes is_enabled_for DELEGATE to the wrapped stdlib
-        # logger instead of comparing against a minimum frozen at configure
-        # time. Re-measured on this stack after landing it, at INFO:
-        # ad.logger.is_enabled_for(logging.DEBUG) is False; with
-        # logging.getLogger("src.app.middleware.attack_detection") raised to
-        # DEBUG it is True; back at INFO it is False again. So the guard below
-        # now closes at the default level and the skip event is not emitted at
-        # all -- which is what the guard was always for. The debug call the
-        # guard suppresses is the one scripts/s7_scan_cost_probe.py measures,
-        # which drives this middleware over HTTP.
-        #
-        # Do NOT paste a new per-call microsecond constant here. The wrapper's
-        # own docstring carries A-3's figure and explains why the two stock
-        # structlog wrappers cannot serve this; the per-host cost goes stale,
-        # so cite the probe instead.
+        # The body scan is method-gated and this skip is the only silent one.
+        # Path, query string and headers were scanned above for EVERY method,
+        # so a GET carrying SQLi in its query string is still detected
+        # (docs/adr/0008). The is_enabled_for guard really does gate here:
+        # LevelAwareBoundLogger delegates to the stdlib logger, so it is False
+        # at INFO. For cost figures cite scripts/s7_scan_cost_probe.py.
         if method not in _BODY_METHODS:
             if logger.is_enabled_for(logging.DEBUG):
                 logger.debug(
@@ -769,13 +685,10 @@ class AttackDetectionMiddleware:
                     path=path,
                 )
         else:
-            # Removed early return for multipart/form-data to actually apply the BUG FIX.
-
-            # BUG FIX: Scan all content types to prevent bypass via multipart/form-data or other types
+            # Scan all content types; exempting multipart would be a bypass.
             skip_body = False
-            # NOTE: ATTACK_DETECTION_MAX_SCAN_SIZE has no Settings field
-            # (phantom knob). The 128KB default lives on _MAX_SCAN_SIZE;
-            # adding a real field is tracked with the typed-settings sweep.
+            # ATTACK_DETECTION_MAX_SCAN_SIZE has no Settings field (phantom
+            # knob); the 128KB default lives on _MAX_SCAN_SIZE.
             MAX_SCAN_SIZE = self._MAX_SCAN_SIZE
             if content_length:
                 try:
@@ -805,13 +718,12 @@ class AttackDetectionMiddleware:
                         )
                     elif body_to_scan:
                         body_size = len(body_to_scan)
-                        # Consistent with the Content-Length pre-check above:
-                        # bodies larger than MAX_SCAN_SIZE skip the pattern scan
-                        # and continue. Rejecting here (413) would close no gap —
-                        # an attacker can declare a large Content-Length and hit
-                        # that skip path anyway — it would only break legitimate
-                        # chunked uploads. The outer RequestBodyLimitMiddleware
-                        # still enforces the hard MAX_BODY_SIZE cap.
+                        # Same verdict as the Content-Length pre-check: oversize
+                        # skips the scan and continues. Rejecting here would
+                        # close no gap (a declared large Content-Length reaches
+                        # the same skip) and would break legitimate chunked
+                        # uploads; RequestBodyLimitMiddleware still enforces the
+                        # hard MAX_BODY_SIZE cap.
                         if body_size > MAX_SCAN_SIZE:
                             logger.warning(
                                 "attack_scan_skipped_oversized_body",
@@ -820,36 +732,21 @@ class AttackDetectionMiddleware:
                                 max_scan=MAX_SCAN_SIZE,
                             )
                         else:
-                            # Sanitize then scan — NFKC + zero-width stripping.
-                            # P1 FIX: bodies above _BODY_OFFLOAD_THRESHOLD are
-                            # sanitized+scanned on the loop's default THREAD pool.
-                            # ADR-0008 measured this arm as BEST-EFFORT, not a
-                            # real offload: `re` is pure Python and does not
-                            # release the GIL, so a worker thread holds the
-                            # interpreter lock for the whole match (4KB 1.4x,
-                            # 8KB 1.6x, 32KB 2.3x vs inline). It does not
-                            # recover event-loop responsiveness. The arm that
-                            # does is A-8's PROCESS pool (`self._offload`,
-                            # ADR-0016) — which is OFF by default
-                            # (`ATTACK_DETECTION_BRANCH_PRUNE_OFFLOAD=False`),
-                            # so on a default deployment this is the arm that
-                            # runs, and it does not protect the loop.
+                            # ADR-0008: the thread arm above _BODY_OFFLOAD_THRESHOLD
+                            # is BEST-EFFORT, not a real offload — `re` is pure
+                            # Python and holds the GIL for the whole match. The
+                            # only arm that recovers loop responsiveness is A-8's
+                            # process pool, which is OFF by default, so on a
+                            # default deployment this thread arm is what runs.
                             await self._scan_body(body_to_scan, detected_attacks)
                 except BodySizeLimitExceeded:
-                    # S-07 FIX: an oversized body is a SIZE violation, not an
-                    # attack. `_drain_body` reads the same shared receive channel
-                    # that RequestBodyLimitMiddleware's `limited_receive` guards,
-                    # and that guard raises BodySizeLimitExceeded mid-stream.
-                    # The broad `except Exception` below used to swallow it and
-                    # record an `invalid_body`/`body_read_error` attack verdict,
-                    # so a legitimate client over the size cap got a 400/403 — and
-                    # in `ban` mode a 24h IP ban — instead of the 413 the body
-                    # limit middleware is designed to return.
-                    #
-                    # Re-raise so the exception escapes to the body-limit
-                    # middleware's own 413 handler. This MUST stay a distinct
-                    # clause placed BEFORE the broad handler: genuine body-read
-                    # errors still fail closed below.
+                    # S-07: an oversized body is a SIZE violation, not an attack.
+                    # The broad handler below used to swallow this and record a
+                    # body_read_error verdict, so a client over the cap got
+                    # 400/403 (or a 24h ban) instead of 413. Re-raise so
+                    # RequestBodyLimitMiddleware's handler owns it; this clause
+                    # MUST stay before the broad handler, which still fails
+                    # closed on genuine body-read errors.
                     raise
                 except Exception as e:
                     logger.error("attack_detection_body_read_failed", error=str(e))
@@ -868,21 +765,12 @@ class AttackDetectionMiddleware:
     async def _scan_body(self, content: bytes, attacks: list[dict]) -> None:
         """Scan a request body and record any findings in ``attacks``.
 
-        Three arms, in order:
-
-        1. A-8's worker process, when the offload is enabled. The prefilter
-           decision is made HERE, in the parent, because the prefilter is
-           cheap and its counter lives in the parent.
-        2. The loop's default THREAD pool, for a body larger than
-           ``_BODY_OFFLOAD_THRESHOLD`` that is not offloaded. ADR-0008
-           measured this as best-effort only — ``re`` holds the GIL, so a
-           thread does not release the interpreter lock and does NOT recover
-           event-loop responsiveness. It is a fallback, not a guard.
-        3. The event loop itself, for everything else.
-
-        Arm 1 is the only real offload (ADR-0016), and it is off by default
-        (``ATTACK_DETECTION_BRANCH_PRUNE_OFFLOAD=False``), so on a default
-        deployment arms 2 and 3 are the whole story.
+        Three arms, in order: A-8's worker process when the offload is enabled
+        (the prefilter decision is made here, in the parent, because the counter
+        lives there); the loop's default thread pool above
+        ``_BODY_OFFLOAD_THRESHOLD``; and the event loop itself for everything
+        else. Only the first is a real offload (ADR-0016) and it is off by
+        default, so arms 2 and 3 are the whole story on a default deployment.
         """
         sanitized_body = self._sanitize_input(content)
         if self._offload is not None:
@@ -910,17 +798,14 @@ class AttackDetectionMiddleware:
     def _should_scan(self, content: bytes) -> bool:
         """A-1's pruning decision (ADR-0009). True means run the regex.
 
-        This is the ONLY pruning decision in this scan, so
-        ATTACK_DETECTION_BRANCH_PRUNE governs it: False means run the FULL
-        regex on every scan, i.e. the pre-P1 behaviour, which is what an
-        operator reaches for if the literal set is ever suspected too narrow.
-        The prunes are counted (mitigation (c)) because a prune is a
-        detection-soundness judgement and nothing else observes it.
+        This is the ONLY pruning decision in the scan, so
+        ``ATTACK_DETECTION_BRANCH_PRUNE`` governs it: False runs the full regex
+        on every scan (the pre-P1 behaviour) and is the operator's fallback if
+        the literal set is ever suspected too narrow. Prunes are counted because
+        a prune is a detection-soundness judgement nothing else observes.
 
-        It is a separate method because the A-8 offload has to make the SAME
-        decision in the PARENT process: the prefilter is cheap and its
-        counter lives in the parent, and a worker process cannot increment
-        the parent's counter.
+        It is a separate method because the A-8 offload must make the SAME
+        decision in the parent process, where the counter lives.
         """
         if self._branch_prune and not _attack_prefilter_hit(content):
             record_attack_subset_compiled()
@@ -928,20 +813,10 @@ class AttackDetectionMiddleware:
         return True
 
     def _check_for_patterns(self, content: bytes, location: str, attacks: list[dict]) -> None:
-        """Check content against all attack patterns using combined bytes regex.
+        """Scan ``content`` against the combined bytes regex and record findings.
 
-        Uses a single compiled regex with named groups instead of iterating
-        over 17 individual patterns. The named group identifies the attack type.
-
-        P1-7: a necessary-literal prefilter (Aho-Corasick, str.find fallback)
-        skips the regex entirely when no group can possibly match.
-
-        A-1 (ADR-0009): that skip is the only pruning decision in this scan,
-        so ATTACK_DETECTION_BRANCH_PRUNE governs it. False means run the
-        FULL regex on every scan -- i.e. the pre-P1 behaviour -- which is
-        what an operator reaches for if the literal set is ever suspected
-        too narrow. The prunes are counted (mitigation (c)) because a prune
-        is a detection-soundness judgement and nothing else observes it.
+        One compiled regex with named groups identifies the attack type; the
+        A-1 prefilter (:meth:`_should_scan`) can skip it entirely.
         """
         if not self._should_scan(content):
             return
@@ -953,11 +828,7 @@ class AttackDetectionMiddleware:
         client_ip: str,
         detected_attacks: list[dict],
     ) -> Response | None:
-        """Handle detected attacks based on configured mode.
-
-        Returns:
-            Response if attack should be blocked/banned, None if request should continue
-        """
+        """Return a response when the attack should be blocked or banned, else None."""
 
         # Log the attack
         for attack in detected_attacks:

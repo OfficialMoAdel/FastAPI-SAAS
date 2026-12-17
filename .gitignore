@@ -216,5 +216,7 @@ AUDIT_*.md
 !/perf-results/
 tests/benchmarks/results
 locust_baseline_NON_REPRESENTATIVE.md
+tests/performance/baselines/*.json
+crudadmin_data/
 mcp.json
 .opencodereview

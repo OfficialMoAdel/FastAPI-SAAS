@@ -48,6 +48,7 @@ from typing import NamedTuple, cast
 
 import pytest
 from sqlalchemy import Table
+from sqlalchemy.orm import LoaderCallableStatus
 
 import src.app.models  # noqa: F401  the A-M6 registration seam
 from src.app.core.db.database import Base
@@ -80,6 +81,11 @@ def _column_has_a_default(column: object) -> bool:
     )
 
 
+def _field_sends_null(field: object) -> bool:
+    """SQLAlchemy 2.1 maps ``default=None`` to DONT_SET on MappedAsDataclass."""
+    return getattr(field, "default", None) in (None, LoaderCallableStatus.DONT_SET)
+
+
 def _survey() -> list[TimestampColumn]:
     found: list[TimestampColumn] = []
     for mapper in Base.registry.mappers:
@@ -110,7 +116,7 @@ def _survey() -> list[TimestampColumn]:
                         and field.default is dataclasses.MISSING
                         and field.default_factory is dataclasses.MISSING
                     ),
-                    sends_null=(field is not None and field.default is None),
+                    sends_null=(field is not None and _field_sends_null(field)),
                 )
             )
     return sorted(found, key=lambda row: (row.table, row.column))
@@ -180,7 +186,7 @@ def test_a_nullable_updated_at_is_not_treated_as_a_defect() -> None:
             (f for f in dataclasses.fields(mapper.class_) if f.name == "updated_at"), None
         ))
         is not None
-        and field.default is None
+        and _field_sends_null(field)
     ]
     assert optional, (
         "no model now declares an optional updated_at; if that was deliberate, "

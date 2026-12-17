@@ -46,7 +46,8 @@ async def process_event_handler(
         # wire format cannot drift from what the event bus publishes.
         from src.app.core.tenancy.lifecycle import TenantWireError, bind_tenant, tenant_from_wire
 
-        meta = data.get("_event_meta", {})
+        raw_meta = data.get("_event_meta") if isinstance(data, dict) else None
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
         try:
             bind_tenant(tenant_from_wire(meta.get("tenant")))
         except TenantWireError as e:

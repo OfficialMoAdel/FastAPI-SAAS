@@ -1,41 +1,31 @@
 """API-key identity: who a presented key belongs to, and whether it still grants.
 
-ADR-0023 (``FastAPI_saas-hfps``). Admission runs before any auth dependency
-(``core/guard/ordering.py`` places RateLimit ahead of routing), so at the moment
-the rate limiter picks a budget, nothing has validated the ``X-API-Key`` the
-caller presented. ``FastAPI_saas-g4my`` closed that hole by giving keyed traffic
-its own named budget, ``settings.rate_limit.API_KEY_LIMIT``, keyed by SOURCE IP
-- correct, because a presented key is unverified at the edge and keying on it
-would let a brute-force attempt mint an unbounded number of buckets.
+ADR-0023. Admission runs before any auth dependency (RateLimit sits ahead of
+routing in ``core/guard/ordering.py``), so when the rate limiter picks a budget
+nothing has validated the presented ``X-API-Key``. Keyed traffic therefore gets
+its own named budget (``API_KEY_LIMIT``, keyed by source IP): keying on an
+unverified key would let brute force mint unlimited buckets.
 
-That left the owner's tier invisible. This module is the answer: the identity is
-already cached, and **every** API-key request already reads it. So the cache-key
-FORMAT and the grant rules live here, in ``core``, and are resolved once per
-request by admission, which binds the result on ``request.state`` for the
-authentication path to consume.
+The owner's tier was still invisible, though the identity is already cached
+and every API-key request already reads it. So the cache-key format and grant
+rules live here in ``core``, resolved once per request by admission and bound
+on ``request.state`` for the auth path.
 
-Three things are deliberately owned here and nowhere else:
+Three things are owned here and nowhere else:
 
-* **the cache-key format** (``api_key_cache_key``). ``api_keys/service.py``
-  re-exports ``API_KEY_CACHE_PREFIX`` / ``API_KEY_CACHE_TTL`` from this module
-  rather than defining them again, so a rename cannot leave one writer behind -
-  S7 (a truncated digest) and the S-01 orphan-entry fix both depend on this name
-  being computed the same way by every caller.
-* **the grant rules** (``read_cached_grant``). "Is this cached payload still a
-  grant?" has three answers, and the service needs the REASON, not a boolean:
-  a revoked or expired entry is deleted on the spot, a not-yet-valid one is
-  only refused. Two implementations of this rule would eventually disagree.
-* **the resolution itself** (``resolve_api_key_identity``), which is a cache
-  read and nothing else. It never touches the database: a miss is a miss, and
-  the authoritative decision stays with
-  ``APIKeyService.validate_api_key``, which still runs on the request's own
-  terms (including the tenant-liveness probe) and still owns minting, revoking
-  and rotation.
+* **the cache-key format** (``api_key_cache_key``) — ``api_keys/service.py``
+  re-exports ``API_KEY_CACHE_PREFIX`` / ``API_KEY_CACHE_TTL``, so a rename
+  cannot leave one writer behind.
+* **the grant rules** (``read_cached_grant``) — "still a grant?" has three
+  answers and the service needs the REASON, not a boolean: a revoked or
+  expired entry is deleted on the spot, a not-yet-valid one is only refused.
+* **the resolution itself** (``resolve_api_key_identity``) — a cache read and
+  nothing else. A miss is a miss; the authoritative decision stays with
+  ``APIKeyService.validate_api_key``, which still owns minting, revoking, and
+  rotation.
 
-What this module does NOT do, on purpose: it does not validate the key. It
-answers "the cache says this key belongs to that owner, and the cache entry is
-still a grant". A caller that gets an identity from here has spent one Redis GET
-on an entry every API-key request was already paying for.
+It does not validate the key. It answers "the cache says this key belongs to
+that owner, and the entry is still a grant".
 """
 
 from __future__ import annotations
@@ -48,9 +38,7 @@ from src.app.core.cache.client import cache_client
 from src.app.core.json_utils import json_loads
 from src.app.core.security.tokens import token_digest_candidates
 
-# The cache key prefix and TTL are MOVED here, not copied. The service
-# re-exports both names so that every existing importer keeps working and there
-# is exactly one definition of the format.
+# One definition of the format; the service re-exports both names.
 API_KEY_CACHE_PREFIX = "api_key"
 API_KEY_CACHE_TTL = 300  # 5 minutes
 
@@ -138,23 +126,48 @@ def read_cached_grant(payload: dict[str, Any]) -> CachedGrant:
     A payload with no tier grants too, carrying ``tier_id``/``tier_name`` as
     ``None``. See :class:`ApiKeyIdentity`.
     """
+    if not isinstance(payload, dict):
+        return CachedGrant(None, "")
+
     if payload.get("is_active") is False:
         return CachedGrant(None, "revoked")
 
+    def _parse_utc_iso(raw: Any) -> datetime | None:
+        if not isinstance(raw, str):
+            return None
+        try:
+            dt = datetime.fromisoformat(raw)
+        except (ValueError, TypeError):
+            return None
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
+
     expires_at = payload.get("expires_at")
     if expires_at:
-        if datetime.fromisoformat(expires_at) < datetime.now(UTC):
+        parsed_exp = _parse_utc_iso(expires_at)
+        if parsed_exp is None:
+            return CachedGrant(None, "")
+        if parsed_exp < datetime.now(UTC):
             return CachedGrant(None, "expired")
 
     valid_from = payload.get("valid_from")
-    if valid_from and datetime.fromisoformat(valid_from) > datetime.now(UTC):
-        return CachedGrant(None, "not_yet_valid")
+    if valid_from:
+        parsed_vf = _parse_utc_iso(valid_from)
+        if parsed_vf is None:
+            return CachedGrant(None, "")
+        if parsed_vf > datetime.now(UTC):
+            return CachedGrant(None, "not_yet_valid")
+
+    user_id = payload.get("user_id")
+    tenant_id = payload.get("tenant_id")
+    key_id = payload.get("key_id")
+    if user_id is None or tenant_id is None or key_id is None:
+        return CachedGrant(None, "")
 
     return CachedGrant(
         ApiKeyIdentity(
-            user_id=payload["user_id"],
-            tenant_id=payload["tenant_id"],
-            key_id=payload["key_id"],
+            user_id=user_id,
+            tenant_id=tenant_id,
+            key_id=key_id,
             scopes=payload.get("scopes") or [],
             tier_id=payload.get("tier_id"),
             tier_name=payload.get("tier_name"),
@@ -182,8 +195,14 @@ async def resolve_api_key_identity(api_key: str) -> ApiKeyIdentity | None:
         cached = await cache_client.get(api_key_cache_key(digest))
         if cached is None:
             continue
-        grant = read_cached_grant(json_loads(cached))
+        try:
+            parsed = json_loads(cached)
+        except (ValueError, TypeError):
+            continue
+        grant = read_cached_grant(parsed)
         if grant.identity is not None:
             return grant.identity
-        return None
+        if grant.refusal:
+            return None
+        continue
     return None

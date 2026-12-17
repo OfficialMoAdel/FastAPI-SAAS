@@ -53,7 +53,7 @@ async def update_preferences(
     return UserPreferencesResponse(**result)
 
 
-@router.patch("/image", response_model=ImageUploadResponse)
+@router.patch("/image", response_model=ImageUploadResponse, form_limits={"max_files": 1})
 async def upload_profile_image(
     ctx: RequestContextDep,
     file: UploadFile = File(...),

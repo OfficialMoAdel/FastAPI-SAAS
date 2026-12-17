@@ -33,9 +33,14 @@ class LoginLockoutPolicy:
     """
 
     # Atomic Lua script for recording failed login attempts post-auth.
+    # Fixed window: TTL is set only on the first increment (new_attempts == 1),
+    # so continued failures cannot slide the lockout expiry forward forever.
+    # ARGV[1] is the lockout duration in seconds.
     _INCREMENT_LUA = """
 local new_attempts = redis.call('INCR', KEYS[1])
-redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+if new_attempts == 1 then
+  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+end
 return new_attempts
 """
 
@@ -115,7 +120,6 @@ return new_attempts
                 self._INCREMENT_LUA,
                 1,
                 key,
-                str(settings.auth.AUTH_MAX_LOGIN_ATTEMPTS),
                 str(settings.auth.AUTH_LOCKOUT_DURATION_SECONDS),
             )
             return int(result)
@@ -136,7 +140,14 @@ return new_attempts
 
     async def clear_by_key(self, redis: Redis, key: str) -> None:
         """Clear a failed-attempt counter (single roundtrip)."""
-        await redis.delete(key)
+        from redis.exceptions import RedisError
+
+        try:
+            await redis.delete(key)
+        except (RedisError, OSError) as exc:
+            from src.app.core.logger import get_logger
+
+            get_logger(__name__).warning("login_lockout_clear_failed", error=str(exc))
 
     async def clear(self, redis: Redis, submitted: str, user_id: int | str | None = None) -> None:
         """Clear failed attempts after a successful login (single roundtrip)."""

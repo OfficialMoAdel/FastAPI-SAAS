@@ -19,7 +19,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +41,7 @@ DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 # =============================================================================
 
 
-class TestStatus(str, Enum):
+class TestStatus(StrEnum):
     """Test execution status."""
 
     __test__ = False  # Prevent pytest from collecting this as a test class
@@ -52,7 +52,7 @@ class TestStatus(str, Enum):
     ERROR = "error"
 
 
-class LogLevel(str, Enum):
+class LogLevel(StrEnum):
     """Log level options."""
 
     DEBUG = "debug"

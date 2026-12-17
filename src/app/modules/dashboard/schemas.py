@@ -5,12 +5,12 @@ Pydantic models for dashboard metrics and analytics responses.
 """
 
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
-class TimeRange(str, Enum):
+class TimeRange(StrEnum):
     """Time range filter for dashboard metrics."""
 
     TODAY = "today"

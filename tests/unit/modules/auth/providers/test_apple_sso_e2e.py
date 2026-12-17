@@ -113,6 +113,16 @@ class _Resp:
         return False
 
 
+class _Opener:
+    """PyJWT 2.15+ fetches through urllib.request.build_opener().open()."""
+
+    def __init__(self, urlopen) -> None:
+        self._urlopen = urlopen
+
+    def open(self, request, timeout=None):
+        return self._urlopen(request, timeout=timeout)
+
+
 def _provider():
     from src.app.modules.auth.providers.apple import AppleProvider
 
@@ -155,7 +165,7 @@ class TestAppleLoginEndToEnd:
             fetches.append(getattr(url, "full_url", url))
             return _Resp(_jwks_document())
 
-        with patch("urllib.request.urlopen", new=_urlopen):
+        with patch("urllib.request.build_opener", return_value=_Opener(_urlopen)):
             user = await _provider().get_user_info(_id_token())
 
         assert fetches, "the JWKS endpoint was never contacted"
@@ -172,7 +182,10 @@ class TestAppleLoginEndToEnd:
 
         A stubbed client or a skipped decode would accept this.
         """
-        with patch("urllib.request.urlopen", new=lambda url, **k: _Resp(_jwks_document())):
+        with patch(
+            "urllib.request.build_opener",
+            return_value=_Opener(lambda url, **k: _Resp(_jwks_document())),
+        ):
             with pytest.raises(ValueError, match="Invalid id_token"):
                 await _provider().get_user_info(_id_token(aud="com.attacker.app"))
 
@@ -183,7 +196,10 @@ class TestAppleLoginEndToEnd:
         head, payload, sig = token.split(".")
         tampered = f"{head}.{payload}.{'A' * len(sig)}"
 
-        with patch("urllib.request.urlopen", new=lambda url, **k: _Resp(_jwks_document())):
+        with patch(
+            "urllib.request.build_opener",
+            return_value=_Opener(lambda url, **k: _Resp(_jwks_document())),
+        ):
             with pytest.raises(ValueError, match="Invalid id_token"):
                 await _provider().get_user_info(tampered)
 

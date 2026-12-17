@@ -130,8 +130,10 @@ class TestRateLimitOptimizations:
         # Check model has the index defined
         source = inspect.getsource(RateLimit)
 
-        has_composite_index = "ix_rate_limit_tier_path" in source or (
-            "tier_id" in source and "path" in source and "Index" in source
+        has_composite_index = (
+            "ix_rate_limit_tier_path" in source
+            or "uq_rate_limit_tier_path" in source
+            or ("tier_id" in source and "path" in source and "UniqueConstraint" in source)
         )
 
         assert has_composite_index, "P2-3: RateLimit model should have composite index on tier_id, path"

@@ -1,7 +1,7 @@
 # cache
 
 ## Overview
-Component package containing __init__.py, decorator.py, index_policy.py, keys.py, patterns.py, stampede.py, tenant_index.py.
+Component package containing __init__.py, decorator.py, index_policy.py, keys.py, patterns.py, tenant_index.py.
 
 ## Interface
 - decorator.py:_record_read

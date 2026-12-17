@@ -56,7 +56,7 @@ Component package containing __init__.py, delivery.py, exceptions.py, http_clien
 - delivery.py: raise ModelNotFoundError("WebhookDelivery", delivery_id)
 - delivery.py: raise ModelNotFoundError("WebhookEndpoint", delivery.webhook_endpoint_id)
 - delivery.py: raise ValueError(f"set_nx_many returned {len(verdicts)} verdicts for {len(items)} claims")
-- http_client.py:WEBHOOK_TIMEOUT = httpx.Timeout(timeout=float(_webhook_settings.webhooks.WEBHO
+- http_client.py:_webhook_timeout() -> httpx.Timeout built from live settings.webhooks values
 - http_client.py:WEBHOOK_LIMITS = httpx.Limits(max_connections=50, max_keepalive_connections=2
 - router.py:_WEBHOOK_TEST_RATE_LIMIT_PATH = '/api/v1/webhooks/{endpoint_id}/test'
 - router.py: raise ModelNotFoundError("Webhook endpoint", endpoint_id)

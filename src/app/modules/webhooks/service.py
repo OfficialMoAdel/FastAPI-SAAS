@@ -256,7 +256,7 @@ class WebhookService:
                 tenant_id, reason='legacy-criterion:WebhookEndpoint'
             ),
         )
-        rows = result.unique().all()
+        rows: Any = result.unique().all()
         if rows:
             total = int(rows[0][1])
             endpoints = [row[0] for row in rows]
@@ -407,7 +407,7 @@ class WebhookService:
                 tenant_id, reason='legacy-criterion:WebhookDelivery'
             ),
         )
-        rows = result.unique().all()
+        rows: Any = result.unique().all()
         if rows:
             total = int(rows[0][1])
             deliveries = [row[0] for row in rows]

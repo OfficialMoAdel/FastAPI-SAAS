@@ -37,6 +37,15 @@ class AppSettings(BaseSettings):
     # ISSUE 18: Configurable max body size (bytes) - default 10MB
     MAX_BODY_SIZE: int = Field(default=10 * 1024 * 1024, ge=1024 * 1024, le=100 * 1024 * 1024)
 
+    # P0.2: Explicit multipart parser limits (enforced via FastAPI form_limits)
+    MULTIPART_MAX_PART_SIZE: int = Field(
+        default=1024 * 1024,
+        ge=1024,
+        le=10 * 1024 * 1024,
+    )
+    MULTIPART_MAX_FILES: int = Field(default=10, ge=1, le=100)
+    MULTIPART_MAX_FIELDS: int = Field(default=50, ge=1, le=1000)
+
     # ISSUE 6: System-reserved usernames to prevent phishing/confusion
     RESERVED_USERNAMES: frozenset[str] = frozenset(
         {

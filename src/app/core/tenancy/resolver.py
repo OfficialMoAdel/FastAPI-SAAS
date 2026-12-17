@@ -216,9 +216,12 @@ async def resolve_tenant_by_slug(
                         return None
                     if cached:
                         data = json_loads(cached)
+                        if not isinstance(data, dict):
+                            raise ValueError("Corrupt tenant cache payload: expected dict")
                         _L1_TENANT_CACHE[slug] = data
                         _L1_TENANT_PARSED.pop(slug, None)
-                        return tenant_context_from_cache_data(slug, data)
+                        context = tenant_context_from_cache_data(slug, data)
+                        return context
                 except Exception as e:  # noqa: BLE001 - L2 miss falls to DB
                     logger.warning("tenant_l2_cache_read_failed", error=str(e))
 

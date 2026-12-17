@@ -74,9 +74,9 @@ def _verify_canonical_bytes(
     # parsing failures are expected here. Anything else (crypto errors,
     # attribute bugs) must propagate instead of being masked as
     # "invalid signature".
-    parts = header.split(",")
-    v1_sigs = [p.split("=", 1)[1] for p in parts if p.startswith("v1=")]
-    t_vals = [p.split("=", 1)[1] for p in parts if p.startswith("t=")]
+    parts = [p.strip() for p in header.split(",")]
+    v1_sigs = [p.split("=", 1)[1].strip() for p in parts if p.startswith("v1=")]
+    t_vals = [p.split("=", 1)[1].strip() for p in parts if p.startswith("t=")]
     if not v1_sigs or not t_vals:
         return False
 

@@ -55,7 +55,7 @@ _NEVER_RETRY: tuple[type[BaseException], ...] = (
 )
 
 
-async def with_retry(
+async def with_retry[T](
     fn: Callable[[], Awaitable[T]],
     max_attempts: int = 3,
     delay_seconds: float = 0.1,
@@ -152,7 +152,7 @@ async def with_retry(
     raise RuntimeError("Unexpected: no exception but retry loop completed")
 
 
-async def with_fallback(
+async def with_fallback[T](
     primary_fn: Callable[[], Awaitable[T]],
     fallback_fn: Callable[[], Awaitable[T]],
     error_msg: str = "Primary operation failed",
@@ -193,7 +193,7 @@ async def with_fallback(
             raise
 
 
-def with_fallback_sync(
+def with_fallback_sync[T](
     primary_fn: Callable[[], T],
     fallback_fn: Callable[[], T],
     error_msg: str = "Primary operation failed",

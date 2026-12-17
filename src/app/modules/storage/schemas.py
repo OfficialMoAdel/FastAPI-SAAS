@@ -7,7 +7,7 @@ and storage settings configuration (credentials, limits).
 from __future__ import annotations
 
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID
@@ -22,7 +22,7 @@ from src.app.modules.tiers.entitlement import DEFAULT_ENTITLEMENT as _DEFAULT_QU
 # ============================================================================
 
 
-class StorageProviderType(str, Enum):
+class StorageProviderType(StrEnum):
     """Supported storage provider types."""
 
     S3 = "s3"

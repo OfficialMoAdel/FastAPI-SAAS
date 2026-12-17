@@ -150,6 +150,13 @@ class _SMTPConnectionPool:
         """Close a connection without returning it to the pool."""
         await _close_quietly(conn)
 
+    async def close_all(self) -> None:
+        """Close all idle connections currently held in the pool."""
+        stale = list(self._idle)
+        self._idle.clear()
+        for conn in stale:
+            await _close_quietly(conn)
+
 
 class SMTPProvider(EmailProvider):
     """SMTP email provider implementation."""
@@ -432,6 +439,6 @@ def reset_email_provider() -> None:
                 except RuntimeError:
                     loop = None
                 if loop is not None:
-                    loop.create_task(pool.close_all())  # type: ignore[attr-defined]
+                    loop.create_task(pool.close_all())
         except Exception:  # noqa: BLE001 - deliberate: the reset already succeeded; pool close is best-effort
             pass

@@ -252,11 +252,13 @@ async def test_ip_leg_is_optional_and_falls_back_to_the_unknown_bucket(ip):
 
 @pytest.mark.parametrize("field", ["user_id", "token", "email_hash"])
 async def test_required_leg_fails_loud_on_a_falsy_fact(field):
-    """A required leg rejects falsy rather than landing in the anonymous bucket.
+    """A required leg rejects a missing fact rather than landing anonymously.
 
     build_rate_limit_key treats a falsy identifier as anonymous; letting a
     required leg fall through there would meter one door's attempts in
-    another door's bucket.
+    another door's bucket. "Missing" is None or the empty string — a
+    falsy-but-present fact (0) is NOT missing and renders normally; see
+    test_falsy_but_present_user_id_renders_its_own_bucket.
     """
     action = {
         "user_id": SecurityAction.MFA_STEPUP_VERIFY,
@@ -264,7 +266,19 @@ async def test_required_leg_fails_loud_on_a_falsy_fact(field):
         "email_hash": SecurityAction.MAGIC_LINK_SEND,
     }[field]
     with pytest.raises(ValueError, match=f"requires identity fact '{field}'"):
-        await check(action, Identity(**{field: 0}), limiter=_limiter())
+        await check(action, Identity(**{field: ""}), limiter=_limiter())
+
+
+async def test_falsy_but_present_user_id_renders_its_own_bucket():
+    """user_id=0 is present, not absent: it meters bucket "0", not anonymous.
+
+    Pins the §5 defensive-guard semantics: only None/"" count as a missing
+    fact. render(0) is the truthy string "0", so build_rate_limit_key takes
+    the identifier branch and the charge lands in its own bucket.
+    """
+    limiter = _limiter()
+    await check(SecurityAction.MFA_MUTATE, Identity(user_id=0), limiter=limiter)
+    assert _keys(limiter) == ["rate_limit:user:0:budget:mfa_mutate"]
 
 
 async def test_unknown_action_fails_loud():

@@ -163,7 +163,7 @@ class PostgresSettings(DatabaseConfigMixin, BaseSettings):
 
         env_value = os.environ.get("ENVIRONMENT")
         if env_value is None:
-            src_dir_env = Path(__file__).resolve().parents[2] / ".env"
+            src_dir_env = Path(__file__).resolve().parents[3] / ".env"
             repo_env = Path(".env")
             for candidate in (src_dir_env, repo_env):
                 if candidate.is_file():

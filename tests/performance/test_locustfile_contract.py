@@ -355,9 +355,14 @@ def _render_f_string(node: ast.JoinedStr) -> str:
 class TestTheLocatorResolvesToARealRoute:
     @pytest.fixture(scope="class")
     def app_routes(self) -> set[str]:
+        from fastapi.routing import _iter_routes_with_context
+
         from src.app.main import app
 
-        return {getattr(route, "path", "") for route in app.routes}
+        return {
+            ctx.path if ctx is not None else getattr(route, "path", "")
+            for route, ctx in _iter_routes_with_context(app.routes)
+        }
 
     def test_the_harness_request_path_is_served_by_the_application(self, app_routes: set[str]):
         node = _function_node("logout_account", FastAPISaaSUser)
@@ -377,13 +382,18 @@ class TestTheLocatorResolvesToARealRoute:
         assert any(isinstance(v, ast.FormattedValue) for v in post.args[0].values)
 
     def test_it_is_a_post_route(self):
+        from fastapi.routing import _iter_routes_with_context
+
         from src.app.main import app
 
         methods = {
             m
-            for route in app.routes
-            if getattr(route, "path", "") == f"{locustfile.API_V1}/account/logout"
-            for m in (getattr(route, "methods", None) or set())
+            for route, ctx in _iter_routes_with_context(app.routes)
+            if (ctx.path if ctx is not None else getattr(route, "path", ""))
+            == f"{locustfile.API_V1}/account/logout"
+            for m in (
+                (ctx.methods if ctx is not None else getattr(route, "methods", None)) or set()
+            )
         }
         assert "POST" in methods
 

@@ -4,7 +4,7 @@ import functools
 import secrets
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from fastapi import Request, Response
 from pydantic import TypeAdapter
@@ -148,7 +148,7 @@ def _infer_resource_id(kwargs: dict[str, Any], resource_id_type: type | tuple[ty
         if arg_name in _NON_ID_ARG_NAMES:
             continue
         if isinstance(arg_value, resource_id_type):
-            resource_id = arg_value
+            resource_id = cast("int | str", arg_value)
             break
 
     if resource_id is None:

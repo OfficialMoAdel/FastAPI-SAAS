@@ -84,9 +84,11 @@ async def test_local_storage_streaming():
     with (
         patch("aiofiles.open", return_value=mock_opener),
         patch("aiofiles.os.makedirs", new_callable=AsyncMock),
+        patch("src.app.clients.storage.local_storage.os.replace"),
     ):
-        await provider.upload(mock_file, "test/file.txt", "text/plain")
+        result = await provider.upload(mock_file, "test/file.txt", "text/plain")
 
+        assert result.success, f"Upload failed: {result.error}"
         # Verify write called for each chunk (2) + metadata (1)
         assert mock_f.write.call_count == 3
         mock_f.write.assert_any_call(b"chunk1")

@@ -1,38 +1,28 @@
 """The L1 cache seam: one key grammar and one pub/sub discipline per cache.
 
-Five caches in this codebase are process-local ``TTLCache``s that must stay in
-step across workers: tenant resolution, the ban negative cache, tier rate-limit
-policies, the RBAC bitmask, and user auth-info. Each hand-rolled the same eight
-pieces — the ``TTLCache``, an ``on_message`` body, an ``InvalidationChannel``, a
-late ``register_l1_channel`` import, start/stop aliases, and a publish helper —
-and each invented its own payload grammar for the channel.
+Five process-local ``TTLCache``s must stay in step across workers: tenant
+resolution, the ban negative cache, tier rate-limit policies, the RBAC
+bitmask, and user auth-info. Each had hand-rolled the same glue and invented
+its own channel payload grammar. This module owns the three things that kept
+being re-derived:
 
-This module owns the three things that were being re-derived by hand:
+* **the broadcast token** — ``"*"`` (and ``""`` for two owners) means "drop
+  everything".
+* **drop-local-then-publish ordering** — pub/sub does not echo to the
+  publisher, so publishing first keeps serving the entry just invalidated.
+* **the companion-lockstep rule** — a cache derived from another must never
+  outlive it, which passing every layer in ``caches`` makes structural.
 
-* **the broadcast token** — ``"*"`` (and, for two owners, ``""``) means "drop
-  everything". The five copies spelled this five different ways.
-* **the drop-local-then-publish ordering** — Redis pub/sub does not echo to the
-  publisher, so an owner that publishes before dropping keeps serving the entry
-  it just invalidated. Every owner wrote this out longhand, with a comment.
-* **the companion-lockstep rule** — a cache *derived* from another cache (a
-  parsed object, a compiled index) must never outlive it. Passing every layer in
-  ``caches`` makes that structural rather than a comment.
+It wraps the existing ``TTLCache`` objects rather than replacing them: reads
+stay direct, so there is no hot-path indirection and no read behaviour change.
+Per ADR-0004 the L1s and channels stay by decision — this consolidates the
+glue, not the policy (TTLs, ``maxsize``, consistency trade-off untouched).
 
-The seam deliberately **wraps** the existing ``TTLCache`` objects instead of
-replacing them: every ``get``/``put`` on these caches sits on a per-request path,
-and it is the invalidation half that was duplicated. Reads stay direct, so this
-module adds no hot-path indirection and changes no read behaviour.
-
-Per ADR-0004 the L1s and their pub/sub channels are kept by decision — this
-consolidates the *glue*, not the policy. TTLs, ``maxsize`` values, and the
-eventual-consistency trade-off are untouched.
-
-The module also owns the **registry**. Every seam self-registers as it is
-constructed, so the app lifespan starts and stops all listeners through a single
-call instead of importing five owner modules and hand-calling five start/stop
-pairs. The failure mode the registry closes is unchanged from I11: an L1 that
-wires its channel but is never started publishes into the void, and every other
-process serves stale suspension/revocation/policy state until TTL expiry.
+The module also owns the **registry**: every seam self-registers as it is
+constructed, so the lifespan starts and stops all listeners in one call.
+Without it, an L1 that wires a channel but is never started publishes into the
+void and every other process serves stale suspension/revocation state until
+TTL expiry.
 """
 
 from __future__ import annotations
@@ -148,7 +138,9 @@ class IntKeyCodec:
         return str(cast("int", key))
 
     def parse(self, payload: str) -> Hashable | _Sentinel:
-        return int(payload) if payload.isdigit() else IGNORE
+        # isdigit() alone admits non-ASCII digits (e.g. '²', '٣') that int()
+        # then rejects with ValueError — the fail-open guard must not raise.
+        return int(payload) if payload.isascii() and payload.isdigit() else IGNORE
 
 
 @dataclass(frozen=True)
@@ -211,8 +203,6 @@ class L1Cache:
         )
         register_l1_channel(name, self._channel)
 
-    # -- local, safe to call from synchronous code -------------------------
-
     def drop(self, key: Hashable) -> None:
         """Drop one key from every layer of this key-space."""
         for cache in self._caches:
@@ -222,8 +212,6 @@ class L1Cache:
         """Drop every key from every layer of this key-space."""
         for cache in self._caches:
             cache.clear()
-
-    # -- the channel's inbound grammar -------------------------------------
 
     def handle(self, payload: str) -> None:
         """Apply one wire payload. Bound as the channel's ``on_message``."""
@@ -235,8 +223,6 @@ class L1Cache:
             self.clear()
         elif key is not IGNORE:
             self.drop(key)
-
-    # -- cross-worker ------------------------------------------------------
 
     async def invalidate(self, key: Hashable | None = None) -> None:
         """Drop locally, **then** publish — in that order.
@@ -265,31 +251,12 @@ class L1Cache:
         await self._channel.publish(payload)
 
     async def invalidate_many(self, keys: Sequence[Hashable | None]) -> None:
-        """Drop locally for EVERY key, **then** publish them all — in that order.
+        """Batched :meth:`invalidate`: drop every key locally, then publish.
 
-        The batched form of :meth:`invalidate`, and it keeps both of that
-        method's invariants:
-
-        * every local drop happens BEFORE the first publish, because pub/sub
-          does not echo to the publisher — publishing first would leave this
-          process serving the very entry it just invalidated;
-        * every key goes through the same codec round-trip
-          (``parse(encode(key))``) :meth:`invalidate` uses, so a caller-held
-          key outside the wire domain drops the same entry the remotes drop.
-
-        The wire side is ONE round trip. The payloads are published in
-        submission order through a single pipeline, and Redis executes a
-        pipeline's commands in submission order on one connection, so the
-        subscribers receive exactly the sequence a serial fan-out sent.
-
-        A ``None`` key means "everything", locally and on the wire — the
-        broadcast token — exactly as in :meth:`invalidate`.
-
-        R2-16: this delegates to :meth:`drop_locally` EXACTLY ONCE. It used to
-        run the same per-key encode/parse/drop loop itself first and then call
-        ``drop_locally(keys)``, which doubled the work and silently dropped
-        remote invalidation for a one-shot iterator (the first loop exhausted it,
-        so the publish carried no payloads).
+        Delegating to :meth:`drop_locally` exactly once matters: it consumes
+        ``keys`` a single time, so a one-shot iterator still reaches the
+        publish. The wire side is one pipeline round trip in submission
+        order, so subscribers see the same sequence a serial fan-out sent.
         """
         await self.publish_many(self.drop_locally(keys))
 
@@ -299,14 +266,8 @@ class L1Cache:
         The local half of :meth:`invalidate_many`, separated so a caller
         whose own write must land BEFORE the peers are told can do that:
         drop locally, write, then publish with :meth:`publish_many`.
-
-        Nothing is published here. The payload for each key is the same one
-        :meth:`invalidate_many` publishes, computed through the same codec
-        round-trip (``parse(encode(key))``), so the local drop and the wire
-        payload can never name different entries.
-
-        A ``None`` key means "everything", locally and on the wire - the
-        broadcast token - exactly as in :meth:`invalidate`.
+        Nothing is published here. Codec round-trip and ``None`` semantics
+        are the same as in :meth:`invalidate`.
         """
         payloads: list[str] = []
         for key in keys:
@@ -331,8 +292,6 @@ class L1Cache:
         """
         await self._channel.publish_many(payloads)
 
-    # -- introspection -----------------------------------------------------
-
     @property
     def channel(self) -> InvalidationChannel:
         """The underlying pub/sub channel.
@@ -343,8 +302,6 @@ class L1Cache:
         """
         return self._channel
 
-    # -- lifecycle ---------------------------------------------------------
-
     def start(self) -> None:
         """Start the background subscriber (idempotent)."""
         self._channel.start()
@@ -353,10 +310,6 @@ class L1Cache:
         """Stop the background subscriber (idempotent, awaitable)."""
         await self._channel.stop()
 
-
-# ---------------------------------------------------------------------------
-# Registry — one place that knows every L1, so the lifespan has one start call.
-# ---------------------------------------------------------------------------
 
 # name -> channel. Registration happens at owner-module import time, so this dict
 # is populated before the lifespan phase runs.
@@ -415,22 +368,17 @@ async def stop_all_l1_listeners() -> int:
 def import_l1_core_owner_modules() -> None:
     """Import the *core* L1-owning modules so their seams self-register.
 
-    Core owns the L1 mechanism and the four owners that live beside it. The
-    fifth owner is a feature module (users.cache), and naming it from here
-    would be a ``core -> feature`` edge, so the full enumeration is composed
-    at the application seam: ``composition.import_l1_owner_modules`` calls
-    this and adds the feature owner. Splitting it that way keeps one
-    enumeration, still explicit, still in a place that may name features.
+    Core owns the L1 mechanism and four of the five owners. The fifth
+    (``users.cache``) is a feature module, so naming it here would be a
+    ``core -> feature`` edge; the full enumeration is composed at
+    ``composition.import_l1_owner_modules``, which calls this and adds that
+    owner. Adding an L1 therefore means declaring its seam in the owner module
+    and adding one import at the composition root; the contract test asserts
+    the expected channel set, so a missed step is caught.
 
-    Single enumeration point: adding an L1 means (1) declaring its seam in
-    the owner module and (2) adding one import to the composition-root
-    function. Forgetting (2) is caught by the contract test asserting the
-    expected channel set.
-
-    This list is the price of a deterministic boot. Python has no reliable
-    auto-discovery for "every module that declares an L1", and a scanning
-    approach would reintroduce exactly the silent publish-into-the-void
-    failure the registry exists to prevent — so it stays explicit.
+    The list stays explicit on purpose: Python has no reliable auto-discovery
+    for "every module that declares an L1", and scanning would reintroduce the
+    silent publish-into-the-void failure the registry exists to prevent.
     """
     from src.app.core.rbac import dependencies as _rbac_deps  # noqa: F401
     from src.app.core.security import auto_ban as _auto_ban  # noqa: F401

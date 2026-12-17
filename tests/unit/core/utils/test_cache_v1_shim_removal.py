@@ -30,20 +30,27 @@ def test_no_route_uses_a_v1_response_model() -> None:
 
     Falsifiability: a route declared with a ``pydantic.v1`` model fails here.
     """
+    from fastapi.routing import _iter_routes_with_context
+
     from src.app.main import app
 
     v1_only: list[tuple[str, Any]] = []
     checked = 0
 
-    for route in app.routes:
-        response_model = getattr(route, "response_model", None)
+    for route, ctx in _iter_routes_with_context(app.routes):
+        if ctx is not None:
+            response_model = ctx.response_model
+            path = ctx.path
+        else:
+            response_model = getattr(route, "response_model", None)
+            path = getattr(route, "path", repr(route))
         if response_model is None:
             continue
         checked += 1
         if hasattr(response_model, "model_validate"):
             continue
         if hasattr(response_model, "parse_obj"):
-            v1_only.append((getattr(route, "path", repr(route)), response_model))
+            v1_only.append((path, response_model))
 
     assert not v1_only, f"routes with a v1-only response_model: {v1_only}"
     assert checked > 0, "no routes carried a response_model; the scan proved nothing"

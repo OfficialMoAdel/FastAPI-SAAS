@@ -9,7 +9,7 @@ for import compatibility.
 """
 
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from sqlalchemy import DateTime, String
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from src.app.modules.rate_limits.models import RateLimit
 
 
-class TierName(str, Enum):
+class TierName(StrEnum):
     """Canonical tier identifiers (A5 entitlement seam).
 
     Values match the ``TIER_RATE_LIMITS`` settings keys; ``FREE`` mirrors

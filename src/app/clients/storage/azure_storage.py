@@ -101,7 +101,8 @@ class AzureBlobStorage(StorageProvider):
             if size is None and hasattr(file, "seek"):
                 current_pos = await asyncio.to_thread(file.tell)
                 await asyncio.to_thread(file.seek, 0, 2)
-                size = await asyncio.to_thread(file.tell)
+                end_pos = await asyncio.to_thread(file.tell)
+                size = end_pos - current_pos
                 await asyncio.to_thread(file.seek, current_pos)
 
             # Upload with content type

@@ -120,12 +120,13 @@ def test_preset_content_encoding_passes_through_identically() -> None:
 
 
 def test_the_upstream_responder_still_has_the_shape_we_forked() -> None:
-    """Drift ratchet: upstream 0.40.0 has exactly three write sites."""
+    """Drift ratchet: upstream 1.10.0 delegates compression to apply_compression/_compress_body."""
     assert issubclass(ThreadedGZipResponder, GZipResponder)
     assert issubclass(ThreadedGZipMiddleware, GZipMiddleware)
-    source = inspect.getsource(GZipResponder.send_with_gzip)
-    assert source.count("self.gzip_file.write(") == 3, "upstream moved a write site; re-fork ThreadedGZipResponder"
-    assert source.count('message["body"] =') == 3, "upstream changed the body-rewrite sites; re-fork"
+    source = inspect.getsource(GZipResponder.apply_compression)
+    assert "self._compress_body(" in source, (
+        "upstream changed GZipResponder.apply_compression; re-verify ThreadedGZipResponder"
+    )
 
 
 def test_the_deflate_runs_off_the_request_thread() -> None:
@@ -140,9 +141,9 @@ def test_the_deflate_runs_off_the_request_thread() -> None:
     seen: list[str] = []
 
     class _ProbeResponder(ThreadedGZipResponder):
-        def _deflate_all(self, body: bytes) -> None:
+        def _compress_body(self, body: bytes, more_body: bool) -> bytes:
             seen.append(threading.current_thread().name)
-            super()._deflate_all(body)
+            return super()._compress_body(body, more_body)
 
     class _ProbeMiddleware(ThreadedGZipMiddleware):
         responder_class = _ProbeResponder

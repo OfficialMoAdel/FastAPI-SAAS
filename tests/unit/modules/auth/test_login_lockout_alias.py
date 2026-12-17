@@ -30,7 +30,7 @@ def login_env():
             value = counter.get(key)
             return None if value is None else str(value).encode()
 
-        async def _eval(_lua, _n, key, _threshold, _ttl):
+        async def _eval(_lua, _n, key, _ttl):
             counter[key] = counter.get(key, 0) + 1
             return counter[key]
 
