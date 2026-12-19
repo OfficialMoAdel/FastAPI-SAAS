@@ -208,15 +208,16 @@ async def test_valid_ban_outcomes_remain_forbidden(admission_scope: Scope, fail_
 
 @pytest.mark.asyncio
 async def test_rejects_echo_incoming_request_id(admission_scope: Scope) -> None:
-    """P2: the middleware sits outside RequestIDMiddleware, so its 429
-    short-circuit must echo the SAME generate-or-propagate X-Request-ID
-    the inner middleware would have stamped."""
+    """P2.2: RequestIDMiddleware sits directly inside CORS (outside RateLimitMiddleware),
+    so a 429 short-circuit echoes the incoming X-Request-ID without duplicate wrappers."""
+    from src.app.middleware.request_id import RequestIDMiddleware
+
     admission_scope["headers"] = [(b"x-request-id", b"trace-rl-42")]
     verdict = RateLimitVerdict(True, 7, 60, 0, 30, "test", {"Retry-After": "30"})
     outcome = AdmissionOutcome("limited", "127.0.0.1", verdict)
     admission = MagicMock(evaluate=AsyncMock(return_value=outcome))
     downstream, receive, send = AsyncMock(), AsyncMock(), AsyncMock()
-    await RateLimitMiddleware(downstream, admission)(admission_scope, receive, send)
+    await RequestIDMiddleware(RateLimitMiddleware(downstream, admission))(admission_scope, receive, send)
     downstream.assert_not_awaited()
     start, _ = [call.args[0] for call in send.await_args_list]
     assert start["status"] == 429
@@ -225,12 +226,14 @@ async def test_rejects_echo_incoming_request_id(admission_scope: Scope) -> None:
 
 @pytest.mark.asyncio
 async def test_rejects_mint_request_id_when_absent(admission_scope: Scope) -> None:
-    """P2: a 403 reject without an incoming X-Request-ID mints one (never
-    an absent header)."""
+    """P2.2: RequestIDMiddleware wraps RateLimitMiddleware so a 403 reject without an
+    incoming X-Request-ID still carries a minted header."""
+    from src.app.middleware.request_id import RequestIDMiddleware
+
     outcome = AdmissionOutcome("reject_banned", "127.0.0.1", ban_info=BanInfo(True, reason="test ban"))
     admission = MagicMock(evaluate=AsyncMock(return_value=outcome))
     downstream, receive, send = AsyncMock(), AsyncMock(), AsyncMock()
-    await RateLimitMiddleware(downstream, admission)(admission_scope, receive, send)
+    await RequestIDMiddleware(RateLimitMiddleware(downstream, admission))(admission_scope, receive, send)
     downstream.assert_not_awaited()
     start, _ = [call.args[0] for call in send.await_args_list]
     assert start["status"] == 403

@@ -26,8 +26,14 @@ async def check_auth_rate_limit(request: Request) -> None:
     Mirrors the same opt-in bypass the RateLimit middleware already applies
     to path policies; the brute-force defense stays on for every other IP.
     """
-    if settings.security.IP_WHITELIST_BYPASS_RATE_LIMIT and is_whitelisted(request.state):
-        return
-
     client_ip = get_client_ip(request)
+    if settings.security.IP_WHITELIST_BYPASS_RATE_LIMIT:
+        if is_whitelisted(request.state):
+            return
+        if settings.security.IP_WHITELIST_ENABLED:
+            from src.app.core.guard.ip_rules import ip_filter_service
+
+            if await ip_filter_service.is_whitelisted(client_ip):
+                return
+
     await check(SecurityAction.AUTH, Identity(ip=client_ip))

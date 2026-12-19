@@ -151,7 +151,7 @@ ignore = [
 "src/app/{modules,admin,transport,models,schemas,shared,templates}/**" = ["BLE001"]
 # Deferred siblings of the triaged files (still unannotated broad excepts,
 # not yet triaged — each must carry a reasoned noqa or be narrowed later).
-"src/app/middleware/{attack_detection,rate_limit}.py" = ["BLE001"]
+"src/app/middleware/rate_limit.py" = ["BLE001"]
 "src/app/clients/storage/{azure_storage,local_storage,s3_storage}.py" = ["BLE001"]
 # TID is merged in here because the api/v1 BLE001 entry must name the same
 # glob (a second entry for one pattern is a duplicate-key TOML error).

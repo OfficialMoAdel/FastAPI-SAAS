@@ -76,10 +76,6 @@ RejectKind = Literal[
     "tenant_inactive",
     "payload_too_large",
     "invalid_input",
-    "attack_blocked",
-    "attack_banned",
-    "bad_bot",
-    "blacklisted_ip",
 ]
 
 
@@ -161,10 +157,6 @@ _ParamlessKind = Literal[
     "rate_limited",
     "tenant_access_denied",
     "tenant_inactive",
-    "attack_blocked",
-    "attack_banned",
-    "bad_bot",
-    "blacklisted_ip",
 ]
 
 
@@ -255,10 +247,6 @@ REJECT_CATALOG: Final[Mapping[RejectKind, RejectRow]] = MappingProxyType(
         # 400 INVALID_INPUT: distinct from ValidationError's 400 VALIDATION_ERROR,
         # and no family covers it — hence the explicit status.
         "invalid_input": RejectRow("{message}", status=400),
-        "attack_blocked": RejectRow("Bad Request - Attack pattern detected", error=DomainValidationError),
-        "attack_banned": RejectRow("Forbidden - Attack detected and IP banned", error=ForbiddenError),
-        "bad_bot": RejectRow("Forbidden - Bad bot detected", error=ForbiddenError),
-        "blacklisted_ip": RejectRow("Forbidden - IP is blacklisted", error=ForbiddenError),
     }
 )
 

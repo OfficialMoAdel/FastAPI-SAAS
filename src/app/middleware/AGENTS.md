@@ -9,14 +9,11 @@ Starlette middleware stack for tenant isolation, rate limiting, security hardeni
 ```
 src/app/middleware/
 ├── __init__.py            # Exports all middleware
-├── attack_detection.py    # SQLi/XSS/path-traversal detection (log/block/ban modes)
 ├── body_limit.py          # RequestBodyLimitMiddleware (MAX_BODY_SIZE)
-├── gzip_filter.py         # GZip with content-type filter (exempts SSE/binary)
-├── ip_filter.py           # IP whitelist/blacklist (Redis-backed, exact-key matching)
-├── query_profiler.py      # Dev-mode DB query profiling (disabled in production)
-├── rate_limit.py          # GCRA user/tier-based rate limiting
-├── request_id.py          # X-Request-ID propagation (innermost)
-├── security_headers.py    # XSS-prevention headers
+├── query_profiler.py      # Dev-mode DB query profiling (mounted only in LOCAL when enabled)
+├── rate_limit.py          # GCRA user/tier-based rate limiting + auto-ban
+├── request_id.py          # X-Request-ID propagation (directly inside CORS)
+├── security_headers.py    # Defense-in-depth security response headers
 └── tenant.py              # Tenant context extraction (header → validation → RLS)
 ```
 
@@ -48,18 +45,17 @@ class MyMiddleware:
 Registration order is owned by `src/app/core/guard/ordering.py::GUARD_ORDER` (pinned by `tests/unit/test_middleware_order.py`) — never add middleware by editing call sites:
 
 ```
-Request flow:
-  CORS → RequestTimer → GZip → QueryProfiler → IPFilter → BodyLimit
-    → SecurityHeaders → RateLimit → Tenant → AttackDetection → RequestID → Handler
+Production request flow (6 layers):
+  CORS → RequestID → BodyLimit → SecurityHeaders → RateLimit → Tenant → Handler
+(In LOCAL with QUERY_PROFILER_ENABLED=True, QueryProfiler mounts between RequestID and BodyLimit.)
 ```
 
 Key decisions:
-- **RequestID**: first added = innermost, closest to handler for accurate tracing
-- **RateLimit** runs before Tenant so a cheap 429 never pays the tenant lookup, and before AttackDetection's expensive body scan so 429s reject first
-- **AttackDetection** runs after BodyLimit, so oversized payloads are rejected by 413 before the scan buffers them
-- **IPFilter** runs early and sets `ip_whitelisted` state consumed by RateLimit
-- **GZip** compresses all responses including errors
-- **CORS** outermost (last entry in `core/guard/ordering.py`) so guard short-circuits still carry `Access-Control-Allow-Origin`
+- **CORS** outermost (last entry in `core/guard/ordering.py`) so every guard short-circuit carries `Access-Control-Allow-Origin`
+- **RequestID** directly inside CORS so every early rejection (`413`, `429`, `400`, `403`) shares a single consistent `X-Request-ID`
+- **BodyLimit** + **SecurityHeaders** kept as zero-I/O defense-in-depth layers for standalone and proxied deployments
+- **RateLimit** runs before Tenant so cheap 429s skip tenant resolution (P1-15)
+- **WAF / IP Filtering / Bad-Bot / GZip** are offloaded to the Edge Proxy (see `docs/EDGE_PROXY_ARCHITECTURE.md`)
 
 Always clear tenant context in `finally` blocks to prevent cross-request leakage:
 
@@ -78,16 +74,11 @@ from src.app.core.middleware_exempt import is_path_exempt
 
 ## Touch points / key files
 
-- Attack detection: `attack_detection.py` — config `ATTACK_DETECTION_ENABLED`, `ATTACK_DETECTION_MODE` (log/block/ban), `ATTACK_DETECTION_LOG_FULL_REQUEST`
-- IP filter: `ip_filter.py` — Redis-backed, exact-key IP trust list + blocklist (no CIDR ranges); fail-closed on Redis outage → 503
-- Rate limit: `rate_limit.py` — GCRA (Redis), per-user/tier limits; health/auth paths exempt
-- Query profiler: `query_profiler.py` — `QUERY_PROFILER_ENABLED`, `QUERY_PROFILER_SLOW_THRESHOLD_MS`
+- Rate limit: `rate_limit.py` — GCRA (Redis), per-user/tier limits + auto-ban; health/auth paths exempt
+- Query profiler: `query_profiler.py` — `QUERY_PROFILER_ENABLED`, `QUERY_PROFILER_SLOW_THRESHOLD_MS` (mounted only in `LOCAL` when enabled)
 - Tenant: `tenant.py` — header validation → tenant context → RLS session variables
 - Exempt paths: `src/app/core/middleware_exempt.py`
-
-## Body-scan method gate
-
-`attack_detection.py` scans path, query string, and security-relevant headers for every method, and the body only for `POST`/`PUT`/`PATCH` (`_BODY_METHODS`). A bodyless GET still has its path, query string, and headers scanned. The predicate on `logger.is_enabled_for(logging.DEBUG)` is real — it is `False` at INFO and `True` at DEBUG with a `LevelAwareBoundLogger`.
+- Edge proxy offloading guide: `docs/EDGE_PROXY_ARCHITECTURE.md`
 
 ## Common gotchas
 

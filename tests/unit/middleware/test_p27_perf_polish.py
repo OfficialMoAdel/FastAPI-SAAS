@@ -1,33 +1,19 @@
 """P2-7 regression tests: perf-polish bounds and constants.
 
-- Attack header scan set is a frozen module constant (12 headers).
-- GZip default compresslevel is 4 (CPU/size trade for a JSON API).
 - Middleware QueryStats caps recorded detail but keeps a truthful total.
 - Notification render_template caches compiled templates by content hash.
+(AttackDetection and GZipFilter were removed in Phase 2.)
 """
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
 
-from src.app.middleware.attack_detection import _HEADERS_TO_CHECK
-from src.app.middleware.gzip_filter import GZipFilterMiddleware
 from src.app.middleware.query_profiler import MAX_QUERIES_RECORDED, QueryStats
 
 
 class TestP27PerfPolish:
-    def test_headers_to_check_is_frozen_twelve(self) -> None:
-        assert isinstance(_HEADERS_TO_CHECK, tuple)
-        assert len(_HEADERS_TO_CHECK) == 12
-        assert "cookie" in _HEADERS_TO_CHECK
-        assert "authorization" in _HEADERS_TO_CHECK
-
-    def test_gzip_default_compresslevel_is_4(self) -> None:
-        mw = GZipFilterMiddleware(app=MagicMock())
-        assert mw.compresslevel == 4
-        assert mw.minimum_size == 500
-
     def test_query_stats_caps_recorded_detail(self) -> None:
         stats = QueryStats()
         for i in range(MAX_QUERIES_RECORDED + 50):

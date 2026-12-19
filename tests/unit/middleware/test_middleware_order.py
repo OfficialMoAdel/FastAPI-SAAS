@@ -139,17 +139,18 @@ class TestMiddlewareStackIntegrity:
 
         middleware_classes = [m.cls.__name__ if hasattr(m, "cls") else str(m) for m in app.user_middleware]
 
-        # Check essential middleware are present
+        # Check essential Phase 2 middleware are present (GZip moved to edge proxy)
         middleware_str = " ".join(middleware_classes)
-        assert "GZip" in middleware_str or "gzip" in middleware_str.lower()
-        assert "Tenant" in middleware_str
-        assert "RateLimit" in middleware_str
+        assert "CORS" in middleware_str
         assert "RequestID" in middleware_str
+        assert "BodyLimit" in middleware_str
+        assert "SecurityHeaders" in middleware_str
+        assert "RateLimit" in middleware_str
+        assert "Tenant" in middleware_str
 
     def test_middleware_count_unchanged(self):
         """Verify middleware count is correct."""
         from src.app.main import app
 
-        # Should have 6 middleware registered
-        # GZip, Security, BodyLimit, Tenant, RateLimit, RequestID
-        assert len(app.user_middleware) >= 5, f"Expected at least 5 middleware, found {len(app.user_middleware)}"
+        # Phase 2 streamlined stack: 6 core layers (CORS, RequestID, BodyLimit, SecurityHeaders, RateLimit, Tenant)
+        assert len(app.user_middleware) >= 6, f"Expected at least 6 middleware, found {len(app.user_middleware)}"

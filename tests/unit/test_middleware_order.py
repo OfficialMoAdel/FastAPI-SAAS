@@ -1,27 +1,21 @@
-"""R1-16 guard: middleware registration order is a security contract.
+"""R1-16 / Phase 2 guard: middleware registration order is a security contract.
 
 Starlette executes middleware in LIFO order (last added runs first on the
 request path). The stack in ``core/guard/ordering.py`` is added in this order
 (innermost -> outermost):
 
-    RequestID, AttackDetection, Tenant, RateLimit, SecurityHeaders,
-    RequestBodyLimit, IPFilter, QueryProfiler, GZipFilter, CORS
+    Tenant, RateLimit, SecurityHeaders, RequestBodyLimit,
+    [QueryProfiler when LOCAL + enabled], RequestID, CORS
 
 ``add_middleware`` inserts at position 0, so ``app.user_middleware`` is in
 REQUEST EXECUTION order (outermost first):
 
-    CORS -> GZip -> QueryProfiler -> IPFilter -> BodyLimit -> SecurityHeaders
-    -> RateLimit -> Tenant -> AttackDetection -> RequestID
+    CORS -> RequestID -> [QueryProfiler] -> BodyLimit -> SecurityHeaders
+    -> RateLimit -> Tenant
 
-(CORS is outermost so guard short-circuits — IPFilter 403, RateLimit 429,
-BodyLimit 413 — still carry Access-Control-Allow-Origin; a cross-origin
-client would otherwise see an opaque network error instead of the status.)
-
-Reordering these silently changes trust boundaries (e.g. RateLimit must run
-before AttackDetection's expensive body scan AND before the Tenant lookup so
-429s skip it (P1-15); IPFilter sets the ``ip_whitelisted`` state that
-RateLimit reads). This test pins the order so a reorder fails CI instead of
-shipping.
+(CORS is outermost so guard short-circuits — BodyLimit 413, RateLimit 429,
+Tenant 400/403 — still carry Access-Control-Allow-Origin, and RequestID sits
+immediately inside CORS so every rejection carries X-Request-ID.)
 """
 
 import pytest
@@ -29,15 +23,13 @@ import pytest
 
 class TestMiddlewareOrder:
     def test_middleware_execution_order(self):
-        """user_middleware (request execution order) matches the contract."""
+        """user_middleware (request execution order) matches the 6-layer Phase 2 contract."""
         from fastapi.middleware.cors import CORSMiddleware
 
-        from src.app.core.monitoring.request_timer import RequestTimer
+        from src.app.core.config import settings
+        from src.app.core.guard.ordering import _query_profiler_should_mount
         from src.app.main import app
-        from src.app.middleware.attack_detection import AttackDetectionMiddleware
         from src.app.middleware.body_limit import RequestBodyLimitMiddleware
-        from src.app.middleware.gzip_filter import GZipFilterMiddleware
-        from src.app.middleware.ip_filter import IPFilterMiddleware
         from src.app.middleware.query_profiler import QueryProfilerMiddleware
         from src.app.middleware.rate_limit import RateLimitMiddleware
         from src.app.middleware.request_id import RequestIDMiddleware
@@ -50,21 +42,14 @@ class TestMiddlewareOrder:
 
         expected = [
             CORSMiddleware,  # outermost — wraps every guard short-circuit (C4)
-            # T-3: inside CORS (which must stay outermost) and outside every
-            # guard, so the reported span is the whole server-side cost.
-            # Mounted disabled-by-default, so this changes the stack, not the
-            # timings.
-            RequestTimer,
-            GZipFilterMiddleware,
-            QueryProfilerMiddleware,
-            IPFilterMiddleware,
+            RequestIDMiddleware,  # directly inside CORS — tags every reject (P2.2)
             RequestBodyLimitMiddleware,
             SecurityHeadersMiddleware,
             RateLimitMiddleware,
             TenantMiddleware,
-            AttackDetectionMiddleware,
-            RequestIDMiddleware,
         ]
+        if _query_profiler_should_mount(settings):
+            expected.insert(2, QueryProfilerMiddleware)
 
         assert registered == expected, (
             "Middleware order changed. This reorders the request execution "
@@ -75,23 +60,17 @@ class TestMiddlewareOrder:
             f"Expected: {[c.__name__ for c in expected]}"
         )
 
-    def test_rate_limit_runs_before_attack_detection_on_request(self):
-        """RateLimit executes before AttackDetection's expensive body scan.
+    def test_request_id_runs_before_rate_limit_on_request(self):
+        """P2.2: RequestID executes directly inside CORS, before RateLimit/Tenant."""
+        from fastapi.middleware.cors import CORSMiddleware
 
-        The R4 FIX moved AttackDetection ahead of RateLimit in add_middleware
-        order so the cheap 429 path runs first. In execution order
-        (user_middleware) RateLimit must therefore appear BEFORE
-        AttackDetection.
-        """
         from src.app.main import app
-        from src.app.middleware.attack_detection import AttackDetectionMiddleware
         from src.app.middleware.rate_limit import RateLimitMiddleware
+        from src.app.middleware.request_id import RequestIDMiddleware
 
         registered = [m.cls for m in app.user_middleware]
-        assert registered.index(RateLimitMiddleware) < registered.index(AttackDetectionMiddleware), (
-            "RateLimit must execute before AttackDetection on the request "
-            "path (cheap 429 before expensive body-buffering scan)."
-        )
+        assert registered.index(CORSMiddleware) < registered.index(RequestIDMiddleware)
+        assert registered.index(RequestIDMiddleware) < registered.index(RateLimitMiddleware)
 
     def test_rate_limit_runs_before_tenant_on_request(self):
         """P1-15: RateLimit executes before TenantMiddleware on the request path.

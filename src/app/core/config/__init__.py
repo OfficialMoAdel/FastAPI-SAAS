@@ -53,7 +53,7 @@ from src.app.core.config.performance import (
     R1UnifiedSettings,
     TelemetrySettings,
 )
-from src.app.core.config.security import AttackDetectionSettings, SecuritySettings
+from src.app.core.config.security import SecuritySettings
 from src.app.core.config.services import (
     CRUDAdminSettings,
     DefaultRateLimitSettings,
@@ -78,7 +78,6 @@ __all__ = [
     "RedisCacheSettings",
     "ClientSideCacheSettings",
     "SecuritySettings",
-    "AttackDetectionSettings",
     "RedisQueueSettings",
     "DefaultRateLimitSettings",
     "CRUDAdminSettings",
@@ -122,7 +121,6 @@ class Settings(BaseSettings):
     redis_cache: RedisCacheSettings = Field(default_factory=RedisCacheSettings)
     client_cache: ClientSideCacheSettings = Field(default_factory=ClientSideCacheSettings)
     security: SecuritySettings = Field(default_factory=SecuritySettings)
-    attack_detection: AttackDetectionSettings = Field(default_factory=AttackDetectionSettings)
     redis_queue: RedisQueueSettings = Field(default_factory=RedisQueueSettings)
     rate_limit: DefaultRateLimitSettings = Field(default_factory=DefaultRateLimitSettings)
     admin: CRUDAdminSettings = Field(default_factory=CRUDAdminSettings)

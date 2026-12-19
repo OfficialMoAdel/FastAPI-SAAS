@@ -17,7 +17,7 @@ __all__ = [
     "TenantService",
     "crud_tenants",
     "get_tenant_service",
-    "invitations_router",
+    "tenant_invitations_router",
     "tenants_router",
 ]
 
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     # Static-only re-exports: gives mypy real classes for the lazy
     # __getattr__ facade below (P1-20). Never executed at runtime.
     from src.app.modules.tenants.crud import crud_tenants as crud_tenants
-    from src.app.modules.tenants.invitations_router import router as invitations_router
+    from src.app.modules.tenants.invitations_router import router as tenant_invitations_router
     from src.app.modules.tenants.invitations_service import TenantInvitationService as TenantInvitationService
     from src.app.modules.tenants.models import Tenant as Tenant
     from src.app.modules.tenants.models import TenantInvitation as TenantInvitation
@@ -40,10 +40,10 @@ def __getattr__(name: str):
         from src.app.modules.tenants.router import router as tenants_router
 
         return tenants_router
-    if name == "invitations_router":
-        from src.app.modules.tenants.invitations_router import router as invitations_router
+    if name == "tenant_invitations_router":
+        from src.app.modules.tenants.invitations_router import router as tenant_invitations_router
 
-        return invitations_router
+        return tenant_invitations_router
     if name == "get_tenant_service":
         from src.app.modules.tenants.router import get_tenant_service
 

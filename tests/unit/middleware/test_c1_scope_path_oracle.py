@@ -79,9 +79,8 @@ APP_ROOT = Path(__file__).resolve().parents[3] / "src" / "app"
 #: the discovered one and the bead's three is recorded as stale.
 EXPECTED_SCOPE_PATH_SITES: frozenset[str] = frozenset(
     {
-        "middleware/ip_filter.py",
-    # query_profiler.py is NOT here: it was discovered by the same coarse
-    # heuristic and is exempted with its reason below (EXEMPTED_URL_PATH_SITES).
+        # P2.3: ip_filter.py deleted; remaining guard sites reading scope["path"]:
+        # query_profiler.py is exempted below (EXEMPTED_URL_PATH_SITES).
         "middleware/rate_limit.py",
         "middleware/request_id.py",
         "middleware/tenant.py",

@@ -27,19 +27,11 @@ app = create_application(
 
 # Middleware stack: single wiring point is core/guard/ordering.py
 # (GUARD_ORDER, innermost → outermost registration; LIFO execution).
-# Request flow: CORS → RequestTimer → GZip → QueryProfiler → IPFilter →
-# BodyLimit → SecurityHeaders → RateLimit → Tenant → AttackDetection →
-# RequestID → Handler. CORS is outermost so guard rejections (403/429/413)
-# carry CORS headers; RequestTimer sits immediately inside it so the reported
-# X-Response-Time spans every guard and the handler, which is the only span
-# from which a client/server latency gap can be attributed. Pinned by
-# tests/unit/test_middleware_order.py (R1-16).
+# Production request flow (6 layers):
+#   CORS → RequestID → BodyLimit → SecurityHeaders → RateLimit → Tenant → Handler
+# (QueryProfiler is mounted inside RequestID only in LOCAL when enabled).
+# Pinned by tests/unit/test_middleware_order.py (R1-16 / Phase 2).
 for _mw_cls, _mw_kwargs in resolve_guard_order(settings):
-    if _mw_cls.__name__ == "GZipFilterMiddleware":
-        # P2-7: compresslevel 4 over zlib's default 6 — roughly 2x faster
-        # compression for a small size penalty; the right trade for a JSON
-        # API serving many small bodies. Minimum 500 bytes.
-        _mw_kwargs = {**_mw_kwargs, "minimum_size": 500, "compresslevel": 4}
     app.add_middleware(_mw_cls, **_mw_kwargs)
 
 # Admin mounting moved to lifespan

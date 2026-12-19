@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from src.app.core.env_validator import EnvironmentValidator
-from src.app.middleware.ip_filter import IPFilterMiddleware
+from src.app.core.middleware_exempt import is_path_exempt
 from src.app.modules.audit_logs.models import AuditLog
 from src.app.modules.billing.service import PricingService
 
@@ -45,29 +45,17 @@ class TestP2MediumPriorityRegressions:
         call_args = mock_pipe.psetex.call_args
         assert call_args[0][1] == 86400000  # Exactly 24 hours in ms
 
-    def test_p2_3_ip_filter_exempts_health_not_metrics(self):
-        """P2-3 (superseded by H-1): IPFilterMiddleware must exempt health
-        probes, but NOT /metrics — bare /metrics was a scraper bypass
-        (unauthenticated, skipped attack detection and tenant middleware).
-        Real metrics endpoints are superuser-gated under /api/metrics."""
-        middleware = IPFilterMiddleware(app=MagicMock())
-        assert middleware._is_exempt_path("/health") is True
-        assert middleware._is_exempt_path("/health/live") is True
-        assert middleware._is_exempt_path("/health/ready") is True
-        assert middleware._is_exempt_path("/ready") is True
-        assert middleware._is_exempt_path("/health/live") is True
-        assert middleware._is_exempt_path("/api/v1/health") is True
+    def test_p2_3_common_exempt_paths_include_health_not_metrics(self):
+        """P2-3 (H-1 / Phase 2): shared exempt set includes health & Stripe webhooks, NOT /metrics."""
+        assert is_path_exempt("/health") is True
+        assert is_path_exempt("/health/live") is True
+        assert is_path_exempt("/health/ready") is True
+        assert is_path_exempt("/ready") is True
+        assert is_path_exempt("/api/v1/health") is True
         # H-1: /metrics is no longer exempt
-        assert middleware._is_exempt_path("/metrics") is False
-        # B11: ip_filter follows the shared exempt-path contract, but KEEPS
-        # blacklist + bad-bot enforcement on docs/openapi (scanner defense,
-        # e2e contract) — its base set excludes only the docs trio, while
-        # Stripe webhook receivers stay exempt (a blacklisted Stripe source
-        # IP would silently drop all billing events).
-        assert middleware._is_exempt_path("/openapi.json") is False
-        assert middleware._is_exempt_path("/docs") is False
-        assert middleware._is_exempt_path("/api/v1/billing/webhook") is True
-        assert middleware._is_exempt_path("/api/v1/webhooks/stripe") is True
+        assert is_path_exempt("/metrics") is False
+        assert is_path_exempt("/api/v1/billing/webhook") is True
+        assert is_path_exempt("/api/v1/webhooks/stripe") is True
 
     @pytest.mark.asyncio
     async def test_p2_4_get_product_pricing_returns_total_count(self):

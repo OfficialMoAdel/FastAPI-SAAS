@@ -8,7 +8,6 @@ from src.app.core.config import settings
 from src.app.core.logger import get_logger
 from src.app.core.middleware_exempt import is_path_exempt
 from src.app.core.middleware_state import (
-    get_client_ip_state,
     is_whitelisted,
     set_api_key_identity,
     set_token_blacklisted,
@@ -92,7 +91,8 @@ class _RateLimitContext(NamedTuple):
 
 class RequestAdmissionService:
     async def evaluate(self, request: Request) -> AdmissionOutcome:
-        client_ip = get_client_ip_state(request.state) or get_client_ip(request)
+        # P2.3.2: Resolve client IP directly (IPFilterMiddleware removed).
+        client_ip = get_client_ip(request)
         # R1-OPT: request.url.path is already parsed; re-serializing and
         # re-parsing the full URL per request returned an identical result.
         norm_path = request.url.path.rstrip("/").lower() or "/"
@@ -107,11 +107,11 @@ class RequestAdmissionService:
         if settings.security.IP_WHITELIST_BYPASS_RATE_LIMIT:
             if hasattr(request.state, "ip_whitelisted"):
                 is_white = is_whitelisted(request.state)
+            elif settings.security.IP_WHITELIST_ENABLED:
+                from src.app.core.guard.ip_rules import ip_filter_service
+
+                is_white = await ip_filter_service.is_whitelisted(client_ip)
             else:
-                logger.warning(
-                    "RateLimitMiddleware: ip_whitelisted attribute not set. "
-                    "Ensure IPFilterMiddleware is enabled and ordered before RateLimitMiddleware."
-                )
                 is_white = False
             if is_white:
                 # P1: whitelist bypasses the *counter*, never the ban. A
@@ -483,9 +483,7 @@ class RequestAdmissionService:
                 tier_name = None
                 tier_id = None
         limit, period = await resolve_rate_limits(ctx.path, tier_id=tier_id, tier_name=tier_name, user_id=user_id)
-        raw_ip = get_client_ip_state(request.state) if not user_id else None
-        if not isinstance(raw_ip, str) or not raw_ip or raw_ip == "unknown":
-            raw_ip = get_client_ip(request) if not user_id else None
+        raw_ip = get_client_ip(request) if not user_id else None
         # P2: collapse missing/unparseable client IPs to None so they share
         # one explicit "unknown" bucket instead of colliding with (or
         # fragmenting around) a literal IP-looking string.

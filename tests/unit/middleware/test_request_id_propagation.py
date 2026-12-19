@@ -293,38 +293,31 @@ async def test_state_matches_the_response_header_on_passthrough():
 
 
 async def test_state_matches_the_response_header_on_the_rate_limit_reject():
-    """The reject path is a different code path, and that is the point.
+    """P2.2: RequestIDMiddleware runs directly inside CORS (outside RateLimitMiddleware).
 
-    ``RateLimitMiddleware`` runs OUTSIDE ``RequestIDMiddleware`` (which is
-    innermost), so its short-circuit executes before the inner middleware ever
-    runs. Without ``rate_limit.py:63`` the 429 would carry no request id at all,
-    and every log line for a throttled request would be uncorrelatable.
+    Because RequestID wraps RateLimit, a 429 short-circuit carries the exact
+    X-Request-ID stored on request.state without RateLimit needing its own
+    duplicate send wrapper.
     """
     state: list[str] = []
     admission = _AlwaysLimitedAdmission()
-    app = RateLimitMiddleware(RequestIDMiddleware(_terminal_app(state)), admission=admission)
+    app = RequestIDMiddleware(RateLimitMiddleware(_terminal_app(state), admission=admission))
     messages = await _run(app, _scope({}))
 
     assert admission.calls == 1, "the admission service was never consulted; the reject branch was not exercised"
     assert _status(messages) == 429, f"expected a 429 from the limited branch, got {_status(messages)}"
-    assert state == [], "the inner middleware ran on a rejected request; the reject path was not isolated"
+    assert state == [], "the terminal handler ran on a rejected request; the reject path was not isolated"
 
     header = _response_header(messages, REQUEST_ID_HEADER)
     assert header is not None, "the 429 carried no X-Request-ID"
     assert DOCUMENTED_PATTERN.match(header), f"the 429 carried a malformed id: {header!r}"
-    # Equality against a freshly minted id would be meaningless: two calls to
-    # resolve_request_id(None) return two DIFFERENT uuids, so the first draft of
-    # this test compared the header with a second mint and failed every time.
-    # The claim worth making is that the reject path minted a VALID id of its
-    # own rather than echoing nothing, plus that a valid inbound id wins there
-    # too - which the next test checks.
     assert header != "", "the 429 carried an empty X-Request-ID"
 
 
 async def test_the_reject_path_echoes_a_valid_inbound_id_too():
     """A caller correlating a throttled request must get ITS id back, not a fresh one."""
     admission = _AlwaysLimitedAdmission()
-    app = RateLimitMiddleware(RequestIDMiddleware(_terminal_app()), admission=admission)
+    app = RequestIDMiddleware(RateLimitMiddleware(_terminal_app(), admission=admission))
     messages = await _run(app, _scope({REQUEST_ID_HEADER: VALID_INBOUND_ID}))
     assert _status(messages) == 429
     assert _response_header(messages, REQUEST_ID_HEADER) == VALID_INBOUND_ID
@@ -348,33 +341,23 @@ def _called_names(relative: str) -> set[str]:
     return names
 
 
-@pytest.mark.parametrize("guard", ["src/app/middleware/rate_limit.py", "src/app/middleware/ip_filter.py"])
-def test_every_outer_guard_wraps_send_through_the_shared_helpers(guard: str):
-    """Both guards must re-derive the id, or their rejects lose the header.
+def test_rate_limit_does_not_duplicate_request_id_wrapper():
+    """P2.2: RequestID sits outside RateLimit, so RateLimit must not duplicate wrap_send_with_request_id."""
+    called = _called_names("src/app/middleware/rate_limit.py")
+    assert "wrap_send_with_request_id" not in called
 
-    Asserted on the call SITES as well as the shared helper, because a guard that
-    grew a private copy of the sender would still satisfy every behavioural test
-    above while drifting from the one implementation the fix touches.
+
+def test_request_id_middleware_is_ordered_directly_inside_cors():
+    """P2.2: RequestID sits immediately inside CORSMiddleware in GUARD_ORDER.
+
+    Registration is LIFO (last added = outermost), so CORSMiddleware is last
+    (index -1) and RequestIDMiddleware is immediately before it (index -2),
+    ensuring every guard short-circuit (BodyLimit, RateLimit, Tenant) gets
+    X-Request-ID automatically.
     """
-    called = _called_names(guard)
-    assert "wrap_send_with_request_id" in called, f"{guard} no longer wraps send with the request id"
-    assert "request_id_from_scope" in called, f"{guard} no longer derives the id from the scope"
-
-
-def test_request_id_middleware_is_ordered_innermost():
-    """The premise of the pass-through authority.
-
-    ``ordering.py`` adds RequestID FIRST, and registration is LIFO, so it is the
-    LAST thing before the handler. If a future reorder makes it outermost, the
-    guards would stop needing their own wrapper and this oracle would be pinning
-    a condition that no longer holds.
-    """
-    assert GUARD_ORDER, "GUARD_ORDER is empty; the middleware-order contract cannot be checked"
-    first = GUARD_ORDER[0]
-    assert "RequestID" in str(first) or first is RequestIDMiddleware, (
-        f"RequestIDMiddleware is no longer first in GUARD_ORDER (now {GUARD_ORDER[0]!r}); "
-        "it must be innermost for the guards' reject path to be necessary at all"
-    )
+    assert len(GUARD_ORDER) >= 2
+    assert "CORSMiddleware" in str(GUARD_ORDER[-1])
+    assert "RequestIDMiddleware" in str(GUARD_ORDER[-2])
 
 
 # --------------------------------------------------------------------------

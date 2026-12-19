@@ -46,18 +46,6 @@ COMMON_EXEMPT_PATHS: frozenset[str] = frozenset(
 )
 
 
-# ip_filter's exempt set: the common paths MINUS the docs/openapi trio. The
-# e2e contract (tests/e2e/core/security/test_ip_filtering.py) requires
-# ip_filter to keep blacklist + bad-bot enforcement on /docs, /redoc and
-# /openapi.json (scanner defense), while health probes and the Stripe-style
-# webhook receivers stay exempt (a blacklisted Stripe source IP must never
-# get webhooks 403'd). Derived so future additions to the common set are
-# inherited automatically — no drift.
-IP_FILTER_EXEMPT_PATHS: frozenset[str] = frozenset(
-    COMMON_EXEMPT_PATHS - {"/docs", "/redoc", "/openapi.json"}
-)
-
-
 def is_path_exempt(
     path: str,
     additional: frozenset[str] = frozenset(),
@@ -66,8 +54,7 @@ def is_path_exempt(
     """Return True if path is in the base set or the middleware's extras.
 
     Per-middleware modules call this with their own extra paths; the
-    base set is checked once. Pass a narrower ``base`` (e.g.
-    IP_FILTER_EXEMPT_PATHS) to exempt fewer common paths.
+    base set is checked once.
 
     P2 micro: prefix checks run C-speed ``str.startswith(tuple)`` over
     memoized ``prefix + "/"`` tuples (one entry per distinct set — all

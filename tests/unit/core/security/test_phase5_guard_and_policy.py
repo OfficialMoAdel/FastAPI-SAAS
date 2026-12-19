@@ -22,7 +22,6 @@ WHY THE NONCE LIVES IN THE SCRIPT
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -234,62 +233,8 @@ class TestTheSweepIsInPlace:
         assert "    from src.app.core.utils.cache import build_tenant_key" not in source
         assert "                import math" not in source
 
-    def test_header_locations_are_precomputed(self) -> None:
-        from src.app.middleware import attack_detection as ad
-
-        assert ad._HEADER_LOCATIONS[b"user-agent"] == "header:user-agent"
-        assert set(ad._HEADER_LOCATIONS) == ad._HEADERS_TO_CHECK_BYTES
-
-
-async def _noop_app(scope, receive, send) -> None:  # type: ignore[no-untyped-def]
-    """An app that does nothing — the flags are read before it is called."""
-    return None
-
-
-async def _receive() -> dict:  # type: ignore[type-arg]
-    return {"type": "http.request", "body": b"", "more_body": False}
-
-
-async def _send(message) -> None:  # type: ignore[no-untyped-def]
-    return None
-
 
 class TestTheKillSwitchesStayReachable:
-    def test_the_per_request_settings_read_is_deliberate(self) -> None:
-        """The sweep must NOT hoist these: they are incident kill switches.
-
-        `__call__` re-reads the four attack-detection settings each request so
-        an operator can flip them without a deploy. Hoisting them to __init__
-        would silently turn a live switch into a restart-only one.
-
-        Driven through the real middleware: the four flags are refreshed
-        at the top of `__call__`, so driving a request through the instance
-        is what proves a flip is live. A hoisted copy would keep answering
-        with the value captured at `__init__`.
-        """
-        from src.app.core.config import settings
-        from src.app.middleware.attack_detection import AttackDetectionMiddleware
-
-        original = settings.attack_detection.ATTACK_DETECTION_BRANCH_PRUNE
-        middleware = AttackDetectionMiddleware(app=_noop_app)
-
-        async def drive() -> bool:
-            await middleware(
-                {"type": "http", "path": "/health", "method": "GET", "headers": []},
-                _receive,
-                _send,
-            )
-            return middleware._branch_prune
-
-        try:
-            settings.attack_detection.ATTACK_DETECTION_BRANCH_PRUNE = True
-            assert asyncio.run(drive()) is True
-            settings.attack_detection.ATTACK_DETECTION_BRANCH_PRUNE = False
-            assert asyncio.run(drive()) is False, "a live flip must be visible to the next request"
-        finally:
-            settings.attack_detection.ATTACK_DETECTION_BRANCH_PRUNE = original
-            middleware._branch_prune = original
-
     @pytest.mark.parametrize("error", [ConnectionError("conn refused"), OSError("socket gone")])
     @pytest.mark.asyncio
     async def test_the_transport_class_is_not_a_redis_error(self, error) -> None:

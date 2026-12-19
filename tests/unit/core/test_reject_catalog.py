@@ -52,10 +52,6 @@ EXPECTED_PRESENTATION: dict[str, tuple[str, int]] = {
     "tenant_inactive": (ErrorCode.FORBIDDEN, 403),
     "payload_too_large": (ErrorCode.PAYLOAD_TOO_LARGE, 413),
     "invalid_input": (ErrorCode.INVALID_INPUT, 400),
-    "attack_blocked": (ErrorCode.VALIDATION_ERROR, 400),
-    "attack_banned": (ErrorCode.FORBIDDEN, 403),
-    "bad_bot": (ErrorCode.FORBIDDEN, 403),
-    "blacklisted_ip": (ErrorCode.FORBIDDEN, 403),
 }
 
 # Which family each row must name. Absence from this map is the *only* legal
@@ -70,10 +66,6 @@ EXPECTED_FAMILY: dict[str, type[AppException]] = {
     "tenant_header_missing": DomainValidationError,
     "tenant_access_denied": ForbiddenError,
     "tenant_inactive": ForbiddenError,
-    "attack_blocked": DomainValidationError,
-    "attack_banned": ForbiddenError,
-    "bad_bot": ForbiddenError,
-    "blacklisted_ip": ForbiddenError,
 }
 
 # The two rows with no exception family to name.

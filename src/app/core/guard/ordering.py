@@ -1,4 +1,4 @@
-"""Request-guard middleware ordering — the single wiring point.
+"""Request-guard middleware ordering — the single wiring point (Phase 2).
 
 Starlette executes middleware LIFO (last added runs first on request).
 This table lists middleware innermost → outermost *registration* order,
@@ -6,30 +6,22 @@ i.e. the exact ``add_middleware`` call sequence. ``main.py`` iterates it;
 ``tests/unit/test_middleware_order.py`` pins the resulting execution
 order. Reorder here — never by editing call sites.
 
-Execution order (outermost first on request):
-  CORS → RequestTimer → GZip → QueryProfiler → IPFilter → BodyLimit
-    → SecurityHeaders → RateLimit → Tenant → AttackDetection → RequestID
+Production execution order (6 core layers, outermost first on request):
+  CORS → RequestID → BodyLimit → SecurityHeaders → RateLimit → Tenant
+
+In LOCAL development with ``QUERY_PROFILER_ENABLED=True``,
+``QueryProfilerMiddleware`` is conditionally mounted inside ``RequestID``
+(zero runtime attachment in staging/production).
+
+Edge proxy (Nginx / Cloudflare / Envoy) owns TLS, WAF, IP allow/deny,
+bad-bot filtering, and GZip/Brotli compression.
 
 Key constraints (do not break):
-- CORS outermost (C4): every guard short-circuit (IPFilter 403, RateLimit
-  429, AttackDetection 400/403, BodyLimit 413) must still carry
-  ``Access-Control-Allow-Origin``, or browsers surface an opaque network
-  error and the client cannot read the real status. Registered last ⇒ runs
-  first ⇒ wraps every guard rejection.
-- RateLimit before AttackDetection: cheap 429 skips the expensive
-  body-buffering scan (R4).
-- RateLimit before Tenant: 429s skip the tenant lookup (P1-15).
-- AttackDetection after BodyLimit on request: 413 rejects oversized
-  payloads before the scan buffers them.
-- IPFilter early: sets ``ip_whitelisted`` state for RateLimit.
-- RequestID innermost: accurate tracing. GZip outermost: compresses
-  all responses including 4xx/5xx.
-- RequestTimer inside CORS, outside every guard (T-3): it must measure the
-  whole server-side span or the client/server gap it exists to expose is
-  measured with part of the server missing. It self-excludes structurally
-  (t0 is read then handed downstream; the header is written on the way
-  back), and is DISABLED by default so that 4.6's "every addition is
-  cost-free when disabled" holds - enabling it is a deliberate act.
+- CORS outermost (C4): every guard short-circuit (BodyLimit 413,
+  RateLimit 429, Tenant 400/403) carries ``Access-Control-Allow-Origin``.
+- RequestID directly inside CORS (P2.2): every guard rejection and log
+  line shares one consistent ``X-Request-ID`` without per-guard wrappers.
+- RateLimit before Tenant (P1-15): 429s skip the tenant lookup.
 """
 
 from __future__ import annotations
@@ -37,63 +29,34 @@ from __future__ import annotations
 from typing import Any
 
 
-def _request_timer_enabled() -> bool:
-    """Whether T-3's server-side timer should run, read from the environment.
-
-    A measurement run sets ``REQUEST_TIMER_ENABLED=1``; everything else
-    leaves it unset and the middleware returns immediately. Read here rather
-    than hardcoding a value so that MOUNTING the timer and ENABLING it stay
-    separate decisions - which is the only reason 4.6 can say an addition is
-    cost-free when disabled. Hardcoding True would put an unconditional
-    header on every production response to satisfy a measurement.
-    """
-    import os
-
-    return os.environ.get("REQUEST_TIMER_ENABLED", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
-
-
 def _entry(cls_path: str, **kwargs: Any) -> tuple[str, dict[str, Any]]:
     return (cls_path, kwargs)
 
 
+def _query_profiler_should_mount(settings: Any) -> bool:
+    """P2.4.3: Mount QueryProfilerMiddleware ONLY in LOCAL with flag enabled."""
+    if settings is None:
+        return False
+    env_val = getattr(getattr(settings, "env", None), "ENVIRONMENT", None)
+    env_str = getattr(env_val, "value", env_val)
+    if str(env_str).lower() != "local":
+        return False
+    return bool(getattr(getattr(settings, "query_profiler", None), "QUERY_PROFILER_ENABLED", False))
+
+
 # Innermost → outermost registration (== add_middleware call order).
 GUARD_ORDER: tuple[tuple[str, dict[str, Any]], ...] = (
-    _entry("src.app.middleware.request_id:RequestIDMiddleware"),
-    _entry("src.app.middleware.attack_detection:AttackDetectionMiddleware"),
     _entry("src.app.middleware.tenant:TenantMiddleware"),
     _entry("src.app.middleware.rate_limit:RateLimitMiddleware"),
     _entry("src.app.middleware.security_headers:SecurityHeadersMiddleware"),
     _entry("src.app.middleware.body_limit:RequestBodyLimitMiddleware"),
-    _entry("src.app.middleware.ip_filter:IPFilterMiddleware"),
     _entry("src.app.middleware.query_profiler:QueryProfilerMiddleware"),
-    _entry("src.app.middleware.gzip_filter:GZipFilterMiddleware"),
+    # P2.2: RequestID sits immediately inside CORS so every guard short-circuit
+    # (413, 429, 400, 403) carries X-Request-ID without duplicate wrappers.
+    _entry("src.app.middleware.request_id:RequestIDMiddleware"),
     # C4: CORS is OUTERMOST (registered last ⇒ runs first) so guard
     # rejections stay readable cross-origin. Skipped when no origins are
     # configured (see resolve_guard_order).
-    # T-3 RequestTimer sits immediately inside CORS, so it times every guard
-    # and the handler while CORS still wraps it. CORS must stay outermost or a
-    # guard short-circuit loses its headers (C4), so the timer cannot go after it.
-    #
-    # It was ABSENT from this table entirely until now: the class existed, was
-    # exported from monitoring/__init__.py and was tested, but nothing added it to
-    # the application, so X-Response-Time was structurally unreachable and every
-    # "server-side latency" in the Phase-0 dataset had to be client-observed or
-    # absent. A verified instrument that nothing calls is the same failure as a
-    # missing one, and T-3 closed as a verification bead while this was true.
-    _entry(
-        "src.app.core.monitoring.request_timer:RequestTimer",
-        # Off unless REQUEST_TIMER_ENABLED is set, so 4.6's "every addition is
-        # cost-free when disabled" is literally true: the header is absent by
-        # default and appears only when a run asks for the paired series.
-        # Hardcoding True here would put an unconditional header on every
-        # production response to satisfy a measurement.
-        enabled=_request_timer_enabled(),
-    ),
     _entry("fastapi.middleware.cors:CORSMiddleware"),
 )
 
@@ -101,15 +64,18 @@ GUARD_ORDER: tuple[tuple[str, dict[str, Any]], ...] = (
 def resolve_guard_order(settings: Any = None) -> list[tuple[Any, dict[str, Any]]]:
     """Import middleware classes and fill per-entry kwargs.
 
-    Fills the body-limit size and the CORS policy from ``settings``; an
-    entry whose configuration is absent (CORS with no origins) is skipped
-    rather than registered as a pass-through.
+    Fills the body-limit size and the CORS policy from ``settings``; entries
+    whose configuration disables them (CORS with no origins, QueryProfiler
+    outside LOCAL or with QUERY_PROFILER_ENABLED=False) are omitted cleanly
+    rather than registered as pass-through wrappers.
     """
     import importlib
 
     resolved: list[tuple[Any, dict[str, Any]]] = []
     for cls_path, kwargs in GUARD_ORDER:
         mod_name, cls_name = cls_path.split(":")
+        if cls_name == "QueryProfilerMiddleware" and not _query_profiler_should_mount(settings):
+            continue
         cls = getattr(importlib.import_module(mod_name), cls_name)
         kw = dict(kwargs)
         if cls_name == "RequestBodyLimitMiddleware" and settings is not None:

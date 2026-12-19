@@ -32,7 +32,7 @@ from src.app.modules.rbac.router import router as rbac_router
 from src.app.modules.security.router import router as security_router
 from src.app.modules.storage.router import files_router, storage_settings_router
 from src.app.modules.tasks.router import router as tasks_router
-from src.app.modules.tenants import invitations_router
+from src.app.modules.tenants import tenant_invitations_router
 from src.app.modules.tenants.router import router as tenants_router
 from src.app.modules.tiers.router import router as tiers_router
 from src.app.modules.user_preferences.router import router as user_preferences_router
@@ -54,7 +54,7 @@ router.include_router(tasks_router)
 router.include_router(tiers_router)
 router.include_router(rate_limits_router)
 router.include_router(tenants_router)
-router.include_router(invitations_router)
+router.include_router(tenant_invitations_router)
 router.include_router(rbac_router)
 router.include_router(permissions_router)  # Standalone permissions endpoint
 router.include_router(dashboard_router)  # Dashboard metrics

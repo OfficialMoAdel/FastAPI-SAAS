@@ -9,7 +9,6 @@ from src.app.core.logger import get_logger
 from src.app.core.security.auto_ban import BanInfo
 from src.app.core.security.logging import SecurityEvent, SecurityEventType, log_security_event
 from src.app.core.security.request_admission import RequestAdmission, RequestAdmissionService
-from src.app.middleware.request_id import request_id_from_scope, wrap_send_with_request_id
 from src.app.shared.exceptions import ServiceUnavailableError
 
 logger = get_logger(__name__)
@@ -57,12 +56,9 @@ class RateLimitMiddleware:
             return
 
         request = Request(scope, receive)
-        # P2: this middleware runs OUTSIDE RequestIDMiddleware (which is
-        # innermost), so its 403/429/503 short-circuits would otherwise lack
-        # X-Request-ID. Echo the same generate-or-propagate ID on every
-        # response here; setdefault keeps the inner middleware's header
-        # authoritative on pass-through responses.
-        send = wrap_send_with_request_id(send, request_id_from_scope(scope))
+        # P2.2: RequestIDMiddleware now runs directly inside CORSMiddleware
+        # (outside RateLimitMiddleware), so every 403/429/503 short-circuit
+        # automatically receives X-Request-ID without duplicating send wrappers.
         try:
             outcome = await self.admission.evaluate(request)
         except ServiceUnavailableError:

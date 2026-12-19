@@ -7,7 +7,6 @@ base/additional sets, and memoization of the prefix tuples.
 
 from src.app.core.middleware_exempt import (
     COMMON_EXEMPT_PATHS,
-    IP_FILTER_EXEMPT_PATHS,
     _prefix_tuple,
     is_path_exempt,
 )
@@ -29,9 +28,10 @@ class TestIsPathExempt:
         assert is_path_exempt("/healthz") is False  # prefix without slash boundary
 
     def test_narrower_base_excludes_docs_trio(self):
-        assert is_path_exempt("/docs", base=IP_FILTER_EXEMPT_PATHS) is False
-        assert is_path_exempt("/openapi.json", base=IP_FILTER_EXEMPT_PATHS) is False
-        assert is_path_exempt("/health", base=IP_FILTER_EXEMPT_PATHS) is True
+        narrower = frozenset(COMMON_EXEMPT_PATHS - {"/docs", "/redoc", "/openapi.json"})
+        assert is_path_exempt("/docs", base=narrower) is False
+        assert is_path_exempt("/openapi.json", base=narrower) is False
+        assert is_path_exempt("/health", base=narrower) is True
 
     def test_additional_extras(self):
         extras = frozenset({"/custom"})

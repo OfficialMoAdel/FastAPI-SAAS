@@ -1,17 +1,10 @@
-"""P2 micro tests: security-headers single build + gzip accept scan.
-
-Proves byte-identical observable behavior after removing per-request work:
-- SecurityHeadersMiddleware: precomputed HSTS/permissions values emitted verbatim.
-- GZipFilterMiddleware: SSE accept bypasses gzip; duplicate accept headers keep
-  last-wins semantics (matching the old dict-lookup behavior).
-"""
+"""P2 micro tests: security-headers single build (GZip moved to edge proxy in Phase 2)."""
 
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from src.app.core.config import EnvironmentOption
-from src.app.middleware.gzip_filter import GZipFilterMiddleware
 from src.app.middleware.security_headers import _PERMISSIONS_POLICY, SecurityHeadersMiddleware
 
 
@@ -60,61 +53,3 @@ class TestSecurityHeadersPrebuilt:
     def test_permissions_policy_constant_shape(self) -> None:
         assert "microphone=()" in _PERMISSIONS_POLICY
         assert "geolocation=()" in _PERMISSIONS_POLICY
-
-
-class TestGzipAcceptScan:
-    @pytest.mark.asyncio
-    async def test_sse_accept_bypasses_gzip(self) -> None:
-        async def fake_app(scope, receive, send):
-            await send({"type": "http.response.start", "status": 200, "headers": []})
-            await send({"type": "http.response.body", "body": b"data: x"})
-
-        mw = GZipFilterMiddleware(app=fake_app)
-        scope = _http_scope([(b"accept", b"text/event-stream")])
-        bodies: list = []
-
-        async def send(msg):
-            if msg["type"] == "http.response.body":
-                bodies.append(msg["body"])
-
-        await mw(scope, _null_receive, send)
-        assert bodies == [b"data: x"]
-        # Bypass path never sets the gzip-path scope flag.
-        assert "gzip_filter_exempt" not in scope
-
-    @pytest.mark.asyncio
-    async def test_normal_accept_takes_gzip_path(self) -> None:
-        async def fake_app(scope, receive, send):
-            await send({"type": "http.response.start", "status": 200, "headers": []})
-            await send({"type": "http.response.body", "body": b"hello"})
-
-        mw = GZipFilterMiddleware(app=fake_app)
-        scope = _http_scope([(b"accept", b"application/json")])
-        bodies: list = []
-
-        async def send(msg):
-            if msg["type"] == "http.response.body":
-                bodies.append(msg["body"])
-
-        await mw(scope, _null_receive, send)
-        assert bodies == [b"hello"]
-        assert scope["gzip_filter_exempt"] is False
-
-    @pytest.mark.asyncio
-    async def test_duplicate_accept_last_wins(self) -> None:
-        """Matches the old dict(...) lookup, which kept the last occurrence."""
-        async def fake_app(scope, receive, send):
-            await send({"type": "http.response.start", "status": 200, "headers": []})
-            await send({"type": "http.response.body", "body": b"hello"})
-
-        mw = GZipFilterMiddleware(app=fake_app)
-        scope = _http_scope([(b"accept", b"text/event-stream"), (b"accept", b"application/json")])
-        bodies: list = []
-
-        async def send(msg):
-            if msg["type"] == "http.response.body":
-                bodies.append(msg["body"])
-
-        await mw(scope, _null_receive, send)
-        assert bodies == [b"hello"]
-        assert scope["gzip_filter_exempt"] is False

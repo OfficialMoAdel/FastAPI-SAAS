@@ -1,7 +1,5 @@
 """R2-03: settings split from core/config.py — security domain."""
 
-from typing import Literal
-
 from pydantic import Field
 from pydantic_settings import BaseSettings
 
@@ -82,9 +80,8 @@ class SecuritySettings(BaseSettings):
             "dirbuster",  # Java directory bruteforcer
             "wpscan",  # WordPress scanner
             "nuclei",  # Vulnerability scanner
-            "httpx",  # Probe tool
         ],
-        description="List of user-agent substrings to block as bad bots",
+        description="List of user-agent substrings for edge-proxy bad-bot rules (P2.3.1: httpx removed)",
     )
 
     # S-3 FIX: default trusts ONLY loopback. The previous default trusted all
@@ -101,73 +98,5 @@ class SecuritySettings(BaseSettings):
             "Trusted proxy network CIDRs. Default None = no network-level "
             "trust (loopback IPs above still apply). Set to your load "
             "balancer's CIDRs explicitly, e.g. ['10.0.0.0/8']."
-        ),
-    )
-
-
-class AttackDetectionSettings(BaseSettings):
-    """Attack pattern detection configuration.
-
-    Detects SQL injection, XSS, and path traversal attacks.
-    Modes:
-    - 'log': Log attack and continue (monitoring mode)
-    - 'block': Return 400 Bad Request
-    - 'ban': Add to blacklist and return 403
-    """
-
-    ATTACK_DETECTION_ENABLED: bool = Field(
-        default=True,
-        description="Enable attack pattern detection middleware",
-    )
-    ATTACK_DETECTION_MODE: Literal["log", "block", "ban"] = Field(
-        default="block",
-        description="Attack detection mode: 'log' (monitor), 'block' (400), 'ban' (403 + blacklist)",
-    )
-    ATTACK_DETECTION_LOG_FULL_REQUEST: bool = Field(
-        default=False,
-        description="Log full request URL (True) or just matched pattern (False). Privacy consideration.",
-    )
-    ATTACK_DETECTION_BRANCH_PRUNE: bool = Field(
-        default=True,
-        description=(
-            "Kill switch for the necessary-literal prefilter (A-1). True (default): "
-            "skip the combined-regex scan when no necessary literal is present. "
-            "False: run the FULL COMBINED_ATTACK_RE on every scan, at roughly the "
-            "pre-P1 cost. Set False to make every request match the regex so a "
-            "suspected-too-narrow literal set cannot hide a detection. This is a "
-            "SECURITY control, so it fails safe toward the regex: the prefilter is "
-            "an optimisation and the regex is the detector."
-        ),
-    )
-    ATTACK_DETECTION_BRANCH_PRUNE_OFFLOAD: bool = Field(
-        default=False,
-        description=(
-            "A-8: run the request-BODY pattern scan in a worker process "
-            "instead of on the event loop. False (default): scan in process. "
-            "It defaults to False because the process arm's p95 was never "
-            "measured on the Linux target (L-13's parity figures are for the "
-            "THREAD arm), so switching it on would be an unmeasured change "
-            "to production. It is a CAPACITY lever, never a detection lever: "
-            "the in-process scan finds exactly the same attacks, and ADR-0016 "
-            "requires a pool-side failure to fall back to that in-process "
-            "scan (fail-to-current) with a circuit breaker that disables the "
-            "offload after repeated failures."
-        ),
-    )
-    ATTACK_DETECTION_LINEAR_SCAN: bool = Field(
-        default=True,
-        description=(
-            "F-1: read the four super-linear ordering branches "
-            "(sql_union/drop/delete/exec, whose unbounded `.*?` makes `re` "
-            "O(n^2) -- 96 KB stalls the event loop for ~14 s) through the "
-            "linear token scanner (attack_scan_linear) instead of the "
-            "backtracking regex. True (default): linear scanner + the "
-            "thirteen linear branches, a merged sequence byte-identical to "
-            "the original single-pattern finditer. False: run the original "
-            "COMBINED_ATTACK_RE whole, i.e. the pre-fix, super-linear "
-            "behaviour. This is a SECURITY control: the linear scanner is "
-            "isomorphic (differentially proven) and never misses, so the "
-            "switch exists only to fall back during an incident where the "
-            "scanner itself is suspected."
         ),
     )
