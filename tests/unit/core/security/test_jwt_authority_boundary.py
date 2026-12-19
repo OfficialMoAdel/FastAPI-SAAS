@@ -16,7 +16,7 @@ from types import ModuleType
 
 import pytest
 
-from src.app.core.security import jwt_service, jwt_utils
+from src.app.core.security import encoding, jwt_service, jwt_utils, revocation, verification
 from src.app.modules.auth.services import tokens as auth_tokens
 
 
@@ -26,7 +26,11 @@ def _source_of(module: ModuleType) -> str:
     return Path(path).read_text(encoding="utf-8")
 
 
-_jwt_service_src = _source_of(jwt_service)
+# P4.2.3: jwt_service was split into encoding/verification/revocation + facade;
+# enforce the authority boundary across all four modules collectively.
+_jwt_service_src = "\n".join(
+    _source_of(m) for m in (jwt_service, encoding, verification, revocation)
+)
 _jwt_utils_src = _source_of(jwt_utils)
 
 

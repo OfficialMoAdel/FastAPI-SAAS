@@ -98,7 +98,7 @@ class TestS24RedisWriteAlwaysRuns:
         import ast
         import inspect
 
-        tree = ast.parse(inspect.getsource(js))
+        tree = ast.parse(inspect.getsource(js.blacklist_token))
         fn = next(
             n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "blacklist_token"
         )

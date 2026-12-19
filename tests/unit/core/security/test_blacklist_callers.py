@@ -56,6 +56,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 REPO_ROOT = Path(__file__).resolve().parents[4]
 SRC_ROOT = REPO_ROOT / "src"
 JWT_SERVICE: Final[str] = "src/app/core/security/jwt_service.py"
+JWT_REVOCATION: Final[str] = "src/app/core/security/revocation.py"
+JWT_VERIFICATION: Final[str] = "src/app/core/security/verification.py"
 
 #: Every call site of the PLURAL ``blacklist_tokens``. ``blacklist_token``
 #: (singular, ``jwt_service.py:598``) is a different function with its own
@@ -255,7 +257,7 @@ class TestTheCallerSetIsEnumerated:
 
     def test_the_singular_variant_is_not_confused_with_the_plural_one(self) -> None:
         """``blacklist_token`` has its own transaction handling and is not in scope."""
-        text = (REPO_ROOT / JWT_SERVICE).read_text(encoding="utf-8")
+        text = (REPO_ROOT / JWT_REVOCATION).read_text(encoding="utf-8")
         tree = ast.parse(text)
         singular_defs = [
             fn.name
@@ -315,7 +317,7 @@ class TestNoCallerHoldsPendingWork:
         is strictly safer, and ``logout`` satisfies the real property by not
         writing at all.
         """
-        jwt_text = (REPO_ROOT / JWT_SERVICE).read_text(encoding="utf-8")
+        jwt_text = (REPO_ROOT / JWT_REVOCATION).read_text(encoding="utf-8")
         source = _function_source(jwt_text, "blacklist_tokens")
         assert "await db.commit()" in source, (
             "blacklist_tokens no longer commits its own transaction. If the caller now "
@@ -354,7 +356,7 @@ class TestVerifyTokenDoesNotWriteThroughTheSession:
         hazard is exactly that a future edit swaps ``local_session()`` for the
         caller's session — which a mocked test would not notice.
         """
-        jwt_text = (REPO_ROOT / JWT_SERVICE).read_text(encoding="utf-8")
+        jwt_text = (REPO_ROOT / JWT_VERIFICATION).read_text(encoding="utf-8")
         fallback = _function_source(jwt_text, "_check_db_fallback")
         assert "local_session()" in fallback, (
             "_check_db_fallback must open its own local_session(); if it starts using the "
@@ -373,7 +375,7 @@ class TestVerifyTokenDoesNotWriteThroughTheSession:
 
     def test_the_callers_session_is_never_passed_to_either_helper(self) -> None:
         """Neither helper may accept the request session as a parameter at all."""
-        jwt_tree = _parse(JWT_SERVICE)
+        jwt_tree = _parse(JWT_VERIFICATION)
         for name in ("_check_db_fallback", "_load_token_version"):
             fn = _find_function(jwt_tree, name)
             assert fn is not None, f"{name} disappeared; re-run the C-32 enumeration"
@@ -443,9 +445,9 @@ class TestVerifyTokenDoesNotWriteThroughTheSession:
         # supplied explicitly. is_active is NOT NULL with no server_default, so
         # an INSERT that omits it fails outright.
         tenant_insert = (
-            "INSERT INTO tenants (name, slug, is_active, feature_flags, storage_usage_bytes, "
+            "INSERT INTO tenants (name, slug, is_active, storage_usage_bytes, "
             "file_count, created_at) "
-            f"VALUES ('{slug}', '{slug}', 1, '{{}}', 0, 0, CURRENT_TIMESTAMP)"
+            f"VALUES ('{slug}', '{slug}', 1, 0, 0, CURRENT_TIMESTAMP)"
         )
         tenant_select = f"SELECT id FROM tenants WHERE slug = '{slug}'"
         tenant_delete = f"DELETE FROM tenants WHERE slug = '{slug}'"

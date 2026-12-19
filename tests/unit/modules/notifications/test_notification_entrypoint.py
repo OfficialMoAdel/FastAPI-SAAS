@@ -24,7 +24,14 @@ async def test_send_email_enqueues_directly_to_arq():
     mock_arq.enqueue_job = AsyncMock()
 
     t_id = uuid4()
-    with patch("src.app.core.utils.queue.pool", mock_arq):
+    with (
+        patch("src.app.core.utils.queue.pool", mock_arq),
+        patch(
+            "src.app.modules.notifications.service.consume",
+            new_callable=AsyncMock,
+            return_value=(False, 99, 0, False),
+        ),
+    ):
         notif = await service.send_email(
             tenant_id=t_id,
             to_email="test@example.com",
@@ -52,7 +59,14 @@ async def test_send_email_arq_unavailable_fails_gracefully():
     service.render_template = AsyncMock(return_value=("Subject", "<p>Body</p>"))
 
     t_id = uuid4()
-    with patch("src.app.core.utils.queue.pool", None):
+    with (
+        patch("src.app.core.utils.queue.pool", None),
+        patch(
+            "src.app.modules.notifications.service.consume",
+            new_callable=AsyncMock,
+            return_value=(False, 99, 0, False),
+        ),
+    ):
         notif = await service.send_email(
             tenant_id=t_id,
             to_email="test@example.com",

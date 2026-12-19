@@ -1,0 +1,300 @@
+"""AI chat session, message history, and user preference services (P4.2.2)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+from fastcrud.crud.validation import validate_pagination_params
+from pydantic import BaseModel
+from sqlalchemy import func, select
+from sqlalchemy.exc import NoResultFound
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.app.core.db.scoped import execute_scoped
+from src.app.core.security.ownership import require_resource_ownership
+from src.app.core.tenancy.context import get_current_tenant
+from src.app.modules._base.service import BaseService, fetch_page_with_total
+from src.app.modules.ai.crud import crud_ai_settings, crud_chat_messages, crud_chat_sessions
+from src.app.modules.ai.models import AIChatMessage, AIChatSession, AISettings
+from src.app.modules.ai.quotas import _ai_svc_attr, _default_ai_model, resolve_session_limit
+from src.app.modules.ai.schemas import (
+    AISettingsRead,
+    AISettingsUpdate,
+    ChatMessageCreate,
+    ChatMessageRead,
+    ChatSessionCreate,
+    ChatSessionRead,
+    ChatSessionUpdate,
+)
+from src.app.modules.ai.unified_errors import SessionLimitExceededError
+from src.app.shared.exceptions import ForbiddenError, ModelNotFoundError
+
+_PAGE_TOTAL_LABEL = "__page_total"
+
+
+class ChatSessionService(BaseService[AIChatSession]):
+    """Service for managing owner- and tenant-scoped AI chat sessions."""
+
+    def __init__(self, db: AsyncSession):
+        super().__init__(AIChatSession, db, select_schema=ChatSessionRead)
+
+    async def create_session(
+        self,
+        user_id: int,
+        data: ChatSessionCreate,
+        *,
+        tier_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a new chat session enforcing the tier's ``ai_max_sessions`` entitlement."""
+        get_tenant = _ai_svc_attr("get_current_tenant", get_current_tenant)
+        sessions_crud = _ai_svc_attr("crud_chat_sessions", crud_chat_sessions)
+
+        tenant = get_tenant()
+        if tenant is None:
+            raise ModelNotFoundError("Tenant", "current")
+
+        session_limit = resolve_session_limit(tier_name)
+        current_count = await sessions_crud.count(db=self.db, tenant_id=tenant.id)
+        if current_count >= session_limit:
+            raise SessionLimitExceededError(
+                tenant_id=tenant.id,
+                limit=session_limit,
+                current_count=current_count,
+            )
+
+        session_data = data.model_dump()
+        session_data["tenant_id"] = tenant.id
+        session_data["user_id"] = user_id
+        created = await sessions_crud.create(db=self.db, object=session_data)
+        await self.db.commit()
+
+        session_id = created["id"] if isinstance(created, dict) else getattr(created, "id", None)
+        if session_id is None:
+            raise ModelNotFoundError("ChatSession", "new")
+
+        session = await sessions_crud.get(db=self.db, id=session_id)
+        if session is None:
+            raise ModelNotFoundError("ChatSession", session_id)
+        return dict(session)
+
+    async def get_session(self, session_id: int, user_id: int) -> dict[str, Any]:
+        """Get a chat session by ID, scoped to its owner (returns 404 on mismatch)."""
+        sessions_crud = _ai_svc_attr("crud_chat_sessions", crud_chat_sessions)
+        ownership_check = _ai_svc_attr("require_resource_ownership", require_resource_ownership)
+        session = await sessions_crud.get(db=self.db, id=session_id, user_id=user_id)
+        if session is None:
+            raise ModelNotFoundError("ChatSession", session_id)
+        try:
+            ownership_check(session["user_id"], user_id)
+        except ForbiddenError:
+            raise ModelNotFoundError("ChatSession", session_id) from None
+        return dict(session)
+
+    async def get_user_sessions(self, user_id: int, page: int = 1, limit: int = 20) -> dict[str, Any]:
+        """Get paginated chat sessions for a user."""
+        sessions_crud = _ai_svc_attr("crud_chat_sessions", crud_chat_sessions)
+        fetch_page = _ai_svc_attr("fetch_page_with_total", fetch_page_with_total)
+        offset = (page - 1) * limit
+        result: dict[str, Any] = await fetch_page(
+            sessions_crud,
+            self.db,
+            user_id=user_id,
+            offset=offset,
+            limit=limit,
+            schema_to_select=ChatSessionRead,
+        )
+        return result
+
+    async def update_session(self, session_id: int, user_id: int, data: ChatSessionUpdate) -> dict[str, Any]:
+        """Update a chat session, enforcing ownership in both read and UPDATE WHERE."""
+        sessions_crud = _ai_svc_attr("crud_chat_sessions", crud_chat_sessions)
+        await self.get_session(session_id, user_id)
+
+        update_data = data.model_dump(exclude_unset=True)
+        update_data["updated_at"] = datetime.now(UTC)
+        try:
+            await sessions_crud.update(db=self.db, object=update_data, id=session_id, user_id=user_id)
+        except NoResultFound as exc:
+            raise ModelNotFoundError("ChatSession", session_id) from exc
+        await self.db.commit()
+        result = await sessions_crud.get(db=self.db, id=session_id, user_id=user_id)
+        if result is None:
+            raise ModelNotFoundError("ChatSession", session_id)
+        return dict(result)
+
+    async def delete_session(self, session_id: int, user_id: int) -> dict[str, str]:
+        """Delete a chat session, enforcing ownership in the DELETE WHERE clause."""
+        sessions_crud = _ai_svc_attr("crud_chat_sessions", crud_chat_sessions)
+        await self.get_session(session_id, user_id)
+        await sessions_crud.db_delete(db=self.db, id=session_id, user_id=user_id)
+        await self.db.commit()
+        return {"message": "Chat session deleted"}
+
+
+class ChatMessageInternal(BaseModel):
+    session_id: int
+    role: str
+    content: str
+    token_count: int | None = None
+
+
+class ChatMessageService(BaseService[AIChatMessage]):
+    """Service for managing owner- and tenant-scoped chat messages."""
+
+    def __init__(self, db: AsyncSession):
+        super().__init__(AIChatMessage, db, select_schema=ChatMessageRead)
+
+    async def add_message(
+        self, session_id: int, data: ChatMessageCreate, token_count: int | None = None
+    ) -> dict[str, Any]:
+        """Append a message to a chat session."""
+        messages_crud = _ai_svc_attr("crud_chat_messages", crud_chat_messages)
+        internal_data = ChatMessageInternal(
+            session_id=session_id,
+            role=str(data.role),
+            content=data.content,
+            token_count=token_count,
+        )
+        result = await messages_crud.create(db=self.db, object=internal_data.model_dump())
+        await self.db.commit()
+        return result if isinstance(result, dict) else {"id": getattr(result, "id", None)}
+
+    async def get_session_messages(
+        self,
+        session_id: int,
+        user_id: int,
+        page: int = 1,
+        limit: int = 50,
+        descending: bool = False,
+    ) -> dict[str, Any]:
+        """Get deterministically ordered, paginated messages scoped to the session's owner."""
+        session_svc_cls = _ai_svc_attr("ChatSessionService", ChatSessionService)
+        await session_svc_cls(self.db).get_session(session_id, user_id)
+
+        offset = (page - 1) * limit
+        validate_pagination_params(offset, limit)
+        owned = select(AIChatSession.id).where(
+            AIChatSession.id == AIChatMessage.session_id,
+            AIChatSession.user_id == user_id,
+        )
+        order = (
+            (AIChatMessage.created_at.desc(), AIChatMessage.id.desc())
+            if descending
+            else (AIChatMessage.created_at.asc(), AIChatMessage.id.asc())
+        )
+        base = (
+            select(*AIChatMessage.__table__.c)
+            .where(AIChatMessage.session_id == session_id, owned.exists())
+            .order_by(*order)
+        )
+        paged = base.add_columns(func.count().over().label(_PAGE_TOTAL_LABEL)).offset(offset)
+        if limit is not None:
+            paged = paged.limit(limit)
+
+        exec_scoped = _ai_svc_attr("execute_scoped", execute_scoped)
+        rows = (await exec_scoped(paged, db=self.db, model=AIChatMessage)).mappings().all()
+        if rows:
+            return {
+                "data": [{k: v for k, v in dict(row).items() if k != _PAGE_TOTAL_LABEL} for row in rows],
+                "total_count": int(rows[0][_PAGE_TOTAL_LABEL]),
+            }
+        if offset == 0:
+            return {"data": [], "total_count": 0}
+
+        count_stmt = select(func.count()).select_from(AIChatMessage.__table__).where(
+            AIChatMessage.session_id == session_id,
+            owned.exists(),
+        )
+        total = (await exec_scoped(count_stmt, db=self.db, model=AIChatMessage)).scalar()
+        return {"data": [], "total_count": int(total or 0)}
+
+
+class AISettingsService(BaseService[AISettings]):
+    """Service for managing per-user AI model/temperature preferences."""
+
+    def __init__(self, db: AsyncSession):
+        super().__init__(AISettings, db, select_schema=AISettingsRead)
+
+    async def get_settings(self, user_id: int) -> dict[str, Any] | None:
+        get_tenant = _ai_svc_attr("get_current_tenant", get_current_tenant)
+        settings_crud = _ai_svc_attr("crud_ai_settings", crud_ai_settings)
+        tenant = get_tenant()
+        tenant_id = tenant.id if tenant else None
+        row = await settings_crud.get(db=self.db, user_id=user_id, tenant_id=tenant_id)
+        return dict(row) if row is not None else None
+
+    async def get_or_create_settings(self, user_id: int) -> dict[str, Any]:
+        get_tenant = _ai_svc_attr("get_current_tenant", get_current_tenant)
+        settings_crud = _ai_svc_attr("crud_ai_settings", crud_ai_settings)
+        tenant = get_tenant()
+        if tenant is None:
+            raise ModelNotFoundError("Tenant", "current")
+        tenant_id = tenant.id
+
+        settings_row = await settings_crud.get(db=self.db, user_id=user_id, tenant_id=tenant_id)
+        if settings_row is None:
+            default_settings = AISettingsUpdate(
+                model=_default_ai_model(),
+                temperature=0.7,
+                max_tokens=2048,
+                system_prompt=None,
+            )
+            create_data = default_settings.model_dump()
+            create_data["user_id"] = user_id
+            create_data["tenant_id"] = tenant_id
+            result = await settings_crud.create(db=self.db, object=create_data)
+            await self.db.commit()
+
+            settings_id = result.get("id") if isinstance(result, dict) else getattr(result, "id", None)
+            if settings_id is None:
+                raise ModelNotFoundError("AISettings", "new")
+            settings_row = await settings_crud.get(db=self.db, id=settings_id)
+            if settings_row is None:
+                raise ModelNotFoundError("AISettings", settings_id)
+        return dict(settings_row)
+
+    async def update_settings(self, user_id: int, data: AISettingsUpdate) -> dict[str, Any]:
+        get_tenant = _ai_svc_attr("get_current_tenant", get_current_tenant)
+        settings_crud = _ai_svc_attr("crud_ai_settings", crud_ai_settings)
+        tenant = get_tenant()
+        if tenant is None:
+            raise ModelNotFoundError("Tenant", "current")
+        tenant_id = tenant.id
+
+        settings_row = await settings_crud.get(db=self.db, user_id=user_id, tenant_id=tenant_id)
+        update_data = data.model_dump(exclude_unset=True)
+        update_data["updated_at"] = datetime.now(UTC)
+
+        if settings_row is None:
+            create_data_dict = {
+                "model": update_data.get("model", _default_ai_model()),
+                "temperature": update_data.get("temperature", 0.7),
+                "max_tokens": update_data.get("max_tokens", 2048),
+                "system_prompt": update_data.get("system_prompt"),
+                "user_id": user_id,
+                "tenant_id": tenant_id,
+            }
+            result = await settings_crud.create(db=self.db, object=create_data_dict)
+            await self.db.commit()
+
+            settings_id = result.get("id") if isinstance(result, dict) else getattr(result, "id", None)
+            if settings_id is None:
+                raise ModelNotFoundError("AISettings", "new")
+            created_row = await settings_crud.get(db=self.db, id=settings_id)
+            if created_row is None:
+                raise ModelNotFoundError("AISettings", settings_id)
+            return dict(created_row)
+
+        await settings_crud.update(db=self.db, object=update_data, id=settings_row["id"])
+        await self.db.commit()
+        settings_row.update(update_data)
+        return dict(settings_row)
+
+
+__all__ = [
+    "AISettingsService",
+    "ChatMessageInternal",
+    "ChatMessageService",
+    "ChatSessionService",
+]
