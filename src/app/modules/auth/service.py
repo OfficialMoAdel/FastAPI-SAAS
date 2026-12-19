@@ -548,8 +548,8 @@ class AuthService:
         # means theft; revoke the whole family before any other check. Decode
         # once so the Redis preflight can fuse the rotation marker, blacklist
         # and token-version reads into one round trip.
+        from src.app.core.cache import build_tenant_key
         from src.app.core.security.jwt_utils import decode_verified_token
-        from src.app.core.utils.cache import build_tenant_key
 
         decoded_payload = await decode_verified_token(refresh_token)
         preflight: tuple[bool, str | None, str | None] | None = None

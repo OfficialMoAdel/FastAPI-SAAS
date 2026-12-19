@@ -40,11 +40,13 @@ async def test_set_rls_context_tenant_only(mock_connection):
 
 @pytest.mark.asyncio
 async def test_set_rls_context_tenant_and_user(mock_connection):
+    """P3.3.2: user_id kwarg is accepted for compat but never sets dead app.current_user_id GUC."""
     await set_rls_context(mock_connection, "tenant-123", "user-123")
     mock_connection.execute.assert_called_once()
     args, kwargs = mock_connection.execute.call_args
-    assert "set_config('app.current_tenant_id', :tenant_id, false)" in str(args[0])
-    assert "set_config('app.current_user_id', :user_id, false)" in str(args[0])
+    sql = str(args[0])
+    assert "set_config('app.current_tenant_id', :tenant_id, false)" in sql
+    assert "app.current_user_id" not in sql
 
 
 @pytest.mark.asyncio
@@ -59,7 +61,10 @@ async def test_clear_rls_context(mock_connection):
     await clear_rls_context(mock_connection)
     mock_connection.execute.assert_called_once()
     args, kwargs = mock_connection.execute.call_args
-    assert "set_config('app.current_tenant_id', '', false)" in str(args[0])
+    sql = str(args[0])
+    assert "set_config('app.current_tenant_id', '', false)" in sql
+    assert "set_config('app.bypass_rls', '', false)" in sql
+    assert "app.current_user_id" not in sql
 
 
 @pytest.mark.asyncio

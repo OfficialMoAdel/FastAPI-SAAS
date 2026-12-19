@@ -103,8 +103,27 @@ class TestPolicyListIsCoherent:
         `TENANT_TABLES` fails here instead of silently dropping protection.
         """
         protected = set(migration.TENANT_TABLES)
-        for table in ("post", "files", "api_keys", "audit_logs", "roles"):
+        for table in ("post", "files", "api_keys", "audit_logs", "roles", "tenant_invitations"):
             assert table in protected, f"{table} is not covered by an RLS policy"
+
+    def test_every_orm_table_is_classified_as_tenant_or_global(self, migration, metadata) -> None:
+        """P3.3.3 / P3.3.4: 100% of ORM tables must be in TENANT_TABLES or GLOBAL_TABLES (disjoint)."""
+        tenant_tables = set(migration.TENANT_TABLES)
+        global_tables = set(migration.GLOBAL_TABLES)
+        orm_tables = set(metadata.tables)
+
+        assert tenant_tables.isdisjoint(global_tables), (
+            f"Tables in both TENANT_TABLES and GLOBAL_TABLES: {sorted(tenant_tables & global_tables)}"
+        )
+        unclassified = sorted(orm_tables - (tenant_tables | global_tables))
+        assert unclassified == [], f"Unclassified ORM tables (missing RLS or GLOBAL_TABLES): {unclassified}"
+        stale_global = sorted(global_tables - orm_tables)
+        assert stale_global == [], f"Stale GLOBAL_TABLES entries: {stale_global}"
+
+    def test_no_global_table_carries_tenant_id(self, migration, metadata) -> None:
+        """P3.3.3: No table in GLOBAL_TABLES may silently carry a tenant_id column."""
+        leaked = sorted(t for t in migration.GLOBAL_TABLES if "tenant_id" in metadata.tables[t].columns)
+        assert leaked == [], f"GLOBAL_TABLES carrying tenant_id without RLS: {leaked}"
 
 
 class TestTheSkippedSuiteIsHonestlyMarked:

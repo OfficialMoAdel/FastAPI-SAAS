@@ -384,9 +384,7 @@ class UserUpdateResponse(BaseModel):
 
 
 class UserTierResponse(BaseModel):
-    """Response schema for user tier information."""
+    """Response schema for user tier information (P3.4.3: dead tier_price/tier_currency removed)."""
 
     tier_id: int | None = None
     tier_name: str | None = None
-    tier_price: float | None = None
-    tier_currency: str | None = None

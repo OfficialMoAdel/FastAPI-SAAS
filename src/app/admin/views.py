@@ -7,8 +7,15 @@ from pydantic import BaseModel, Field
 
 from src.app.core.config import settings
 from src.app.core.security.password import _normalize_secret
+from src.app.modules.audit_logs.models import AuditLog
+from src.app.modules.billing.models import SubscriptionPlan
+from src.app.modules.billing.schemas import SubscriptionPlanCreate, SubscriptionPlanUpdate
+from src.app.modules.feature_flags.models import FeatureFlag
+from src.app.modules.feature_flags.schemas import FeatureFlagCreate, FeatureFlagUpdate
 from src.app.modules.posts.models import Post
 from src.app.modules.posts.schemas import PostUpdate
+from src.app.modules.tenants.models import Tenant
+from src.app.modules.tenants.schemas import TenantCreate, TenantUpdate
 from src.app.modules.tiers.models import Tier
 from src.app.modules.tiers.schemas import TierCreate, TierUpdate
 from src.app.modules.users.models import User
@@ -47,6 +54,12 @@ class PostCreateAdmin(BaseModel):
     ]
 
 
+class _AuditLogReadOnlySchema(BaseModel):
+    """Read-only placeholder schema required by CRUDAdmin.add_view for view-only models."""
+
+    action: str = ""
+
+
 def register_admin_views(admin: CRUDAdmin) -> None:
     """Register all models and their schemas with the admin interface.
 
@@ -81,4 +94,34 @@ def register_admin_views(admin: CRUDAdmin) -> None:
         create_schema=PostCreateAdmin,
         update_schema=PostUpdate,
         allowed_actions={"view", "create", "update", "delete"},
+    )
+
+    # P3.4.4: Register core B2B SaaS platform models in CRUDAdmin.
+    admin.add_view(
+        model=Tenant,
+        create_schema=TenantCreate,
+        update_schema=TenantUpdate,
+        allowed_actions={"view", "create", "update"},
+    )
+
+    admin.add_view(
+        model=SubscriptionPlan,
+        create_schema=SubscriptionPlanCreate,
+        update_schema=SubscriptionPlanUpdate,
+        allowed_actions={"view", "create", "update"},
+    )
+
+    admin.add_view(
+        model=FeatureFlag,
+        create_schema=FeatureFlagCreate,
+        update_schema=FeatureFlagUpdate,
+        allowed_actions={"view", "create", "update", "delete"},
+    )
+
+    # Audit logs are append-only compliance records — view-only in admin UI.
+    admin.add_view(
+        model=AuditLog,
+        create_schema=_AuditLogReadOnlySchema,
+        update_schema=_AuditLogReadOnlySchema,
+        allowed_actions={"view"},
     )

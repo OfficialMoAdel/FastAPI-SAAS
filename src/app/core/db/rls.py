@@ -21,14 +21,13 @@ from src.app.core.tenancy.context import get_current_tenant
 
 logger = get_logger(__name__)
 
-# RLS session variable names
+# RLS session variable names (P3.3.2: dead app.current_user_id GUC removed)
 RLS_TENANT_VAR = "app.current_tenant_id"
-RLS_USER_VAR = "app.current_user_id"
 RLS_BYPASS_VAR = "app.bypass_rls"
 
 import re
 
-for _var in [RLS_TENANT_VAR, RLS_USER_VAR, RLS_BYPASS_VAR]:
+for _var in [RLS_TENANT_VAR, RLS_BYPASS_VAR]:
     if not re.match(r"^[a-zA-Z0-9_.]+$", _var):
         raise ValueError(f"Invalid RLS variable name (potential SQLi vector): {_var}")
 
@@ -128,7 +127,6 @@ def restore_rls_context(dbapi_connection: Any, connection_record: Any, connectio
                     return
                 await conn.execute(
                     f"SELECT set_config('{RLS_TENANT_VAR}', $1, false), "
-                    f"set_config('{RLS_USER_VAR}', '', false), "
                     f"set_config('{RLS_BYPASS_VAR}', '', false)",
                     tenant_id,
                 )
@@ -163,7 +161,6 @@ def restore_rls_context(dbapi_connection: Any, connection_record: Any, connectio
                 )
                 await conn.execute(
                     f"SELECT set_config('{RLS_TENANT_VAR}', '', false), "
-                    f"set_config('{RLS_USER_VAR}', '', false), "
                     f"set_config('{RLS_BYPASS_VAR}', '', false)"
                 )
                 if connection_record is not None:
@@ -214,23 +211,13 @@ async def set_rls_context(
     mark_rls_dirty(connection)
 
     try:
-        # P2-2: Single roundtrip for all context variables using COALESCE
-        if user_id:
-            await connection.execute(
-                text(f"""
-                    SELECT
-                        set_config('{RLS_TENANT_VAR}', :tenant_id, false),
-                        set_config('{RLS_USER_VAR}', :user_id, false)
-                """),
-                {"tenant_id": tenant_id, "user_id": user_id},
-            )
-            logger.debug("RLS context set", tenant_id=tenant_id, user_id=user_id)
-        else:
-            await connection.execute(
-                text(f"SELECT set_config('{RLS_TENANT_VAR}', :tenant_id, false)"),
-                {"tenant_id": tenant_id},
-            )
-            logger.debug("RLS context set", tenant_id=tenant_id)
+        # P3.3.2: Only app.current_tenant_id is read by RLS policies (dead
+        # app.current_user_id GUC removed). ``user_id`` kwarg kept for signature compat.
+        await connection.execute(
+            text(f"SELECT set_config('{RLS_TENANT_VAR}', :tenant_id, false)"),
+            {"tenant_id": tenant_id},
+        )
+        logger.debug("RLS context set", tenant_id=tenant_id)
 
     except Exception as e:
         logger.error(
@@ -263,12 +250,11 @@ async def clear_rls_context(connection: AsyncConnection) -> None:
     mark_rls_dirty(connection)
 
     try:
-        # P2-2: Single roundtrip to reset all RLS variables
+        # P2-2 / P3.3.2: Single roundtrip to reset active RLS variables
         await connection.execute(
             text(f"""
                 SELECT
                     set_config('{RLS_TENANT_VAR}', '', false),
-                    set_config('{RLS_USER_VAR}', '', false),
                     set_config('{RLS_BYPASS_VAR}', '', false)
             """)
         )
@@ -584,7 +570,6 @@ async def list_rls_policies(connection: AsyncConnection, table_name: str) -> lis
 
 __all__ = [
     "RLS_TENANT_VAR",
-    "RLS_USER_VAR",
     "RLS_BYPASS_VAR",
     "RLSAuditFailureError",
     "set_rls_context",

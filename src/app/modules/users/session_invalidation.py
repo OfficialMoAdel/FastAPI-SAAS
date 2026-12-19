@@ -18,10 +18,10 @@ from sqlalchemy import select
 from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.app.core.cache import build_tenant_key
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.logger import get_logger
 from src.app.core.tenancy.context import get_current_tenant
-from src.app.core.utils.cache import build_tenant_key
 from src.app.modules.users.cache_keys import build_user_invalidation_delete_keys
 
 logger = get_logger(__name__)

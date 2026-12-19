@@ -237,8 +237,6 @@ async def read_user_tier(
     return UserTierResponse(
         tier_id=result.get("tier_id"),
         tier_name=result.get("tier_name"),
-        tier_price=result.get("tier_price"),
-        tier_currency=result.get("tier_currency"),
     )
 
 

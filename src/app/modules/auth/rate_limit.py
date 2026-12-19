@@ -10,7 +10,7 @@ from fastapi import Request
 
 from src.app.core.config import settings
 from src.app.core.middleware_state import is_whitelisted
-from src.app.core.security.budgets import Identity, SecurityAction, check
+from src.app.core.rate_limit import Identity, SecurityAction, check
 from src.app.core.utils.ip_utils import get_client_ip
 
 

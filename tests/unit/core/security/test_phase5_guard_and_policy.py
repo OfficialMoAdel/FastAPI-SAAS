@@ -229,8 +229,8 @@ class TestTheSweepIsInPlace:
     def test_math_and_build_tenant_key_are_module_level(self) -> None:
         source = (_REPO / "src/app/core/security/rate_policy.py").read_text(encoding="utf-8")
         assert "\nimport math\n" in source
-        assert "\nfrom src.app.core.utils.cache import build_tenant_key\n" in source
-        assert "    from src.app.core.utils.cache import build_tenant_key" not in source
+        assert "\nfrom src.app.core.cache import build_tenant_key\n" in source
+        assert "    from src.app.core.cache import build_tenant_key" not in source
         assert "                import math" not in source
 
 

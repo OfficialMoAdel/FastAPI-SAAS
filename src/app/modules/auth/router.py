@@ -8,6 +8,7 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep
+from src.app.core.cache import async_get_redis
 from src.app.core.db.database import async_get_db
 from src.app.core.logger import get_logger
 from src.app.core.security import oauth2_scheme
@@ -17,7 +18,6 @@ from src.app.core.security.login_helpers import (
 )
 from src.app.core.security.session_manager import SessionManager
 from src.app.core.tenancy.context import get_current_tenant
-from src.app.core.utils.cache import async_get_redis
 from src.app.core.utils.ip_utils import get_client_ip
 from src.app.modules.auth import AuthService
 from src.app.modules.auth.schemas import (

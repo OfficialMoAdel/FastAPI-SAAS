@@ -107,7 +107,7 @@ class Product(Base, kw_only=True):
         UUID(as_uuid=True), ForeignKey("tenants.id"), index=True, nullable=False
     )
 
-    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     stripe_product_id: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
@@ -142,7 +142,7 @@ class Pricing(Base, kw_only=True):
     # Required fields (no defaults) must come first
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     amount_cents: Mapped[int] = mapped_column(Integer, nullable=False)
-    interval: Mapped[str] = mapped_column(String(10), nullable=False)  # monthly, yearly, one_time
+    interval: Mapped[str] = mapped_column(String(20), nullable=False)  # monthly, yearly, one_time
 
     # Optional fields (with defaults) come after
     stripe_price_id: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
@@ -205,14 +205,14 @@ class UserSubscription(Base, kw_only=True):
     subscription_plan_id: Mapped[int] = mapped_column(ForeignKey("subscription_plans.id"), index=True, nullable=False)
 
     # Required fields (no defaults) must come first
-    billing_interval: Mapped[str] = mapped_column(String(10), nullable=False)  # monthly, yearly
+    billing_interval: Mapped[str] = mapped_column(String(20), nullable=False)  # monthly, yearly
     current_period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     current_period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     # Optional fields (with defaults) come after
     stripe_subscription_id: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None, index=True)
     status: Mapped[str] = mapped_column(
-        String(20), nullable=False, default="active"
+        String(50), nullable=False, default="active"
     )  # active, canceled, past_due, expired, trialing
     cancel_at_period_end: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     canceled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None, nullable=True)
@@ -253,7 +253,7 @@ class BillingRecord(Base, kw_only=True):
 
     # Required fields (no defaults) must come first
     amount_cents: Mapped[int] = mapped_column(Integer, nullable=False)
-    status: Mapped[str] = mapped_column(String(20), nullable=False)  # succeeded, failed, pending, refunded
+    status: Mapped[str] = mapped_column(String(50), nullable=False)  # succeeded, failed, pending, refunded
 
     # Optional fields (with defaults) come after
     user_subscription_id: Mapped[int | None] = mapped_column(
@@ -263,7 +263,7 @@ class BillingRecord(Base, kw_only=True):
     stripe_invoice_id: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None, index=True)
     stripe_refund_id: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None, index=True)
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default="usd")
-    description: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

@@ -10,7 +10,6 @@ from collections.abc import AsyncGenerator
 
 from redis.asyncio import Redis
 
-import src.app.core.utils.cache as _cache
 from src.app.core.exceptions.cache_exceptions import MissingClientError
 
 
@@ -30,6 +29,10 @@ async def async_get_redis() -> AsyncGenerator[Redis]:
     MissingClientError
         If the Redis client has not been initialized.
     """
+    # Resolved at call time to avoid an import cycle with core.utils.cache
+    # while still observing runtime reassignments and test patches on `.client`.
+    import src.app.core.utils.cache as _cache
+
     if _cache.client is None:
         raise MissingClientError("Redis client not initialized")
     yield _cache.client

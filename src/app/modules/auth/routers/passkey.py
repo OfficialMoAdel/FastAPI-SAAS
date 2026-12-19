@@ -5,10 +5,10 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep
+from src.app.core.cache import async_get_redis
 from src.app.core.db.database import async_get_db
 from src.app.core.pagination import PaginationParams, build_paginated_response, get_pagination_params
 from src.app.core.security.budgets import Identity, SecurityAction, check
-from src.app.core.utils.cache import async_get_redis
 from src.app.core.utils.ip_utils import get_client_ip
 from src.app.modules.auth.schemas import (
     LoginMFAResponse,

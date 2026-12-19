@@ -3,7 +3,6 @@
 from src.app.core.db.rls import (
     RLS_BYPASS_VAR,
     RLS_TENANT_VAR,
-    RLS_USER_VAR,
     RLSAuditFailureError,
     bypass_rls,
     clear_rls_context,
@@ -16,7 +15,6 @@ from src.app.core.db.rls import (
 
 __all__ = [
     "RLS_TENANT_VAR",
-    "RLS_USER_VAR",
     "RLS_BYPASS_VAR",
     "RLSAuditFailureError",
     "set_rls_context",

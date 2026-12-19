@@ -11,9 +11,9 @@ from uuid import UUID
 
 from structlog import get_logger
 
+from src.app.core.cache import build_tenant_key
 from src.app.core.json_utils import json_dumps, json_loads
 from src.app.core.redis_provider import get_redis
-from src.app.core.utils.cache import build_tenant_key
 
 logger = get_logger(__name__)
 

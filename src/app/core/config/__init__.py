@@ -40,9 +40,7 @@ from src.app.core.config.crypt import KNOWN_LEAKED_SECRET_KEYS, CryptSettings
 from src.app.core.config.database import (
     KNOWN_LEAKED_POSTGRES_PASSWORDS,
     DatabaseConfigMixin,
-    MySQLSettings,
     PostgresSettings,
-    SQLiteSettings,
 )
 from src.app.core.config.environment import CORSSettings, EnvironmentOption, EnvironmentSettings, StorageSettings
 from src.app.core.config.integrations import AISettings, ArqSettings, BillingSettings
@@ -68,8 +66,6 @@ __all__ = [
     "CryptSettings",
     "DatabaseConfigMixin",
     "KNOWN_LEAKED_POSTGRES_PASSWORDS",
-    "SQLiteSettings",
-    "MySQLSettings",
     "PostgresSettings",
     "KNOWN_LEAKED_ADMIN_PASSWORDS",
     "FirstUserSettings",
@@ -112,7 +108,6 @@ class Settings(BaseSettings):
     """
 
     app: AppSettings = Field(default_factory=AppSettings)
-    sqlite: SQLiteSettings = Field(default_factory=SQLiteSettings)
     postgres: PostgresSettings = Field(default_factory=PostgresSettings)  # type: ignore[arg-type]
     crypt: CryptSettings = Field(default_factory=CryptSettings)  # type: ignore[arg-type]
     first_user: FirstUserSettings = Field(default_factory=FirstUserSettings)  # type: ignore[arg-type]
@@ -236,10 +231,6 @@ class Settings(BaseSettings):
     @property
     def REDIS_CACHE_URL(self) -> str:
         return self.redis_cache.REDIS_CACHE_URL
-
-    @property
-    def EFFECTIVE_POOL_SIZE(self) -> int:
-        return self.postgres.EFFECTIVE_POOL_SIZE
 
     @property
     def SECRET_KEY(self) -> SecretStr:

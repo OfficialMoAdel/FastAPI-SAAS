@@ -25,8 +25,7 @@ from fastapi import Depends, HTTPException, Response, status
 
 from src.app.api.deps import get_current_user
 from src.app.api.deps.auth import AuthenticatedUser
-from src.app.core.security.budgets import Identity, SecurityAction, probe
-from src.app.core.security.rate_policy import window_reset_seconds
+from src.app.core.rate_limit import Identity, SecurityAction, probe, window_reset_seconds
 
 
 async def check_rate_limit_dependency(

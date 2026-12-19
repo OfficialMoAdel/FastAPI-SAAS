@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Response, status
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.app.core.cache import async_get_redis
 from src.app.core.config import settings
 from src.app.core.db.database import async_get_db
 from src.app.core.health import (
@@ -20,7 +21,6 @@ from src.app.core.health import (
     resolve_readiness_status,
 )
 from src.app.core.schemas import HealthCheck, ReadyCheck
-from src.app.core.utils.cache import async_get_redis
 
 router = APIRouter(tags=["health"])
 

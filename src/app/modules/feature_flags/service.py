@@ -28,6 +28,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 
+from src.app.core.cache import build_tenant_key
 from src.app.core.cache.client import (
     cache_client,  # P2: ONE Redis access surface (adapter resolves the client at call time)
 )
@@ -35,7 +36,6 @@ from src.app.core.cache.warmer import warmer
 from src.app.core.json_utils import json_dumps, json_loads
 from src.app.core.logger import get_logger
 from src.app.core.redis_provider import get_redis  # warmer pipeline only (see warm_feature_flags)
-from src.app.core.utils.cache import build_tenant_key
 from src.app.core.utils.user_utils import get_user_attr
 from src.app.modules._base import BaseService, ModelNotFoundError
 from src.app.modules.feature_flags.crud import crud_feature_flag_overrides, crud_feature_flags

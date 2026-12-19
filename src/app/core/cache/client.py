@@ -19,9 +19,9 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol, cast
 
+from src.app.core.cache.keys import build_tenant_key
 from src.app.core.cache.read_through import ReadThroughPolicy, read_through
 from src.app.core.logger import get_logger
-from src.app.core.utils.cache.keys import build_tenant_key
 
 logger = get_logger(__name__)
 

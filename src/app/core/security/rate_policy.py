@@ -9,12 +9,12 @@ from typing import Any
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.app.core.cache import build_tenant_key
 from src.app.core.config import settings
 from src.app.core.logger import get_logger
 from src.app.core.middleware_state import get_client_ip_state
 from src.app.core.security.policies import require_rate_policy_fetcher
 from src.app.core.security.rate_limit_cache import get_tier_policy_limits
-from src.app.core.utils.cache import build_tenant_key
 from src.app.core.utils.ip_utils import get_client_ip
 from src.app.core.utils.rate_limit import rate_limiter as default_rate_limiter
 

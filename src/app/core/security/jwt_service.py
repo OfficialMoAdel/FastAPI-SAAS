@@ -486,8 +486,8 @@ async def _verify_decoded_token(
         return None
     if token_version is not None:
         tenant_id = payload.get("tenant_id")
+        from src.app.core.cache import build_tenant_key
         from src.app.core.cache.client import cache_client
-        from src.app.core.utils.cache import build_tenant_key
 
         # Qwen-F1: normalize the subject exactly like session_invalidation
         # (username.lower().strip()) — legacy mixed-case DB rows authenticate

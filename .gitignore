@@ -198,6 +198,10 @@ drop.py
 report.xml
 skills-lock.json
 graphify-out
+src/graphify-out/
+.grimp_cache/
+.import_linter_cache/
+src/.coverage
 *live-baseline.json
 .codegraph
 codegraph.json

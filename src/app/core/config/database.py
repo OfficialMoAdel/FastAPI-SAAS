@@ -90,51 +90,6 @@ class DatabaseConfigMixin(BaseModel):
             )
         return v
 
-    @computed_field  # type: ignore[prop-decorator]
-    @property
-    def EFFECTIVE_POOL_SIZE(self) -> int:
-        """Calculate effective pool size based on worker count.
-
-        Rule of thumb: pool_size = workers × 10
-        - 1 worker: 10-20 connections
-        - 4 workers: 40-80 connections
-        - 8 workers: 80-160 connections
-        """
-        # If DB_POOL_SIZE is explicitly set, use it. Otherwise auto-calculate.
-        if "DB_POOL_SIZE" in self.model_fields_set:
-            return self.DB_POOL_SIZE
-        return self.DB_WORKERS * 10
-
-
-class SQLiteSettings(DatabaseConfigMixin, BaseSettings):
-    SQLITE_URI: str = "./sql_app.db"
-    SQLITE_SYNC_PREFIX: str = "sqlite:///"
-    SQLITE_ASYNC_PREFIX: str = "sqlite+aiosqlite:///"
-    USE_SQLITE: bool = True
-
-
-class MySQLSettings(DatabaseConfigMixin, BaseSettings):
-    MYSQL_USER: str = "username"
-    MYSQL_PASSWORD: SecretStr | None
-    MYSQL_SERVER: str = "localhost"
-    MYSQL_PORT: int = 3306  # FIX: Correct MySQL port (was 5432 which is PostgreSQL)
-    MYSQL_DB: str = "dbname"
-    MYSQL_SYNC_PREFIX: str = "mysql://"
-    MYSQL_ASYNC_PREFIX: str = "mysql+aiomysql://"
-    MYSQL_URL: str | None = None
-
-    @computed_field  # type: ignore[prop-decorator]
-    @property
-    def MYSQL_URI(self) -> str:
-        password = self.MYSQL_PASSWORD.get_secret_value() if self.MYSQL_PASSWORD else ""
-        if password:
-            import urllib.parse
-
-            password = urllib.parse.quote_plus(password)
-        credentials = f"{self.MYSQL_USER}:{password}"
-        location = f"{self.MYSQL_SERVER}:{self.MYSQL_PORT}/{self.MYSQL_DB}"
-        return f"{credentials}@{location}"
-
 
 class PostgresSettings(DatabaseConfigMixin, BaseSettings):
     POSTGRES_USER: str

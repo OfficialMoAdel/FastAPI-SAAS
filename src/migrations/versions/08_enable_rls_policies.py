@@ -55,6 +55,26 @@ TENANT_TABLES = [
     "users",
 ]
 
+# P3.3.3 / P3.3.4: Explicit allowlist of non-tenant (global / host-level) tables.
+# Every ORM table MUST appear in EITHER ``TENANT_TABLES`` (FORCE RLS) OR
+# ``GLOBAL_TABLES`` below — enforced automatically by
+# ``tests/unit/core/db/test_rls_policy_coherence.py`` and
+# ``scripts/checks/rls_completeness.py``.
+GLOBAL_TABLES: frozenset[str] = frozenset(
+    {
+        "tenants",  # Root workspace registry (no tenant_id; resolved before RLS)
+        "tier",  # Platform subscription tier catalog
+        "permissions",  # Global RBAC permission slug catalog
+        "role_permissions",  # Join table scoped via roles.id FK (roles is RLS-protected)
+        "rate_limit",  # Tier-indexed rate-limit rules
+        "feature_flags",  # Global feature-flag definition registry (overrides are RLS-protected)
+        "sso_settings",  # Host-level OAuth/OIDC provider config (per FR-024)
+        "user_preferences",  # User-scoped personalization (per FR-024; 1:1 FK -> users.id)
+        "rls_audit_log",  # Append-only compliance audit trail of bypass_rls calls
+        "webhook_events",  # Provider-global Stripe webhook idempotency claims
+    }
+)
+
 # S-11: Tables with nullable `tenant_id`.
 #
 # A NULL `tenant_id` represents a global or system row. The strict predicate
