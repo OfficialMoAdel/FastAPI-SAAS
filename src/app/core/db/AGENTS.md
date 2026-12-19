@@ -110,8 +110,8 @@ async with bypass_rls(session, reason="Admin data export"):
     result = await session.execute(select(Tenant))
 ```
 
-Tables protected by `ENABLE + FORCE ROW LEVEL SECURITY` (`TENANT_TABLES` in `08_enable_rls_policies.py` — 31 tables with `tenant_id`):
-`users`, `post`, `audit_logs`, `api_keys`, `files`, `feature_flag_overrides`, `stripe_settings`, `subscription_plans`, `products`, `pricing`, `user_subscriptions`, `billing_records`, `roles`, `user_roles`, `tenant_invitations`, `storage_settings`, `webhook_endpoints`, `webhook_deliveries`, `notifications`, `email_template_overrides`, `ai_chat_sessions`, `ai_chat_messages`, `ai_settings`, `ai_token_usage`, `token_blacklist`, `password_reset_tokens`, `email_verification_tokens`, `user_sso_connections`, `passkey_credentials`, `magic_links`, `mfa_methods`.
+Tables protected by `ENABLE + FORCE ROW LEVEL SECURITY` (`TENANT_TABLES` in `08_enable_rls_policies.py` — 30 tables with `tenant_id`):
+`users`, `audit_logs`, `api_keys`, `files`, `feature_flag_overrides`, `stripe_settings`, `subscription_plans`, `products`, `pricing`, `user_subscriptions`, `billing_records`, `roles`, `user_roles`, `tenant_invitations`, `storage_settings`, `webhook_endpoints`, `webhook_deliveries`, `notifications`, `email_template_overrides`, `ai_chat_sessions`, `ai_chat_messages`, `ai_settings`, `ai_token_usage`, `token_blacklist`, `password_reset_tokens`, `email_verification_tokens`, `user_sso_connections`, `passkey_credentials`, `magic_links`, `mfa_methods`.
 
 Explicit `GLOBAL_TABLES` allowlist (10 non-RLS platform/user-scoped tables, verified by `scripts/checks/rls_completeness.py`):
 `tenants`, `tier`, `permissions`, `role_permissions`, `rate_limit`, `feature_flags`, `sso_settings`, `user_preferences` (user-scoped per FR-024), `rls_audit_log`, `webhook_events`.

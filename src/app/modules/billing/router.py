@@ -23,7 +23,9 @@ from src.app.modules.billing.schemas import (
     CheckoutSession,
     PortalResponse,
     PricingCreate,
+    PricingList,
     PricingRead,
+    PricingUpdate,
     ProductCreate,
     ProductList,
     ProductRead,
@@ -40,6 +42,7 @@ from src.app.modules.billing.schemas import (
     WebhookResponse,
 )
 from src.app.modules.billing.service import (
+    get_pricing_service,
     get_product_service,
     get_stripe_settings_service,
 )
@@ -293,6 +296,21 @@ async def update_product(
     return await service.update_product(product_id, data)
 
 
+@router.delete(
+    "/products/{product_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(requires_permission(Permission.MANAGE_PRODUCTS))],
+)
+async def delete_product(
+    product_id: int,
+    db: Annotated[AsyncSession, Depends(async_get_db)],
+) -> None:
+    """Deactivate a product (admin only)."""
+    service = get_product_service(db)
+    await service.deactivate_product(product_id)
+    return None
+
+
 @router.post(
     "/products/{product_id}/pricing",
     response_model=PricingRead,
@@ -307,6 +325,72 @@ async def add_product_pricing(
     """Add a pricing tier to a product (admin only)."""
     service = get_product_service(db)
     return await service.add_pricing(product_id, data)
+
+
+# =============================================================================
+# PRICING ENDPOINTS (P3.4.2: consolidated from legacy /prices compat router)
+# =============================================================================
+
+
+@router.get("/prices", response_model=PricingList)
+async def list_prices(
+    ctx: RequestContextDep,
+    pagination: Annotated[PaginationParams, Depends(get_pagination_params)],
+    product_id: Annotated[int | None, Query(description="Filter by product ID")] = None,
+    is_active: Annotated[bool | None, Query(description="Filter by active status")] = None,
+) -> Any:
+    """List pricing tiers for the current tenant (authenticated, paginated)."""
+    service = get_pricing_service(ctx.db)
+    result = await service.list_prices(
+        page=pagination.page,
+        limit=pagination.limit,
+        product_id=product_id,
+        is_active=is_active,
+        tenant_id=str(ctx.tenant_id),
+    )
+    data = result.get("data", [])
+    total = result.get("total_count", len(data))
+    return build_paginated_response(items=data, total=total, page=pagination.page, per_page=pagination.per_page)
+
+
+@router.get("/prices/{price_id}", response_model=PricingRead)
+async def get_price(
+    price_id: int,
+    ctx: RequestContextDep,
+) -> Any:
+    """Get a pricing tier by ID (authenticated, tenant-scoped)."""
+    service = get_pricing_service(ctx.db)
+    return await service.get_pricing(price_id)
+
+
+@router.patch(
+    "/prices/{price_id}",
+    response_model=PricingRead,
+    dependencies=[Depends(requires_permission(Permission.MANAGE_PRODUCTS))],
+)
+async def update_price(
+    price_id: int,
+    data: PricingUpdate,
+    db: Annotated[AsyncSession, Depends(async_get_db)],
+) -> Any:
+    """Update a pricing tier (admin only)."""
+    service = get_pricing_service(db)
+    return await service.update_pricing(price_id, data)
+
+
+@router.delete(
+    "/prices/{price_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(requires_permission(Permission.MANAGE_PRODUCTS))],
+)
+async def delete_price(
+    price_id: int,
+    db: Annotated[AsyncSession, Depends(async_get_db)],
+) -> None:
+    """Deactivate a pricing tier (admin only)."""
+    service = get_pricing_service(db)
+    await service.update_pricing(price_id, PricingUpdate(is_active=False))
+    return None
 
 
 # =============================================================================

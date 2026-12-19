@@ -19,7 +19,6 @@ from src.app.models import (  # noqa: F401
     FeatureFlagOverride,
     Notification,
     Permission,
-    Post,
     RateLimit,
     Role,
     RolePermission,

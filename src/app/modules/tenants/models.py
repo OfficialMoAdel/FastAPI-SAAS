@@ -1,9 +1,9 @@
 import uuid as uuid_pkg
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, String, text
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from uuid6 import uuid7
 
@@ -40,7 +40,6 @@ class Tenant(Base):
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     slug: Mapped[str] = mapped_column(String(50), unique=True, index=True, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    feature_flags: Mapped[dict] = mapped_column(JSONB, nullable=False, default_factory=dict, server_default="{}")
 
     # Storage quota counters (denormalized for O(1) quota checks)
     storage_usage_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
@@ -52,34 +51,6 @@ class Tenant(Base):
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), default=None, nullable=True, onupdate=lambda: datetime.now(UTC)
     )
-
-    def set_feature_flag(self, name: str, value: Any) -> None:
-        """Set or update a single feature flag value."""
-        from sqlalchemy.orm.attributes import flag_modified
-
-        if self.feature_flags is None:
-            self.feature_flags = {}
-        self.feature_flags[name] = value
-        flag_modified(self, "feature_flags")
-
-    def remove_feature_flag(self, name: str) -> bool:
-        """Remove a feature flag value if present. Returns True if removed."""
-        from sqlalchemy.orm.attributes import flag_modified
-
-        if self.feature_flags is not None and name in self.feature_flags:
-            del self.feature_flags[name]
-            flag_modified(self, "feature_flags")
-            return True
-        return False
-
-    def update_feature_flags(self, flags: dict[str, Any]) -> None:
-        """Bulk update feature flags."""
-        from sqlalchemy.orm.attributes import flag_modified
-
-        if self.feature_flags is None:
-            self.feature_flags = {}
-        self.feature_flags.update(flags)
-        flag_modified(self, "feature_flags")
 
     # Relationships
     # NOTE ON LAZY LOADING STRATEGY (P-M3):

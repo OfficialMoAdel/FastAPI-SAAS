@@ -259,10 +259,11 @@ import count_broad_excepts as counter  # noqa: E402
 #: (removing a half-written temp file before re-raising), offset by one
 #: removed ``except Exception`` in ``billing/webhook/idempotency.py``.
 #: Re-measured with scripts/count_broad_excepts.py.
-#: 390 -> 384. Lowered, deliberately and RE-MEASURED, after Phase 2 removed
-#: in-process AttackDetectionMiddleware, IPFilterMiddleware, and GZipFilterMiddleware.
+#: 384 -> 371. Lowered, deliberately and RE-MEASURED, after Phase 3 removed
+#: modules/posts/, modules/tasks/, billing/routers/, core/utils/cache/decorator.py,
+#: fixed-window fallback branches, and Tenant.feature_flags JSONB storage.
 #: Re-measured with scripts/count_broad_excepts.py.
-BROAD_EXCEPT_BASELINE = 384
+BROAD_EXCEPT_BASELINE = 371
 
 #: The files muse 22 triaged. BLE001 is enforced on each (the per-file-ignores
 #: in pyproject.toml no longer blanket-exempt them), so these are also the

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from src.app.middleware.tenant import _L1_TENANT_CACHE, _L1_TENANT_PARSED
+from src.app.core.tenancy.cache import _L1_TENANT_CACHE, _L1_TENANT_PARSED
 
 
 @pytest.fixture(autouse=True)
@@ -37,7 +37,7 @@ class TestL1CacheDirectAccess:
 
     def test_l1_cache_stores_negative_cache_separately(self):
         """D.6: negatives have their own cache, so they cannot evict tenants."""
-        from src.app.middleware.tenant import _L1_TENANT_NEGATIVE
+        from src.app.core.tenancy.cache import _L1_TENANT_NEGATIVE
 
         _L1_TENANT_NEGATIVE["nonexistent"] = True
 
@@ -51,14 +51,14 @@ class TestL1CacheDirectAccess:
 
     def test_l1_cache_has_maxsize(self):
         """Verify L1 cache respects maxsize limit."""
-        from src.app.middleware.tenant import _L1_TENANT_CACHE
+        from src.app.core.tenancy.cache import _L1_TENANT_CACHE
 
         # Should be configured with maxsize=1000
         assert _L1_TENANT_CACHE.maxsize == 1000
 
     def test_l1_cache_has_ttl(self):
         """Verify L1 cache has TTL configured."""
-        from src.app.middleware.tenant import _L1_TENANT_CACHE
+        from src.app.core.tenancy.cache import _L1_TENANT_CACHE
 
         # Should have TTL of 60 seconds
         assert _L1_TENANT_CACHE.ttl == 60.0
@@ -167,7 +167,8 @@ class TestParsedMemo:
     @pytest.mark.asyncio
     async def test_l1_repeat_hit_returns_same_object(self):
         """Second L1 hit for the same slug reuses the memoized TenantContext."""
-        from src.app.middleware.tenant import _L1_TENANT_PARSED, TenantMiddleware
+        from src.app.core.tenancy.cache import _L1_TENANT_PARSED
+        from src.app.middleware.tenant import TenantMiddleware
 
         _L1_TENANT_CACHE["memo-tenant"] = {
             "id": "00000000-0000-0000-0000-000000000003",
@@ -190,7 +191,8 @@ class TestParsedMemo:
     async def test_invalidate_drops_parsed(self):
         """invalidate_tenant_l1 drops the parsed entry alongside the dict."""
         from src.app.core.tenancy.cache import invalidate_tenant_l1
-        from src.app.middleware.tenant import _L1_TENANT_PARSED, TenantMiddleware
+        from src.app.core.tenancy.cache import _L1_TENANT_PARSED
+        from src.app.middleware.tenant import TenantMiddleware
 
         _L1_TENANT_CACHE["inv-tenant"] = {
             "id": "00000000-0000-0000-0000-000000000004",
@@ -229,7 +231,8 @@ class TestParsedMemo:
         parsed pop at the L2-fill site, the refill would return the TenantContext
         built from the expired dict instead of the fresh L2 payload.
         """
-        from src.app.middleware.tenant import _L1_TENANT_PARSED, TenantMiddleware
+        from src.app.core.tenancy.cache import _L1_TENANT_PARSED
+        from src.app.middleware.tenant import TenantMiddleware
 
         slug = "refill-tenant"
         _L1_TENANT_CACHE[slug] = {

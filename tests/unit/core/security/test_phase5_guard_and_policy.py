@@ -204,27 +204,11 @@ class TestF14RlsLogPolicy:
 
 
 class TestTheSweepIsInPlace:
-    def test_uses_gcra_is_memoized_but_still_honours_a_runtime_change(self) -> None:
-        """§6: no `.lower()` per call -- but the engine fence stays live.
-
-        A cache frozen at import would break the contract the tests in
-        `test_rate_policy.py` and `test_gcra_degradation_metric.py` pin: a
-        fixed-window operator must not be routed through the GCRA composite.
-        """
-        from src.app.core.config import settings
+    def test_uses_gcra_is_unconditionally_true(self) -> None:
+        """P3.1.2: GCRA is the sole rate-limiting engine (fixed-window retired)."""
         from src.app.core.security import rate_policy
 
-        rate_policy._GCRA_DECISION_CACHE.clear()
-        original = settings.rate_limit.RATE_LIMIT_ALGORITHM
-        try:
-            settings.rate_limit.RATE_LIMIT_ALGORITHM = "gcra"
-            assert rate_policy.uses_gcra() is True
-            assert rate_policy._GCRA_DECISION_CACHE["gcra"] is True
-            settings.rate_limit.RATE_LIMIT_ALGORITHM = "fixed_window"
-            assert rate_policy.uses_gcra() is False, "the fence must follow the setting"
-        finally:
-            settings.rate_limit.RATE_LIMIT_ALGORITHM = original
-            rate_policy._GCRA_DECISION_CACHE.clear()
+        assert rate_policy.uses_gcra() is True
 
     def test_math_and_build_tenant_key_are_module_level(self) -> None:
         source = (_REPO / "src/app/core/security/rate_policy.py").read_text(encoding="utf-8")

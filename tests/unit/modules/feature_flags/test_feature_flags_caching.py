@@ -33,22 +33,20 @@ async def test_is_enabled_cached():
 
 
 @pytest.mark.asyncio
-async def test_is_enabled_cache_miss_falls_back_to_tenant_jsonb():
+async def test_is_enabled_cache_miss_reads_registry_and_caches():
     tenant_id = uuid4()
     redis = AsyncMock()
     redis.get = AsyncMock(return_value=None)
-    redis.setex = AsyncMock()
+    redis.set = AsyncMock()
 
-    mock_tenant = MagicMock()
-    mock_tenant.feature_flags = {"test_flag": True}
+    mock_flag = MagicMock(id=7, default_value=True)
     db = AsyncMock()
-    db.get = AsyncMock(return_value=mock_tenant)
-
     service = _service(db)
 
     with (
         patch("src.app.core.redis_provider.get_redis", return_value=redis),
-        patch.object(FeatureFlagService, "get_flag_by_key_or_none", AsyncMock(return_value=None)),
+        patch.object(FeatureFlagService, "get_flag_by_key_or_none", AsyncMock(return_value=mock_flag)),
+        patch.object(FeatureFlagService, "get_override", AsyncMock(return_value=None)),
     ):
         result = await service.is_enabled(tenant_id, "test_flag")
 
@@ -62,19 +60,20 @@ async def test_update_tenant_flag_invalidates_cache():
     redis = AsyncMock()
     redis.delete = AsyncMock()
 
-    mock_tenant = MagicMock()
-    mock_tenant.feature_flags = {}
     db = AsyncMock()
-    db.get = AsyncMock(return_value=mock_tenant)
     db.commit = AsyncMock()
-    db.refresh = AsyncMock()
 
     service = _service(db)
 
-    with patch("src.app.core.redis_provider.get_redis", return_value=redis):
-        await service.update_tenant_flag(tenant_id, "new_flag", True)
+    with (
+        patch("src.app.core.redis_provider.get_redis", return_value=redis),
+        patch.object(service, "_upsert_tenant_override", AsyncMock()) as upsert_spy,
+    ):
+        updated = await service.update_tenant_flag(tenant_id, "new_flag", True)
 
-    assert mock_tenant.feature_flags == {"new_flag": True}
+    assert updated == {"new_flag": True}
+    upsert_spy.assert_awaited_once_with(tenant_id, "new_flag", True)
+    db.commit.assert_awaited_once()
     assert redis.delete.await_count >= 1
 
 

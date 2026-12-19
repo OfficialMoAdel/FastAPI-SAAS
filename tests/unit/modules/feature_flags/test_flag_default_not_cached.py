@@ -123,14 +123,21 @@ class TestIsEnabledDoesNotCacheTheCallersDefault:
         assert len(store) == 1, "a registry-sourced decision must still be cached"
 
     @pytest.mark.asyncio
-    async def test_a_tenant_jsonb_value_is_still_cached(self, svc, store: dict) -> None:
+    async def test_a_tenant_override_value_is_still_cached(self, svc, store: dict) -> None:
+        from src.app.modules.feature_flags.models import FeatureFlag, FeatureFlagOverride
+
+        flag = FeatureFlag(id=1, key="beta", default_value=False, description="d")
+        override = FeatureFlagOverride(
+            id=1, tenant_id=TENANT, feature_flag_id=1, custom_value={"value": True}, reason=None
+        )
+
         with (
-            patch.object(svc, "get_flag_by_key_or_none", new=AsyncMock(return_value=None)),
-            patch.object(svc.db, "get", new=AsyncMock(return_value=MagicMock(feature_flags={"beta": True}))),
+            patch.object(svc, "get_flag_by_key_or_none", new=AsyncMock(return_value=flag)),
+            patch.object(svc, "get_override", new=AsyncMock(return_value=override)),
         ):
             assert await svc.is_enabled(TENANT, "beta", default=False) is True
 
-        assert len(store) == 1, "a tenant JSONB decision must still be cached"
+        assert len(store) == 1, "a tenant override decision must still be cached"
 
     # -- the non-empty JSONB map that does NOT carry the flag -------------
 
@@ -172,12 +179,22 @@ class TestIsEnabledDoesNotCacheTheCallersDefault:
         assert store == {}, f"absent flag names minted cache keys: {store}"
 
     @pytest.mark.asyncio
-    async def test_a_jsonb_flag_present_is_still_the_decision(self, svc, store: dict) -> None:
-        """The guard must not disable caching for the flag that IS there."""
-        with _jsonb_world(svc, {"beta": False}):
+    async def test_a_false_override_is_still_cached_over_true_default(self, svc, store: dict) -> None:
+        """An explicit False override is a decision and must be cached."""
+        from src.app.modules.feature_flags.models import FeatureFlag, FeatureFlagOverride
+
+        flag = FeatureFlag(id=1, key="beta", default_value=True, description="d")
+        override = FeatureFlagOverride(
+            id=1, tenant_id=TENANT, feature_flag_id=1, custom_value={"value": False}, reason=None
+        )
+
+        with (
+            patch.object(svc, "get_flag_by_key_or_none", new=AsyncMock(return_value=flag)),
+            patch.object(svc, "get_override", new=AsyncMock(return_value=override)),
+        ):
             assert await svc.is_enabled(TENANT, "beta", default=True) is False
 
-        assert len(store) == 1, "a present JSONB flag must still be cached"
+        assert len(store) == 1, "a present override flag must still be cached"
 
 
 class TestGetFlagValueDoesNotCacheTheCallersDefault:

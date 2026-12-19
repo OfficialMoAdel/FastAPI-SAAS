@@ -1,9 +1,7 @@
-from typing import Annotated
-
 import bcrypt
 from crudadmin import CRUDAdmin
 from crudadmin.admin_interface.model_view import PasswordTransformer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from src.app.core.config import settings
 from src.app.core.security.password import _normalize_secret
@@ -12,8 +10,6 @@ from src.app.modules.billing.models import SubscriptionPlan
 from src.app.modules.billing.schemas import SubscriptionPlanCreate, SubscriptionPlanUpdate
 from src.app.modules.feature_flags.models import FeatureFlag
 from src.app.modules.feature_flags.schemas import FeatureFlagCreate, FeatureFlagUpdate
-from src.app.modules.posts.models import Post
-from src.app.modules.posts.schemas import PostUpdate
 from src.app.modules.tenants.models import Tenant
 from src.app.modules.tenants.schemas import TenantCreate, TenantUpdate
 from src.app.modules.tiers.models import Tier
@@ -38,20 +34,6 @@ def _sync_hash_password(password: str) -> str:
         bcrypt.gensalt(rounds=settings.crypt.BCRYPT_ROUNDS),
     )
     return hashed.decode()
-
-
-class PostCreateAdmin(BaseModel):
-    title: Annotated[str, Field(min_length=2, max_length=30, examples=["This is my post"])]
-    text: Annotated[str, Field(min_length=1, max_length=63206, examples=["This is the content of my post."])]
-    created_by_user_id: int
-    media_url: Annotated[
-        str | None,
-        Field(
-            pattern=r"^(https?|ftp)://[^\s/$.?#].[^\s]*$",
-            examples=["https://www.postimageurl.com"],
-            default=None,
-        ),
-    ]
 
 
 class _AuditLogReadOnlySchema(BaseModel):
@@ -86,13 +68,6 @@ def register_admin_views(admin: CRUDAdmin) -> None:
         model=Tier,
         create_schema=TierCreate,
         update_schema=TierUpdate,
-        allowed_actions={"view", "create", "update", "delete"},
-    )
-
-    admin.add_view(
-        model=Post,
-        create_schema=PostCreateAdmin,
-        update_schema=PostUpdate,
         allowed_actions={"view", "create", "update", "delete"},
     )
 

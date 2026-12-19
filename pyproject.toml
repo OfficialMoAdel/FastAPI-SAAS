@@ -248,9 +248,6 @@ max-complexity = 24
 # notifications
 "src.app.modules.notifications.router".msg = 'Deep module import: use the package root `src.app.modules.notifications` (its lazy __getattr__ facade) instead'
 "src.app.modules.notifications.service".msg = 'Deep module import: use the package root `src.app.modules.notifications` (its lazy __getattr__ facade) instead'
-# posts
-"src.app.modules.posts.router".msg = 'Deep module import: use the package root `src.app.modules.posts` (its lazy __getattr__ facade) instead'
-"src.app.modules.posts.service".msg = 'Deep module import: use the package root `src.app.modules.posts` (its lazy __getattr__ facade) instead'
 # rate_limits
 "src.app.modules.rate_limits.router".msg = 'Deep module import: use the package root `src.app.modules.rate_limits` (its lazy __getattr__ facade) instead'
 "src.app.modules.rate_limits.service".msg = 'Deep module import: use the package root `src.app.modules.rate_limits` (its lazy __getattr__ facade) instead'
@@ -271,11 +268,6 @@ max-complexity = 24
 # the multi-file router layer; same segment rule applies.
 "src.app.modules.auth.routers".msg = 'Deep module import: use the package root `src.app.modules.auth` (its lazy __getattr__ facade) instead'
 "src.app.modules.auth.services".msg = 'Deep module import: use the package root `src.app.modules.auth` (its lazy __getattr__ facade) instead'
-# billing.routers is billing's split router layer.
-"src.app.modules.billing.routers".msg = 'Deep module import: use the package root `src.app.modules.billing` (its lazy __getattr__ facade) instead'
-# tasks
-"src.app.modules.tasks.router".msg = 'Deep module import: use the package root `src.app.modules.tasks` (its lazy __getattr__ facade) instead'
-"src.app.modules.tasks.service".msg = 'Deep module import: use the package root `src.app.modules.tasks` (its lazy __getattr__ facade) instead'
 # tenants
 "src.app.modules.tenants.router".msg = 'Deep module import: use the package root `src.app.modules.tenants` (its lazy __getattr__ facade) instead'
 "src.app.modules.tenants.service".msg = 'Deep module import: use the package root `src.app.modules.tenants` (its lazy __getattr__ facade) instead'

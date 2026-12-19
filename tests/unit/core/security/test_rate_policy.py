@@ -219,49 +219,39 @@ def test_build_verdict_marks_degradation():
 
 
 @pytest.mark.asyncio
-async def test_consume_degrades_to_fixed_window_when_gcra_raises():
-    """GCRA failure falls through to fixed window AND reports it."""
+async def test_consume_degrades_cleanly_when_gcra_raises():
+    """P3.1.2: GCRA failure degrades cleanly (respecting RATE_LIMIT_FAIL_OPEN) without fixed-window fallback."""
     gcra = MagicMock()
     gcra.check_rate_limit = AsyncMock(side_effect=RuntimeError("redis down"))
 
     with (
-        patch("src.app.core.config.settings.rate_limit.RATE_LIMIT_ALGORITHM", "gcra"),
+        patch("src.app.core.config.settings.rate_limit.RATE_LIMIT_FAIL_OPEN", True),
         patch(
             "src.app.core.utils.gcra_rate_limit.get_gcra_rate_limiter",
             return_value=gcra,
         ),
-        patch(
-            "src.app.core.security.rate_policy.default_rate_limiter.check_rate_limit",
-            new=AsyncMock(return_value=(False, 3)),
-        ),
     ):
-        is_limited, remaining, _retry_after, degraded = await consume(
-            "k", 10, 60
-        )
+        is_limited, remaining, _retry_after, degraded = await consume("k", 10, 60)
 
-    assert (is_limited, remaining) == (False, 7)
+    assert (is_limited, remaining) == (False, 10)
     assert degraded is True
 
 
 @pytest.mark.asyncio
 async def test_security_budget_reports_degradation():
-    """The budget seam surfaces the same degradation the path does."""
+    """The budget seam surfaces the same degradation the path does (fail-closed for AUTH)."""
     gcra = MagicMock()
     gcra.check_rate_limit = AsyncMock(side_effect=RuntimeError("redis down"))
 
     with (
-        patch("src.app.core.config.settings.rate_limit.RATE_LIMIT_ALGORITHM", "gcra"),
         patch(
             "src.app.core.utils.gcra_rate_limit.get_gcra_rate_limiter",
             return_value=gcra,
         ),
-        patch(
-            "src.app.core.security.rate_policy.default_rate_limiter.check_rate_limit",
-            new=AsyncMock(return_value=(False, 0)),
-        ),
     ):
         verdict = await probe(SecurityAction.AUTH, Identity(ip="1.2.3.4"))
 
+    assert verdict.is_limited is True
     assert verdict.headers["X-RateLimit-Algorithm"] == "fixed-window (degraded)"
 
 
@@ -269,7 +259,7 @@ async def test_security_budget_reports_degradation():
 async def _admit_with_engine(
     algorithm: str, composite: AsyncMock, ban_info: AsyncMock, consume_mock: AsyncMock
 ) -> None:
-    """Drive one authenticated admission with a given configured engine."""
+    """Drive one authenticated admission."""
     request = Request(
         {"type": "http", "method": "GET", "path": "/api/v1/items", "headers": [], "client": ("1.2.3.4", 1234)}
     )
@@ -294,28 +284,9 @@ async def _admit_with_engine(
 
 @pytest.mark.asyncio
 async def test_gcra_keeps_the_merged_composite():
-    """Default engine: the 1-RTT composite path is preserved."""
+    """P3.1.2: GCRA is the sole engine — authenticated admission always uses the 1-RTT composite."""
     composite = AsyncMock(
         return_value=(False, 10, 60, "k", BanInfo(is_banned=False), (False, 9, 0, False))
     )
     await _admit_with_engine("gcra", composite, AsyncMock(), AsyncMock(return_value=(False, 9, 0, False)))
     composite.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_fixed_window_bypasses_the_gcra_composite():
-    """The composite hard-codes GCRA arithmetic, so a fixed-window operator
-    must not be routed through it — otherwise the setting is silently
-    ignored on the authenticated hot path."""
-    composite = AsyncMock(
-        return_value=(False, 10, 60, "k", BanInfo(is_banned=False), (False, 9, 0, False))
-    )
-    consume_mock = AsyncMock(return_value=(False, 9, 0, False))
-    await _admit_with_engine(
-        "fixed_window",
-        composite,
-        AsyncMock(return_value=BanInfo(is_banned=False)),
-        consume_mock,
-    )
-    composite.assert_not_awaited()
-    consume_mock.assert_awaited_once()

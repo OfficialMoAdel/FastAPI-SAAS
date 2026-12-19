@@ -22,7 +22,6 @@ depends_on: str | Sequence[str] | None = None
 
 # Tables that have tenant_id and require RLS
 TENANT_TABLES = [
-    "post",
     "audit_logs",
     "api_keys",
     "files",

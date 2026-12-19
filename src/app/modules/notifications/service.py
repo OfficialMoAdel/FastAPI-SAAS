@@ -135,25 +135,11 @@ _COMPILED_TEMPLATE_CACHE: dict[str, Template] = {}
 
 
 def _refusal_wait(retry_after: int, period: int) -> int:
-    """Seconds to wait after a refusal: the engine's answer, or the window reset.
+    """Seconds to wait after a GCRA rate-limit refusal (P3.1.2).
 
-    ``core.security.rate_policy.consume`` already returns the precise wait for
-    the window that refused (third element), derived from the window the engine
-    is actually running. That value is preferred.
-
-    The fallback covers the engines that report ``0``: the fixed-window
-    implementation in ``core/utils/rate_limit.py`` returns ``0`` and leaves the
-    remainder to the caller, which is what ``window_reset_seconds`` exists for.
-    Passing the FULL period instead (as the webhook sibling does) overstates a
-    refusal by up to ``period - 1`` seconds, so it is deliberately not used
-    here.
-
-    Args:
-        retry_after: The engine's retry hint; ``0`` when it did not supply one.
-        period: The refusing window's length in seconds.
-
-    Returns:
-        A positive number of seconds to wait.
+    GCRA always supplies a positive ``retry_after`` on limited verdicts;
+    ``window_reset_seconds(period)`` remains only as a defensive floor if a
+    degraded or stubbed limiter returns 0.
     """
     if retry_after > 0:
         return int(retry_after)

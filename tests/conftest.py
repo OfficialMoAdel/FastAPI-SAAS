@@ -1800,7 +1800,7 @@ def mock_redis(request):
     from src.app.core.utils.ip_utils import _is_ip_in_trusted_networks, _is_trusted_proxy_cached
 
     # Clear L1 caches before test to ensure isolation
-    from src.app.middleware.tenant import _L1_TENANT_CACHE, _L1_TENANT_NEGATIVE, _L1_TENANT_PARSED
+    from src.app.core.tenancy.cache import _L1_TENANT_CACHE, _L1_TENANT_NEGATIVE, _L1_TENANT_PARSED
     from src.app.modules.rbac.service import _L1_RBAC_CACHE
 
     _L1_TENANT_CACHE.clear()
@@ -1920,7 +1920,7 @@ async def init_real_redis_async(request):
         await cache.client.flushdb()
 
         # Clear L1 caches (in-memory caches that persist across tests)
-        from src.app.middleware.tenant import _L1_TENANT_CACHE, _L1_TENANT_NEGATIVE, _L1_TENANT_PARSED
+        from src.app.core.tenancy.cache import _L1_TENANT_CACHE, _L1_TENANT_NEGATIVE, _L1_TENANT_PARSED
         from src.app.modules.rbac.service import _L1_RBAC_CACHE
 
         _L1_TENANT_CACHE.clear()
@@ -1991,7 +1991,7 @@ async def cleanup_real_redis(request):
 
     # SETUP: Clear L1 caches BEFORE test (in-memory caches that persist across tests)
     try:
-        from src.app.middleware.tenant import _L1_TENANT_CACHE, _L1_TENANT_NEGATIVE, _L1_TENANT_PARSED
+        from src.app.core.tenancy.cache import _L1_TENANT_CACHE, _L1_TENANT_NEGATIVE, _L1_TENANT_PARSED
 
         _L1_TENANT_CACHE.clear()
         _L1_TENANT_NEGATIVE.clear()

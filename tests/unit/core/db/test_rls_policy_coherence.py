@@ -103,7 +103,7 @@ class TestPolicyListIsCoherent:
         `TENANT_TABLES` fails here instead of silently dropping protection.
         """
         protected = set(migration.TENANT_TABLES)
-        for table in ("post", "files", "api_keys", "audit_logs", "roles", "tenant_invitations"):
+        for table in ("files", "api_keys", "audit_logs", "roles", "tenant_invitations"):
             assert table in protected, f"{table} is not covered by an RLS policy"
 
     def test_every_orm_table_is_classified_as_tenant_or_global(self, migration, metadata) -> None:

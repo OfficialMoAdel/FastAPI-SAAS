@@ -172,16 +172,15 @@ async def test_get_tenant_flags_cache_hit(mock_redis, service, mock_db):
 @patch("src.app.core.utils.cache.client")
 async def test_get_tenant_flags_db_fallback(mock_redis, service, mock_db):
     mock_redis.get = AsyncMock(return_value=None)
+    mock_redis.set = AsyncMock()
     t_id = uuid4()
 
-    mock_tenant = make_mock_tenant(t_id, {"db_flag": False})
+    scoped_result = MagicMock()
+    scoped_result.all.return_value = [("db_flag", {"value": False})]
 
-    # Needs patch for Tenant model in get, or just direct mock
-    mock_db.get = AsyncMock(return_value=mock_tenant)
-    # P2: the service writes through the cache_client adapter now.
-    mock_redis.set = AsyncMock()
+    with patch("src.app.modules.feature_flags.service.execute_scoped", AsyncMock(return_value=scoped_result)):
+        result = await service.get_tenant_flags(t_id)
 
-    result = await service.get_tenant_flags(t_id)
     assert result == {"db_flag": False}
     mock_redis.set.assert_awaited_once()
 
@@ -235,19 +234,15 @@ async def test_is_enabled_uses_flag_default(mock_redis, service, mock_db):
 
 @pytest.mark.asyncio
 @patch("src.app.core.utils.cache.client")
-async def test_is_enabled_uses_tenant(mock_redis, service, mock_db):
+async def test_is_enabled_unregistered_returns_caller_default(mock_redis, service, mock_db):
+    """P3.2.3: Without legacy JSONB, unregistered flags return the caller default."""
     mock_redis.get = AsyncMock(return_value=None)
     t_id = uuid4()
 
-    mock_tenant = make_mock_tenant(t_id, {"test_flag": True})
-    mock_db.get = AsyncMock(return_value=mock_tenant)
+    with patch.object(service, "get_flag_by_key_or_none", new_callable=AsyncMock, return_value=None):
+        assert await service.is_enabled(t_id, "test_flag", default=False) is False
+        assert await service.is_enabled(t_id, "test_flag", default=True) is True
 
-    with patch.object(service, "get_flag_by_key_or_none", new_callable=AsyncMock) as mock_get_flag:
-        mock_get_flag.return_value = None
-        mock_redis.setex = AsyncMock()
-
-        result = await service.is_enabled(t_id, "test_flag")
-        assert result is True
 
 @pytest.mark.asyncio
 async def test_get_flag_value_returns_typed_override(service):
@@ -266,83 +261,94 @@ async def test_get_flag_value_returns_typed_override(service):
 
 
 @pytest.mark.asyncio
-async def test_get_flag_value_falls_back_to_tenant_jsonb(service):
-    """R6-1: unregistered flags resolve from tenant JSONB, then default."""
+async def test_get_flag_value_unregistered_returns_default(service):
+    """P3.2.3: unregistered flags fall through directly to caller default."""
     t_id = uuid4()
-    mock_tenant = make_mock_tenant(t_id, {"page_size": 50})
-    service.db.get = AsyncMock(return_value=mock_tenant)
 
-    with patch.object(service, "get_flag_by_key_or_none", new_callable=AsyncMock) as mock_get_flag:
-        mock_get_flag.return_value = None
-        with patch("src.app.core.redis_provider.get_redis", return_value=None):
-            assert await service.get_flag_value(t_id, "page_size") == 50
-            assert await service.get_flag_value(t_id, "missing", default="fallback") == "fallback"
+    with (
+        patch.object(service, "get_flag_by_key_or_none", new_callable=AsyncMock, return_value=None),
+        patch("src.app.core.redis_provider.get_redis", return_value=None),
+    ):
+        assert await service.get_flag_value(t_id, "page_size") is None
+        assert await service.get_flag_value(t_id, "missing", default="fallback") == "fallback"
 
 
 @pytest.mark.asyncio
-@patch("src.app.modules.feature_flags.service.flag_modified")
 @patch("src.app.core.utils.cache.client")
-async def test_update_tenant_flag(mock_redis, mock_flag_mod, service, mock_db):
+async def test_update_tenant_flag(mock_redis, service, mock_db):
     t_id = uuid4()
-    mock_tenant = make_mock_tenant(t_id, {})
-    mock_db.get = AsyncMock(return_value=mock_tenant)
     mock_db.commit = AsyncMock()
-    mock_db.refresh = AsyncMock()
     mock_redis.delete = AsyncMock()
 
-    result = await service.update_tenant_flag(t_id, "test_flag", True)
-    assert result.feature_flags["test_flag"] is True
+    with patch.object(service, "_upsert_tenant_override", AsyncMock()) as upsert_spy:
+        result = await service.update_tenant_flag(t_id, "test_flag", True)
+
+    assert result == {"test_flag": True}
+    upsert_spy.assert_awaited_once_with(t_id, "test_flag", True)
     mock_db.commit.assert_awaited_once()
-    mock_flag_mod.assert_called_once()
+    mock_redis.delete.assert_awaited()
 
 
 @pytest.mark.asyncio
-async def test_update_tenant_flag_not_found(service, mock_db):
-    mock_db.get = AsyncMock(return_value=None)
+async def test_delete_tenant_flag_missing_registry_raises(service, mock_db):
+    missing = MagicMock()
+    missing.scalar_one_or_none.return_value = None
+    mock_db.execute = AsyncMock(return_value=missing)
     with pytest.raises(ModelNotFoundError):
-        await service.update_tenant_flag(uuid4(), "test_flag", True)
+        await service.delete_tenant_flag(uuid4(), "test_flag")
 
 
 @pytest.mark.asyncio
-@patch("src.app.modules.feature_flags.service.flag_modified")
 @patch("src.app.core.utils.cache.client")
-async def test_delete_tenant_flag(mock_redis, mock_flag_mod, service, mock_db):
+async def test_delete_tenant_flag(mock_redis, service, mock_db):
     t_id = uuid4()
-    mock_tenant = make_mock_tenant(t_id, {"test_flag": True})
-    mock_db.get = AsyncMock(return_value=mock_tenant)
+    flag_res = MagicMock()
+    flag_res.scalar_one_or_none.return_value = 9
+    mock_db.execute = AsyncMock(return_value=flag_res)
+    mock_override = MagicMock()
+    scoped_res = MagicMock()
+    scoped_res.scalar_one_or_none.return_value = mock_override
+    mock_db.delete = AsyncMock()
     mock_db.commit = AsyncMock()
-    mock_db.refresh = AsyncMock()
     mock_redis.delete = AsyncMock()
 
-    result = await service.delete_tenant_flag(t_id, "test_flag")
-    assert "test_flag" not in result.feature_flags
+    with patch("src.app.modules.feature_flags.service.execute_scoped", AsyncMock(return_value=scoped_res)):
+        await service.delete_tenant_flag(t_id, "test_flag")
+
+    mock_db.delete.assert_awaited_once_with(mock_override)
     mock_db.commit.assert_awaited_once()
+    mock_redis.delete.assert_awaited()
 
 
 @pytest.mark.asyncio
 async def test_delete_tenant_flag_not_found(service, mock_db):
     t_id = uuid4()
-    mock_tenant = make_mock_tenant(t_id, {})
-    mock_db.get = AsyncMock(return_value=mock_tenant)
-    with pytest.raises(ModelNotFoundError):
+    flag_res = MagicMock()
+    flag_res.scalar_one_or_none.return_value = 9
+    mock_db.execute = AsyncMock(return_value=flag_res)
+    scoped_res = MagicMock()
+    scoped_res.scalar_one_or_none.return_value = None
+    with (
+        patch("src.app.modules.feature_flags.service.execute_scoped", AsyncMock(return_value=scoped_res)),
+        pytest.raises(ModelNotFoundError),
+    ):
         await service.delete_tenant_flag(t_id, "test_flag")
 
 
 @pytest.mark.asyncio
-@patch("src.app.modules.feature_flags.service.flag_modified")
 @patch("src.app.core.utils.cache.client")
-async def test_bulk_update_tenant_flags(mock_redis, mock_flag_mod, service, mock_db):
+async def test_bulk_update_tenant_flags(mock_redis, service, mock_db):
     t_id = uuid4()
-    mock_tenant = make_mock_tenant(t_id, {"old": True})
-    mock_db.get = AsyncMock(return_value=mock_tenant)
     mock_db.commit = AsyncMock()
-    mock_db.refresh = AsyncMock()
     mock_redis.delete = AsyncMock()
 
-    result = await service.bulk_update_tenant_flags(t_id, {"new": False, "old": False})
-    assert result.feature_flags["new"] is False
-    assert result.feature_flags["old"] is False
+    with patch.object(service, "_upsert_tenant_override", AsyncMock()) as upsert_spy:
+        result = await service.bulk_update_tenant_flags(t_id, {"new": False, "old": False})
+
+    assert result == {"new": False, "old": False}
+    assert upsert_spy.await_count == 2
     mock_db.commit.assert_awaited_once()
+    mock_redis.delete.assert_awaited()
 
 
 @pytest.mark.asyncio

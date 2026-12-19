@@ -21,14 +21,12 @@ from src.app.core.config import settings
 from src.app.modules.security.router import (
     add_ip_to_blacklist,
     add_ip_to_whitelist,
-    delete_passkey,
     get_auto_ban_config,
     get_ip_filter_config,
     get_ip_lists,
     get_ip_violation_stats,
     get_violation_statistics,
     list_banned_ips,
-    list_passkeys,
     manually_ban_ip,
     remove_ip_from_blacklist,
     remove_ip_from_whitelist,
@@ -314,30 +312,3 @@ async def test_get_ip_violation_stats_none() -> None:
         mock_get.return_value = None
         response = await get_ip_violation_stats("1.2.3.4", _admin(), SecurityService())  # type: ignore[arg-type]
         assert response.violations == 0
-
-
-@pytest.mark.asyncio
-async def test_passkey_routes_delegate_to_the_service() -> None:
-    """The router delegates; the service owns the passkey read."""
-    from src.app.core.pagination import PaginationParams
-
-    mock_db = AsyncMock()
-    mock_ctx = type("Ctx", (), {"db": mock_db, "user_id": 1, "user": {"id": 1}})()
-    pagination = PaginationParams(page=1, per_page=20)
-
-    service = SecurityService()
-    service.passkey_service = MagicMock()
-    service.passkey_service.list_credentials_page = AsyncMock(
-        return_value={"data": [], "total_count": 0}
-    )
-    service.passkey_service.delete_credential = AsyncMock()
-
-    res = await list_passkeys(mock_ctx, service, pagination)  # type: ignore[arg-type]
-    assert res.items == []
-    assert res.total == 0
-    service.passkey_service.list_credentials_page.assert_awaited_once_with(
-        db=mock_db, user_id=1, offset=0, limit=20
-    )
-
-    await delete_passkey(123, mock_ctx, service)
-    service.passkey_service.delete_credential.assert_awaited_once_with(db=mock_db, user_id=1, credential_id=123)

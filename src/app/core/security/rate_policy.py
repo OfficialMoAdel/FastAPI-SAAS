@@ -16,7 +16,6 @@ from src.app.core.middleware_state import get_client_ip_state
 from src.app.core.security.policies import require_rate_policy_fetcher
 from src.app.core.security.rate_limit_cache import get_tier_policy_limits
 from src.app.core.utils.ip_utils import get_client_ip
-from src.app.core.utils.rate_limit import rate_limiter as default_rate_limiter
 
 logger = get_logger(__name__)
 
@@ -111,34 +110,17 @@ def window_reset_seconds(period: int | None) -> int:
     return period - (int(time.time()) % period)
 
 
-#: Engine decision cache, keyed on the CONFIGURED VALUE (§6).
-#:
-#: Not frozen at import: `RATE_LIMIT_ALGORITHM` is read at call time because
-#: the engine fence is a live contract -- tests flip it to prove a
-#: fixed-window operator is not routed through the GCRA composite, and an
-#: operator-facing knob that silently required a restart would be a trap.
-#: Keying the cache on the value keeps the per-call cost at one dict lookup
-#: (no `.lower()` allocation) while preserving that behaviour.
-_GCRA_DECISION_CACHE: dict[str, bool] = {}
-
-
 def uses_gcra() -> bool:
-    """Whether the operator configured the GCRA engine.
+    """P3.1.2: GCRA is the sole rate-limiting engine (fixed-window retired)."""
+    return True
 
-    The ONE place that answers "which engine". The merged ban/blacklist Lua
-    composites hard-code GCRA arithmetic (that is what buys their single
-    round-trip), so callers must consult this before taking a composite path
-    — otherwise ``RATE_LIMIT_ALGORITHM=fixed_window`` silently gets GCRA on
-    the authenticated hot path and fixed window everywhere else.
-    """
-    # §6: the `.lower()` on a constant string was per-call waste. Memoized on
-    # the value, so a runtime change is still honoured (see the cache note).
-    algorithm = settings.rate_limit.RATE_LIMIT_ALGORITHM
-    decision = _GCRA_DECISION_CACHE.get(algorithm)
-    if decision is None:
-        decision = algorithm.lower() == "gcra"
-        _GCRA_DECISION_CACHE[algorithm] = decision
-    return decision
+
+def _gcra_fallback_verdict(limit: int, *, fail_closed: bool) -> tuple[bool, int, int, bool]:
+    """Return a degraded fail-open/fail-closed verdict when GCRA cannot execute."""
+    fail_open = settings.rate_limit.RATE_LIMIT_FAIL_OPEN and not fail_closed
+    if fail_open:
+        return False, limit, 0, True
+    return True, 0, 0, True
 
 
 async def consume(
@@ -149,20 +131,7 @@ async def consume(
     fail_closed: bool = False,
     limiter: Any = None,
 ) -> tuple[bool, int, int, bool]:
-    """Consume one token from a rate-limit bucket.
-
-    The ONE place that chooses an engine, and the ONE place a GCRA failure can
-    degrade to the fixed-window engine. Every rate-limit consumer in the app
-    crosses this seam, so algorithm policy cannot leak to call sites.
-
-    Args:
-        key: Bucket key.
-        limit: Configured limit.
-        period: Window in seconds.
-        fail_closed: Override the operator fail-open default (brute-force
-            budgets pass True so a Redis outage maps to limited).
-        limiter: Injected engine. The test seam — an injected engine replaces
-            dispatch entirely and must expose ``check_rate_limit_algorithm``.
+    """Consume one token from a rate-limit bucket using the sole GCRA engine (P3.1.2).
 
     Returns:
         ``(is_limited, remaining, retry_after, degraded)``.
@@ -173,53 +142,26 @@ async def consume(
         )
         return is_limited, remaining, retry_after, False
 
-    degraded = False
-    if uses_gcra():
-        from src.app.core.utils.gcra_rate_limit import get_gcra_rate_limiter
+    from src.app.core.utils.gcra_rate_limit import get_gcra_rate_limiter
 
-        gcra = get_gcra_rate_limiter()
-        if gcra is None:
-            # GCRA is the CONFIGURED engine but the limiter was never
-            # initialised — Redis was absent at boot, so
-            # `init_gcra_rate_limiter` never ran (composition.py). The
-            # fixed window below will enforce the limit instead: the same
-            # degradation as a failed GCRA call, including the 2x boundary
-            # burst GCRA exists to remove. Counted and reported, not silent.
-            from src.app.core.monitoring.r1_unified_metrics import record_fail_open
+    gcra = get_gcra_rate_limiter()
+    if gcra is None:
+        from src.app.core.monitoring.r1_unified_metrics import record_fail_open
 
-            record_fail_open("rate_limit:gcra_uninitialized")
-            logger.error("gcra_limiter_uninitialized_degrading_to_fixed_window", key=key)
-            degraded = True
-        else:
-            try:
-                result = await gcra.check_rate_limit(key, limit, period, fail_closed=fail_closed)
-                # R6 FIX: round UP so sub-second retry windows are not
-                # truncated to 0 (0 triggered the fixed-window formula
-                # upstream, reporting e.g. 400ms as a full period).
-                # §6: `math` is imported at module scope (a function-local
-                # import re-hits sys.modules on every call).
-                retry_after = int(math.ceil(result.retry_after)) if result.is_limited else 0
-                return result.is_limited, result.remaining, retry_after, False
-            except Exception as exc:
-                # A silent swap to a different algorithm is worse than the
-                # outage it hides: log at error level, mark the verdict so the
-                # degradation is visible in the response, and COUNT it. The
-                # fixed-window path below already calls record_fail_open on
-                # its own failure (core/utils/rate_limit.py:75,79); without a
-                # counter here, operators saw nothing while every auth/MFA
-                # budget silently changed engine.
-                from src.app.core.monitoring.r1_unified_metrics import record_fail_open
+        record_fail_open("rate_limit:gcra_uninitialized")
+        logger.error("gcra_limiter_uninitialized", key=key)
+        return _gcra_fallback_verdict(limit, fail_closed=fail_closed)
 
-                record_fail_open("rate_limit:gcra_degraded")
-                logger.error(
-                    "gcra_check_failed_degrading_to_fixed_window",
-                    key=key,
-                    error=str(exc),
-                )
-                degraded = True
+    try:
+        result = await gcra.check_rate_limit(key, limit, period, fail_closed=fail_closed)
+        retry_after = int(math.ceil(result.retry_after)) if result.is_limited else 0
+        return result.is_limited, result.remaining, retry_after, False
+    except Exception as exc:
+        from src.app.core.monitoring.r1_unified_metrics import record_fail_open
 
-    is_limited, current_count = await default_rate_limiter.check_rate_limit(key, limit, period, fail_closed=fail_closed)
-    return is_limited, max(0, limit - current_count), 0, degraded
+        record_fail_open("rate_limit:gcra_degraded")
+        logger.error("gcra_check_failed", key=key, error=str(exc))
+        return _gcra_fallback_verdict(limit, fail_closed=fail_closed)
 
 
 async def resolve_rate_limits(

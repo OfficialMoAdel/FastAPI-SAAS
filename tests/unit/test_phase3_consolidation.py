@@ -34,6 +34,7 @@ class TestP31CanonicalRateLimitPackage:
             "RequestAdmissionService",
         ):
             assert hasattr(core_rate_limit, name), f"core.rate_limit missing {name}"
+        assert core_rate_limit.uses_gcra() is True
 
 
 class TestP32CanonicalCachePackage:
@@ -44,6 +45,8 @@ class TestP32CanonicalCachePackage:
         assert hasattr(core_cache, "cache_client")
         assert hasattr(core_cache, "async_get_redis")
         assert hasattr(core_cache, "read_through")
+        assert not (REPO_ROOT / "src" / "app" / "core" / "utils" / "cache" / "decorator.py").exists()
+        assert "feature_flags" not in Tenant.__table__.c
 
 
 class TestP33SchemaParityAndRlsHygiene:
@@ -94,3 +97,17 @@ class TestP34DeadCodeAndAdminViews:
         gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
         for pattern in (".grimp_cache/", ".import_linter_cache/", "src/graphify-out/", "src/.coverage"):
             assert pattern in gitignore, f"{pattern} must be ignored in .gitignore"
+
+    def test_boilerplate_and_compat_shims_removed_and_billing_crud_consolidated(self) -> None:
+        from src.app.modules.billing.router import router as billing_router
+
+        assert not (REPO_ROOT / "src" / "app" / "modules" / "posts").exists()
+        assert not (REPO_ROOT / "src" / "app" / "modules" / "tasks").exists()
+        assert not (REPO_ROOT / "src" / "app" / "modules" / "billing" / "routers").exists()
+
+        routes = {(method, r.path) for r in billing_router.routes for method in getattr(r, "methods", set())}
+        assert ("DELETE", "/billing/products/{product_id}") in routes
+        assert ("GET", "/billing/prices") in routes
+        assert ("GET", "/billing/prices/{price_id}") in routes
+        assert ("PATCH", "/billing/prices/{price_id}") in routes
+        assert ("DELETE", "/billing/prices/{price_id}") in routes

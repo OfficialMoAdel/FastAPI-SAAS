@@ -67,8 +67,7 @@ class DefaultRateLimitSettings(BaseSettings):
     # If True, allow requests when Redis is unavailable (fail-open)
     # If False, block requests when Redis is unavailable (fail-closed, more secure)
     RATE_LIMIT_FAIL_OPEN: bool = False
-    # Rate limiting algorithm: "fixed_window" or "gcra"
-    # GCRA provides smoother limiting without boundary burst issues
+    # P3.1.2: GCRA is the sole rate-limiting engine (fixed_window retired).
     RATE_LIMIT_ALGORITHM: str = "gcra"
     # INFO-R11 FIX: previously a phantom knob (read via getattr default 3600
     # but defined nowhere). Declared so operators can tune the Redis TTL for

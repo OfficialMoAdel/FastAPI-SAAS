@@ -30,7 +30,6 @@ from src.app.core.security.rate_policy import (
     build_verdict,
     consume,
     resolve_rate_limits,
-    uses_gcra,
 )
 from src.app.core.utils.ip_utils import get_client_ip
 from src.app.core.utils.path_utils import sanitize_path
@@ -150,11 +149,8 @@ class RequestAdmissionService:
         # resolved API-key identity populates it, and gating on it would
         # re-enable auto-ban for everyone behind a shared NAT.
         api_key_metered = bool(ctx.api_key) and ctx.token is None
-        # The merged composite hard-codes GCRA arithmetic — that is what buys
-        # its single round-trip. Taking it while the operator configured the
-        # fixed-window engine would silently serve GCRA here and fixed window
-        # everywhere else, so the algorithm gets the last word.
-        if settings.security.AUTO_BAN_ENABLED and uses_gcra() and ctx.user_id and ctx.token:
+        # P3.1.2: GCRA is the sole rate-limiting engine (fixed-window retired).
+        if settings.security.AUTO_BAN_ENABLED and ctx.user_id and ctx.token:
             downgraded_to_anonymous = False
             # F-10: set only by the branch that folds the anonymous aggregate
             # ceiling into its composite call; ``None`` means "the ceiling, if
@@ -193,17 +189,10 @@ class RequestAdmissionService:
             limit, period, key, downgraded_to_anonymous = await self._resolve_legacy_config(request, ctx)
             aggregate = None
 
-            if settings.security.AUTO_BAN_ENABLED and uses_gcra():
+            if settings.security.AUTO_BAN_ENABLED:
                 # F-10: the anonymous per-IP aggregate ceiling rides in the SAME
                 # round-trip when this request will be metered as anonymous, so
-                # an anonymous caller makes 1 RTT instead of 2. It is offered
-                # only when the ceiling is enabled; the script consumes it only
-                # if the per-path leg allowed (ADR-0015's invariant).
-                #
-                # `downgraded_to_anonymous` is part of the test because the
-                # `ctx.user_id` rebind happens AFTER this call: a revoked token
-                # is re-keyed into the anonymous bucket by the resolver, so it
-                # is anonymous traffic even while ctx still carries the `sub`.
+                # an anonymous caller makes 1 RTT instead of 2.
                 aggregate_limit, aggregate_period = settings.rate_limit.ANONYMOUS_IP_AGGREGATE_LIMIT
                 fold_aggregate = (
                     (not ctx.user_id or downgraded_to_anonymous)
@@ -224,13 +213,6 @@ class RequestAdmissionService:
                 if ban_info.is_banned:
                     return AdmissionOutcome("reject_banned", client_ip, ban_info=ban_info)
             else:
-                # Non-GCRA operators pay one extra round-trip here: the ban
-                # check and the counter run separately so the counter uses the
-                # engine they actually configured.
-                if settings.security.AUTO_BAN_ENABLED:
-                    ban_info = await get_ban_info(client_ip)
-                    if ban_info.is_banned:
-                        return AdmissionOutcome("reject_banned", client_ip, ban_info=ban_info)
                 is_limited, remaining, retry_after, degraded = await consume(key, limit, period)
 
         # S-17: a revoked token is anonymous from here on. Clear the pre-

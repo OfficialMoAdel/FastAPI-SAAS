@@ -136,8 +136,8 @@ class TestIgnoreListIsDisciplined:
     def test_ignore_count_is_pinned(self) -> None:
         """A silently grown list is the failure this file exists to prevent."""
         entries = _ignore_entries()
-        assert len(entries) == 31, (
-            f"ignore list has {len(entries)} entries, expected 31. If a router "
+        assert len(entries) == 23, (
+            f"ignore list has {len(entries)} entries, expected 23. If a router "
             "grew, confirm it is still a router and update this pin deliberately."
         )
 

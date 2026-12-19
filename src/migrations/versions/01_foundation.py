@@ -4,14 +4,13 @@ Revision ID: 01_foundation
 Revises: None
 Create Date: 2026-01-30
 
-Tables: tenants, tier, user, post
+Tables: tenants, tier, users
 """
 
 from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
-from sqlalchemy.dialects import postgresql
 
 revision: str = "01_foundation"
 down_revision: str | None = None
@@ -27,7 +26,6 @@ def upgrade() -> None:
         sa.Column("name", sa.String(length=255), nullable=False),
         sa.Column("slug", sa.String(length=100), nullable=False),
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("true")),
-        sa.Column("feature_flags", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.Column("storage_usage_bytes", sa.BigInteger(), nullable=False, server_default=sa.text("0")),
         sa.Column("file_count", sa.Integer(), nullable=False, server_default=sa.text("0")),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
@@ -117,41 +115,8 @@ def upgrade() -> None:
     op.create_index("ix_user_is_active", "users", ["is_active"])
     op.create_index("ix_user_token_version", "users", ["token_version"])
 
-    # ===== POST =====
-    op.create_table(
-        "post",
-        sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
-        sa.Column("tenant_id", sa.UUID(), nullable=False),
-        sa.Column("created_by_user_id", sa.Integer(), nullable=False),
-        sa.Column("title", sa.String(length=255), nullable=False),
-        sa.Column("text", sa.Text(), nullable=False),
-        sa.Column("uuid", sa.UUID(), nullable=False, server_default=sa.text("gen_random_uuid()")),
-        sa.Column("media_url", sa.String(length=500), nullable=True),
-        sa.Column("is_deleted", sa.Boolean(), nullable=False, server_default=sa.text("false")),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("deleted_at", sa.DateTime(timezone=True), nullable=True),
-        sa.PrimaryKeyConstraint("id", name=op.f("pk_post")),
-        sa.ForeignKeyConstraint(["tenant_id"], ["tenants.id"], name=op.f("fk_post_tenant_id"), ondelete="CASCADE"),
-        sa.ForeignKeyConstraint(
-            ["created_by_user_id"], ["users.id"], name=op.f("fk_post_created_by_user_id"), ondelete="CASCADE"
-        ),
-    )
-    op.create_index("ix_post_tenant_id", "post", ["tenant_id"])
-    op.create_index("ix_post_uuid", "post", ["uuid"], unique=True)
-    op.create_index("idx_posts_tenant_user_deleted", "post", ["tenant_id", "created_by_user_id", "is_deleted"])
-    # P2 keyset composite: equality prefix (tenant/user/deleted) + ordered
-    # scan for get_posts_keyset ORDER BY created_at DESC, id DESC.
-    op.create_index(
-        "idx_posts_tenant_user_created_id",
-        "post",
-        ["tenant_id", "created_by_user_id", "is_deleted", "created_at", "id"],
-        postgresql_ops={"created_at": "DESC", "id": "DESC"},
-    )
-
 
 def downgrade() -> None:
-    op.drop_table("post")
     op.drop_table("users")
     op.drop_table("tier")
     op.drop_table("tenants")

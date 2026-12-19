@@ -26,22 +26,14 @@ ignore_imports =
     src.app.modules.auth.routers.sso -> src.app.api.deps
     src.app.modules.auth.routers.sso_settings -> src.app.api.deps
     src.app.modules.billing.router -> src.app.api.deps
-    src.app.modules.billing.routers.checkouts -> src.app.api.deps
-    src.app.modules.billing.routers.checkouts -> src.app.api.deps.auth
-    src.app.modules.billing.routers.invoices -> src.app.api.deps
-    src.app.modules.billing.routers.invoices -> src.app.api.deps.auth
-    src.app.modules.billing.routers.prices -> src.app.api.deps
-    src.app.modules.billing.routers.products -> src.app.api.deps
     src.app.modules.dashboard.router -> src.app.api.deps
     src.app.modules.feature_flags.router -> src.app.api.deps
     src.app.modules.notifications.router -> src.app.api.deps
-    src.app.modules.posts.router -> src.app.api.deps
     src.app.modules.rate_limits.router -> src.app.api.deps
     src.app.modules.security.router -> src.app.api.deps
     src.app.modules.security.router -> src.app.api.deps.auth
     src.app.modules.storage.routers.files -> src.app.api.deps
     src.app.modules.storage.routers.settings -> src.app.api.deps
-    src.app.modules.tasks.router -> src.app.api.deps
     src.app.modules.tenants.router -> src.app.api.deps
     src.app.modules.tiers.router -> src.app.api.deps
     src.app.modules.user_preferences.router -> src.app.api.deps
@@ -94,8 +86,6 @@ ignore_imports =
     src.app.core.security.login_helpers -> fastapi
     src.app.core.security.rate_policy -> fastapi
     src.app.core.security.request_admission -> fastapi
-    src.app.core.utils.cache.decorator -> fastapi
-    src.app.core.utils.cache -> fastapi
     src.app.core.utils.ip_utils -> fastapi
 
     # A-M7: transitive FastAPI edge via the worker composition root.

@@ -23,20 +23,6 @@ from src.app.core.config import settings
 from src.app.core.db.database import local_session
 from src.app.core.logger import get_logger
 from src.app.core.redis_provider import get_redis
-from src.app.core.tenancy.cache import (
-    _L1_INVALIDATION_CHANNEL,
-    _L1_TENANT_CACHE,
-    _L1_TENANT_NEGATIVE,
-    _L1_TENANT_PARSED,
-    _TENANT_LOCKS,
-    TENANT_CACHE_TTL,
-    _get_tenant_lock,
-    _publish_tenant_l1_invalidation,
-    _start_l1_invalidation_listener,
-    _tenant_invalidation_channel,
-    invalidate_tenant_l1,
-    stop_l1_invalidation_listener,
-)
 from src.app.core.tenancy.context import NO_TENANT, TenantContext
 from src.app.core.tenancy.lifecycle import bound_tenant
 from src.app.core.tenancy.resolver import (
@@ -47,37 +33,17 @@ from src.app.core.tenancy.resolver import (
 
 logger = get_logger(__name__)
 
-# L1 ownership lives in src.app.core.tenancy.cache; the names above are
-# re-exported here so existing test/script importers
-# (``from src.app.middleware.tenant import _L1_TENANT_CACHE`` etc.) keep
-# working during migration. ``get_redis`` is likewise re-exported: the
-# adapter resolves the L2 client through this module-global so
-# ``mock.patch("src.app.middleware.tenant.get_redis")`` sites
-# (unit tests, scripts/live_baseline.py) keep driving resolution.
-# New code must import from core directly.
-
+# P3.4.2: Legacy internal L1 cache re-exports removed; callers import L1
+# internals directly from ``src.app.core.tenancy.cache``.
 __all__ = [
     "ADMIN_EXEMPT_PREFIX",
-    "TENANT_CACHE_TTL",
     "TENANT_EXEMPT_PATHS",
     "TENANT_EXEMPT_PREFIXES",
     "TENANT_HEADER",
     "TenantMiddleware",
-    "_L1_INVALIDATION_CHANNEL",
-    "_L1_TENANT_CACHE",
-    "_L1_TENANT_NEGATIVE",
-    "_L1_TENANT_PARSED",
-    "_TENANT_EXEMPT_MATCHES",
-    "_TENANT_LOCKS",
-    "_get_tenant_lock",
-    "_publish_tenant_l1_invalidation",
-    "_start_l1_invalidation_listener",
-    "_tenant_invalidation_channel",
     "get_redis",
-    "invalidate_tenant_l1",
     "is_path_exempt",
     "resolve_tenant_by_slug",
-    "stop_l1_invalidation_listener",
 ]
 
 # P4: slug validation lives in the canonical resolver

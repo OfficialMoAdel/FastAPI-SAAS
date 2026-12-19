@@ -27,13 +27,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, status
 from structlog import get_logger
 
-from src.app.api.deps import RequestContextDep, get_current_superuser
+from src.app.api.deps import get_current_superuser
 from src.app.api.deps.auth import AuthenticatedUser
-from src.app.core.pagination import PaginationParams, get_pagination_params
-from src.app.modules.auth.schemas import (
-    PasskeyCredentialList,
-    PasskeyDeleteResponse,
-)
 from src.app.modules.security.schemas import (
     AutoBanConfig,
     AutoBanConfigUpdate,
@@ -54,63 +49,6 @@ router = APIRouter(prefix="/security", tags=["security"])
 logger = get_logger(__name__)
 
 SecurityServiceDep = Annotated[SecurityService, Depends(get_security_service)]
-
-
-# ============================================================================
-# User-facing Endpoints (Passkey Management)
-# ============================================================================
-
-
-@router.get("/passkeys", response_model=PasskeyCredentialList)
-async def list_passkeys(
-    ctx: RequestContextDep,
-    service: SecurityServiceDep,
-    pagination: Annotated[PaginationParams, Depends(get_pagination_params)],
-) -> PasskeyCredentialList:
-    """List user's passkey credentials (paginated).
-
-    This is a convenience endpoint that wraps /auth/passkey/credentials
-    for backward compatibility with the old backend.
-
-    .. deprecated::
-        Legacy frontend compatibility shim around
-        ``GET /auth/passkey/credentials``. New clients should call the
-        canonical ``/auth`` endpoint directly.
-    """
-    page = await service.list_passkeys(
-        db=ctx.db,
-        user_id=ctx.user_id,
-        offset=pagination.offset,
-        limit=pagination.limit,
-    )
-    return PasskeyCredentialList(
-        items=page["items"],
-        total=page["total"],
-        page=page["page"],
-        per_page=page["per_page"],
-        has_next=page["has_next"],
-        has_previous=page["has_previous"],
-    )
-
-
-@router.delete("/passkeys/{passkey_id}", response_model=PasskeyDeleteResponse)
-async def delete_passkey(
-    passkey_id: int,
-    ctx: RequestContextDep,
-    service: SecurityServiceDep,
-) -> PasskeyDeleteResponse:
-    """Delete a passkey credential.
-
-    This is a convenience endpoint that wraps /auth/passkey/credentials/{credential_id}
-    for backward compatibility with the old backend.
-
-    .. deprecated::
-        Legacy frontend compatibility shim around
-        ``DELETE /auth/passkey/credentials/{credential_id}``. New clients
-        should call the canonical ``/auth`` endpoint directly.
-    """
-    await service.delete_passkey(db=ctx.db, user_id=ctx.user_id, credential_id=passkey_id)
-    return PasskeyDeleteResponse(message="Passkey deleted successfully")
 
 
 # ============================================================================

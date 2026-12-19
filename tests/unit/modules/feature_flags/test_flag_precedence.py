@@ -73,21 +73,21 @@ async def test_override_wins_over_registry_default():
 
 
 @pytest.mark.asyncio
-async def test_jsonb_used_only_when_unregistered():
-    """Unregistered flags fall back to the legacy JSONB store."""
+async def test_unregistered_flag_returns_caller_default():
+    """P3.2.3: Legacy JSONB removed; unregistered flags fall through directly to caller default."""
     tenant_id = uuid4()
     redis = AsyncMock()
     redis.get = AsyncMock(return_value=None)
-    redis.setex = AsyncMock()
+    redis.set = AsyncMock()
     db = AsyncMock()
-    db.get = AsyncMock(return_value=_tenant({"beta": True}))
 
     service = FeatureFlagService(db=db)
     with (
         patch("src.app.core.redis_provider.get_redis", return_value=redis),
         patch.object(FeatureFlagService, "get_flag_by_key_or_none", AsyncMock(return_value=None)),
     ):
-        assert await service.is_enabled(tenant_id, "beta") is True
+        assert await service.is_enabled(tenant_id, "beta", default=False) is False
+        assert await service.is_enabled(tenant_id, "beta", default=True) is True
 
 
 def _override_raw(custom_value):

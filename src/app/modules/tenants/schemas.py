@@ -98,7 +98,6 @@ class TenantResponse(BaseReadUUID):
     name: str
     slug: str
     is_active: bool
-    feature_flags: dict | None = Field(default_factory=dict)
     storage_usage_bytes: int = 0
     file_count: int = 0
 

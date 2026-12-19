@@ -10,33 +10,12 @@ from src.app.modules.feature_flags.service import FeatureFlagService
 from src.app.modules.tenants.models import Tenant
 
 
-def test_tenant_model_feature_flag_methods():
-    """Verify Tenant model helper methods encapsulate JSONB manipulation."""
-    tenant = Tenant(name="Test Tenant", slug="test-tenant")
-    tenant.feature_flags = {}
-
-    with patch("sqlalchemy.orm.attributes.flag_modified") as mock_modified:
-        tenant.set_feature_flag("beta_mode", True)
-        assert tenant.feature_flags["beta_mode"] is True
-        mock_modified.assert_called_once_with(tenant, "feature_flags")
-
-    with patch("sqlalchemy.orm.attributes.flag_modified") as mock_modified:
-        tenant.update_feature_flags({"flag_a": 1, "flag_b": "on"})
-        assert tenant.feature_flags["flag_a"] == 1
-        assert tenant.feature_flags["flag_b"] == "on"
-        mock_modified.assert_called_once_with(tenant, "feature_flags")
-
-    with patch("sqlalchemy.orm.attributes.flag_modified") as mock_modified:
-        removed = tenant.remove_feature_flag("beta_mode")
-        assert removed is True
-        assert "beta_mode" not in tenant.feature_flags
-        mock_modified.assert_called_once_with(tenant, "feature_flags")
-
-        # Nonexistent flag returns False
-        mock_modified.reset_mock()
-        removed_again = tenant.remove_feature_flag("nonexistent")
-        assert removed_again is False
-        mock_modified.assert_not_called()
+def test_tenant_model_retired_legacy_jsonb_feature_flags():
+    """P3.2.3: Tenant.feature_flags JSONB column and mutator helpers are removed."""
+    assert "feature_flags" not in Tenant.__table__.c
+    assert not hasattr(Tenant, "set_feature_flag")
+    assert not hasattr(Tenant, "remove_feature_flag")
+    assert not hasattr(Tenant, "update_feature_flags")
 
 
 @pytest.mark.asyncio
