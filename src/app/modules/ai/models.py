@@ -31,7 +31,8 @@ class AIChatSession(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
 
     title: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
-    model: Mapped[str] = mapped_column(String(50), nullable=False, default="gemma3")
+    # P1.2.7: Width 128 matches AIModelType (max_length=128) and 06_ai_features.py.
+    model: Mapped[str] = mapped_column(String(128), nullable=False, default="gemma3")
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -105,7 +106,8 @@ class AISettings(Base):
         ForeignKey("users.id", ondelete="CASCADE"), index=True, unique=True, nullable=False
     )
 
-    model: Mapped[str] = mapped_column(String(50), nullable=False, default="gemma3")
+    # P1.2.7: Width 128 matches AIModelType (max_length=128) and 06_ai_features.py.
+    model: Mapped[str] = mapped_column(String(128), nullable=False, default="gemma3")
     temperature: Mapped[float] = mapped_column(Float, nullable=False, default=0.7)
     max_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=2048)
     system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)

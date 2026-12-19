@@ -40,6 +40,7 @@ from src.app.core.tenancy.cache import (
 from src.app.core.tenancy.context import NO_TENANT, TenantContext
 from src.app.core.tenancy.lifecycle import bound_tenant
 from src.app.core.tenancy.resolver import (
+    is_reserved_tenant,
     resolve_tenant_by_slug,
     tenant_context_from_cache_data,
 )
@@ -104,7 +105,15 @@ _TENANT_HEALTH_ALIAS_EXEMPT: frozenset[str] = frozenset(
 )
 
 _TENANT_EXTRA_EXEMPT: frozenset[str] = (
-    frozenset({"/api/v1/app_configuration", "/api/metrics"}) | _TENANT_HEALTH_ALIAS_EXEMPT
+    frozenset(
+        {
+            "/api/v1/app_configuration",
+            "/api/metrics",
+            "/api/v1/account/signup-workspace",
+            "/api/v1/invitations/accept",
+        }
+    )
+    | _TENANT_HEALTH_ALIAS_EXEMPT
 )
 TENANT_EXEMPT_PATHS: frozenset[str] = COMMON_EXEMPT_PATHS | _TENANT_EXTRA_EXEMPT
 
@@ -226,9 +235,20 @@ class TenantMiddleware:
         # Normalize slug to ensure case-insensitive lookup
         tenant_slug = tenant_slug.strip().lower()
 
-        # R1-UNIFIED: connections are NOT held for the whole request; RLS
-        # variables are re-applied by the pool checkout listener.
-        tenant = await self._get_tenant_by_slug(tenant_slug)
+        # P0.2: Never route inbound requests to reserved internal sentinels
+        # (e.g. 'system' / UUID(int=0)), which collide with NO_TENANT and
+        # SYSTEM_TENANT_ID.
+        if is_reserved_tenant(slug=tenant_slug):
+            tenant = None
+        else:
+            # R1-UNIFIED: connections are NOT held for the whole request; RLS
+            # variables are re-applied by the pool checkout listener.
+            tenant = await self._get_tenant_by_slug(tenant_slug)
+            if tenant is not None and is_reserved_tenant(
+                slug=getattr(tenant, "tenant_slug", getattr(tenant, "slug", None)),
+                tenant_id=getattr(tenant, "tenant_id", getattr(tenant, "id", None)),
+            ):
+                tenant = None
 
         if tenant is None:
             # On exempt paths (e.g. /health, /api/v1/tenants, /docs), if tenant slug is not found,

@@ -302,6 +302,7 @@ class TestRolePermissionQueriesAreTenantScoped:
         db = AsyncMock()
         db.add = MagicMock()
         db.commit = AsyncMock()
+        db.begin_nested = MagicMock(return_value=AsyncMock())
         service = RoleService(db=db, tenant_id=tenant_id)
 
         with (

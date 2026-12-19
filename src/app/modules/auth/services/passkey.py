@@ -430,25 +430,24 @@ class PasskeyService:
 
         # 4. Check counter for replay prevention
         new_count = verification.new_sign_count
-        # Per WebAuthn spec §6.1, a new_count of 0 means the authenticator
-        # does not support counters at all (it always returns 0). In that case we must
-        # NOT treat it as a replay attack, even if stored counter is also 0.
-        # Only flag replays when the new count is non-zero AND it does not advance
-        # past the stored counter (i.e. new_count <= stored counter).
-        if new_count > 0 and new_count <= db_credential.counter:
+        # P1.3.3: Per WebAuthn spec §6.1, a 0 counter is only exempt when the
+        # stored counter is ALSO 0 (authenticators that do not support counters).
+        # A drop from stored > 0 to 0 is a clone/replay signal and must be rejected.
+        if (db_credential.counter > 0 or new_count > 0) and new_count <= db_credential.counter:
             logger.warning(
                 f"Possible replay attack for credential {db_credential.id}: "
                 f"stored counter={db_credential.counter}, received={new_count}"
             )
             raise ValidationError("Invalid passkey assertion.")
 
-        # 5. Update counter and last_used_at
-        await self._update_credential_counter(db, db_credential, new_count)
-
+        # 5. Verify user is active and not deleted BEFORE mutating credential state.
         user = await self._get_user_for_credential(db, db_credential)
         if not user:
             logger.debug("passkey verify failed: user not found for credential")
             raise ValidationError("Invalid passkey assertion.")
+
+        # 6. Update counter and last_used_at only after user validation succeeds.
+        await self._update_credential_counter(db, db_credential, new_count)
 
         # S4 FIX: Check MFA before issuing tokens (mirrors auth login flow)
         from src.app.modules.auth.services.mfa import get_mfa_service

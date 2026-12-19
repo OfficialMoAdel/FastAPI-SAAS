@@ -15,6 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.app.core.config import settings as app_settings
 from src.app.core.db.database import local_session
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.logger import get_logger
@@ -48,6 +49,11 @@ DEFAULT_CONTEXT_WINDOW = 8192  # Default context window size in tokens
 
 # T134: Maximum concurrent sessions per tenant
 MAX_SESSIONS_PER_TENANT = 100
+
+
+def _default_ai_model() -> str:
+    """Resolve the configured default AI model (P1.2.7: no hardcoded 'gemma3')."""
+    return str(getattr(app_settings.ai, "OLLAMA_DEFAULT_MODEL", None) or "gemma3")
 
 
 # P2-6: cl100k_base is a good approximation for GPT/Claude-style BPE
@@ -161,21 +167,36 @@ class ChatSessionService(BaseService[AIChatSession]):
     def __init__(self, db: AsyncSession):
         super().__init__(AIChatSession, db, select_schema=ChatSessionRead)
 
-    async def create_session(self, user_id: int, data: ChatSessionCreate) -> dict[str, Any]:
+    async def create_session(
+        self,
+        user_id: int,
+        data: ChatSessionCreate,
+        *,
+        tier_name: str | None = None,
+    ) -> dict[str, Any]:
         """Create a new chat session.
 
-        T134: Enforces maximum 100 concurrent sessions per tenant.
+        T134 / P1.2.6: Enforces the tier's ``ai_max_sessions`` entitlement
+        (defaulting to ``MAX_SESSIONS_PER_TENANT`` for Free/unassigned tiers).
         """
+        from src.app.modules.tiers import resolve_entitlement
+
         tenant = get_current_tenant()
         if tenant is None:
             raise ModelNotFoundError("Tenant", "current")
 
+        session_limit = (
+            resolve_entitlement(tier_name).ai_max_sessions
+            if tier_name is not None
+            else MAX_SESSIONS_PER_TENANT
+        )
+
         # T134: Check session limit before creating
         current_count = await crud_chat_sessions.count(db=self.db, tenant_id=tenant.id)
-        if current_count >= MAX_SESSIONS_PER_TENANT:
+        if current_count >= session_limit:
             raise SessionLimitExceededError(
                 tenant_id=tenant.id,
-                limit=MAX_SESSIONS_PER_TENANT,
+                limit=session_limit,
                 current_count=current_count,
             )
 
@@ -420,7 +441,7 @@ class AISettingsService(BaseService[AISettings]):
         if settings is None:
             # Create default settings - convert to dict and add user_id
             default_settings = AISettingsUpdate(
-                model="gemma3",
+                model=_default_ai_model(),
                 temperature=0.7,
                 max_tokens=2048,
                 system_prompt=None,
@@ -462,7 +483,7 @@ class AISettingsService(BaseService[AISettings]):
         if settings is None:
             # Create with provided values - convert to dict and add user_id
             create_data_dict = {
-                "model": update_data.get("model", "gemma3"),
+                "model": update_data.get("model", _default_ai_model()),
                 "temperature": update_data.get("temperature", 0.7),
                 "max_tokens": update_data.get("max_tokens", 2048),
                 "system_prompt": update_data.get("system_prompt"),
@@ -721,7 +742,7 @@ class ChatCompletionService:
         session_id, user_id, limit=50, descending=True
     )
 
-        model = request.model or session.get("model") or user_settings.get("model", "gemma3")
+        model = request.model or session.get("model") or user_settings.get("model", _default_ai_model())
         temperature = request.temperature if request.temperature is not None else user_settings.get("temperature", 0.7)
         max_tokens = request.max_tokens if request.max_tokens is not None else user_settings.get("max_tokens", 2048)
         system_prompt = user_settings.get("system_prompt")
@@ -888,7 +909,9 @@ class ChatCompletionService:
             from src.app.modules.ai.token_usage import AITokenUsageService, log_token_usage
 
             current_tenant = get_current_tenant()
-            provider_name = self.provider.provider_name
+            # P1.2.4: Attribute usage/cost to the provider that actually served
+            # the completion (fallback provider on failover, not always primary).
+            provider_name = str(result.get("provider") or self.provider.provider_name)
             log_token_usage(
                 provider=provider_name,
                 model=result.get("model", model),
@@ -920,11 +943,27 @@ class ChatCompletionService:
             "finish_reason": result.get("finish_reason"),
         }
 
+    async def prepare_stream_turn(
+        self,
+        session_id: int,
+        user_id: int,
+        request: ChatCompletionRequest,
+    ) -> PreparedChatTurn:
+        """Prepare and commit the user turn BEFORE returning a StreamingResponse (P1.2.2).
+
+        Running preflight reads, ownership checks, and user-message persistence
+        prior to StreamingResponse guarantees 404/403/429 responses carry real
+        HTTP error statuses instead of HTTP 200 SSE followed by a mid-stream crash.
+        """
+        return await self._prepare_turn(session_id, user_id, request)
+
     async def complete_stream(
         self,
         session_id: int,
         user_id: int,
         request: ChatCompletionRequest,
+        *,
+        prepared_turn: PreparedChatTurn | None = None,
     ) -> AsyncGenerator[dict[str, Any]]:
         """Stream a chat completion for a session.
 
@@ -933,13 +972,14 @@ class ChatCompletionService:
 
         Yields dicts with 'content', 'done', and optionally 'token_count'.
         """
-        turn = await self._prepare_turn(session_id, user_id, request)
+        turn = prepared_turn if prepared_turn is not None else await self._prepare_turn(session_id, user_id, request)
         model = turn.model
 
         # Phase 2: Stream from the provider (connection released)
         # Use list accumulation to avoid O(n²) string concatenation
-        response_chunks = []
+        response_chunks: list[str] = []
         token_count = None
+        active_provider_name = str(getattr(self.provider, "provider_name", "unknown"))
 
         current_tenant = get_current_tenant()
 
@@ -957,9 +997,16 @@ class ChatCompletionService:
                     yield chunk
             except (AIProviderError, ChatCompletionError) as primary_err:
                 _last_err.append(primary_err)
-                logger.warning("Primary provider streaming failed, checking fallback", error=str(primary_err))
-                fb = await self._fallback_candidate()
+                # P1.2.5: Never trigger fallback after partial chunks were already
+                # streamed to the client — doing so concatenates a second full
+                # answer directly onto a truncated first answer.
+                fb = await self._fallback_candidate() if not response_chunks else None
                 if fb is not None:
+                    logger.warning(
+                        "Primary provider streaming failed before first chunk, attempting fallback",
+                        error=str(primary_err),
+                    )
+                    active_provider_name = str(getattr(fb, "provider_name", active_provider_name))
                     try:
                         async for chunk in self._invoke_chat_stream(
                             fb, model, turn.history, turn.temperature, turn.max_tokens, turn.system_prompt
@@ -983,17 +1030,42 @@ class ChatCompletionService:
                     raise ChatCompletionError(err_msg, err_code, model) from primary_err
 
         finally:
-            # Phase 3: Get fresh session for writing response safely in the background
+            # Phase 3: Get fresh session for writing response + token metering in background
             full_response = "".join(response_chunks)
             # P2.21 FIX: persist even if the client disconnected before the final
             # 'done' chunk arrived, so a partial assistant turn isn't lost.
             if full_response:
+                est_prompt_tokens = estimate_messages_tokens(turn.history)
+                est_completion_tokens = estimate_tokens(full_response)
+                effective_token_count = (
+                    token_count if isinstance(token_count, int) else (est_prompt_tokens + est_completion_tokens)
+                )
 
-                async def _save_response(resp_content: str, resp_tokens: int | None, tenant_ctx: Any) -> None:
+                async def _save_response(
+                    resp_content: str,
+                    resp_tokens: int | None,
+                    tenant_ctx: Any,
+                    provider_label: str,
+                    prompt_toks: int,
+                    completion_toks: int,
+                ) -> None:
                     import asyncio
                     from contextlib import nullcontext
 
                     from src.app.core.tenancy.lifecycle import bound_tenant
+                    from src.app.modules.ai.token_usage import AITokenUsageService, log_token_usage
+
+                    tenant_id_val = getattr(tenant_ctx, "id", None)
+                    log_token_usage(
+                        provider=provider_label,
+                        model=model,
+                        prompt_tokens=prompt_toks,
+                        completion_tokens=completion_toks,
+                        user_id=user_id,
+                        tenant_id=tenant_id_val,
+                        session_id=session_id,
+                        metadata={"streamed": True, "estimated": token_count is None},
+                    )
 
                     max_retries = 3
                     for attempt in range(max_retries):
@@ -1005,6 +1077,19 @@ class ChatCompletionService:
                             with scope:
                                 # P2-6: shared single-write helper (same as complete()).
                                 await self._persist_assistant_message(session_id, resp_content, resp_tokens)
+                                # P1.2.3: Persist streaming token usage analytics.
+                                async with local_session() as usage_db:
+                                    await AITokenUsageService.save_token_usage(
+                                        usage_db,
+                                        provider=provider_label,
+                                        model=model,
+                                        prompt_tokens=prompt_toks,
+                                        completion_tokens=completion_toks,
+                                        user_id=user_id,
+                                        tenant_id=tenant_id_val,
+                                        session_id=session_id,
+                                        metadata={"streamed": True, "estimated": token_count is None},
+                                    )
                             break
                         except Exception as e:
                             if attempt < max_retries - 1:
@@ -1026,7 +1111,16 @@ class ChatCompletionService:
 
                 from src.app.core.utils.background_task import create_safe_task
 
-                create_safe_task(_save_response(full_response, token_count, current_tenant))
+                create_safe_task(
+                    _save_response(
+                        full_response,
+                        effective_token_count,
+                        current_tenant,
+                        active_provider_name,
+                        est_prompt_tokens,
+                        est_completion_tokens,
+                    )
+                )
 
 
 class ChatCompletionError(Exception):

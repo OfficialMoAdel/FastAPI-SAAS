@@ -883,6 +883,58 @@ class UserService:
         )
         return cast(int | None, free_tier_id)
 
+    async def upgrade_to_tier(
+        self,
+        user_id: int,
+        *,
+        tier_id: int | None = None,
+        tier_name: str | None = None,
+    ) -> int | None:
+        """Upgrade/sync a user's tier on subscription activation or plan change (P1.1.3).
+
+        Symmetric counterpart to :meth:`downgrade_to_free_tier`. Resolves the
+        target tier by explicit ``tier_id`` first, falling back to a case-
+        insensitive lookup on ``tier_name`` (e.g. SubscriptionPlan.name).
+        Commits ``user.tier_id`` atomically with a ``TIER_CHANGE`` session
+        invalidation so JWT tier claims and entitlement limits update promptly.
+        """
+        tier_svc = TierService(self.db)
+        resolved_tier_id: int | None = None
+
+        if tier_id is not None:
+            try:
+                tier = await tier_svc.get_tier_by_id(tier_id)
+                resolved_tier_id = get_user_attr(tier, "id")
+            except ModelNotFoundError:
+                logger.warning("Target tier_id not found; skipping upgrade", user_id=user_id, tier_id=tier_id)
+
+        if resolved_tier_id is None and tier_name:
+            try:
+                tier = await tier_svc.get_tier(tier_name.strip().lower())
+                resolved_tier_id = get_user_attr(tier, "id")
+            except ModelNotFoundError:
+                logger.info(
+                    "No matching tier for plan name; skipping automatic tier upgrade",
+                    user_id=user_id,
+                    tier_name=tier_name,
+                )
+
+        if resolved_tier_id is None:
+            return None
+
+        await self.crud.update(
+            db=self.db,
+            object={"tier_id": resolved_tier_id},
+            id=user_id,
+            commit=False,
+        )
+        await self.invalidate_sessions(
+            user_id,
+            InvalidationReason.TIER_CHANGE,
+            commit=True,
+        )
+        return cast(int | None, resolved_tier_id)
+
     async def get_with_rate_limits(self, username: str) -> dict[str, Any]:
         """Get user with their tier's rate limits.
 

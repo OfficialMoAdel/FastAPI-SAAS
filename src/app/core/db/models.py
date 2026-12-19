@@ -92,11 +92,11 @@ class RLSAuditLog(Base):
     user_id: Mapped[str | None] = mapped_column(String(100), nullable=True, init=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False, init=False)
     timestamp: Mapped[datetime] = mapped_column(
-        DateTime, server_default=text("now()"), insert_default=lambda: datetime.now(UTC), init=False
+        DateTime(timezone=True), server_default=text("now()"), insert_default=lambda: datetime.now(UTC), init=False
     )
     ip_address: Mapped[str | None] = mapped_column(String(45), nullable=True, init=False)
     table_name: Mapped[str | None] = mapped_column(String(100), nullable=True, init=False)
     operation: Mapped[str | None] = mapped_column(String(50), nullable=True, init=False)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime, server_default=text("now()"), insert_default=lambda: datetime.now(UTC), init=False
+        DateTime(timezone=True), server_default=text("now()"), insert_default=lambda: datetime.now(UTC), init=False
     )

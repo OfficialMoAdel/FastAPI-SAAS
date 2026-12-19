@@ -1,8 +1,9 @@
 import re
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from src.app.modules._base.schemas import BaseCreate, BaseList, BaseReadUUID, BaseUpdate
 
@@ -122,3 +123,92 @@ class TenantListResponse(BaseModel):
     total: int
     page: int
     items_per_page: int
+
+
+# =============================================================================
+# Tenant Invitation Schemas (P1.7.1)
+# =============================================================================
+
+InvitationStatus = Literal["pending", "accepted", "revoked", "expired"]
+
+
+class TenantInvitationCreate(BaseCreate):
+    """Request payload to invite a teammate to the current tenant."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    email: Annotated[EmailStr, Field(examples=["teammate@acme.org"])]
+    role_id: Annotated[int | None, Field(default=None, ge=1, description="Optional tenant role to assign on accept")]
+    expires_in_hours: Annotated[int, Field(default=72, ge=1, le=168, description="Invitation validity window (hours)")]
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip().lower()
+        return v
+
+
+class TenantInvitationRead(BaseReadUUID):
+    """Public metadata for a tenant invitation (never exposes token_hash)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    tenant_id: UUID
+    email: str
+    role_id: int | None = None
+    invited_by_user_id: int | None = None
+    expires_at: datetime
+    accepted_at: datetime | None = None
+    revoked_at: datetime | None = None
+    status: InvitationStatus = "pending"
+
+
+class TenantInvitationCreatedResponse(TenantInvitationRead):
+    """Returned once on creation; includes the single-use invitation token."""
+
+    invitation_token: str
+
+
+class TenantInvitationList(BaseList[TenantInvitationRead]):
+    """Paginated list of tenant invitations."""
+
+    pass
+
+
+class TenantInvitationRevokeResponse(BaseModel):
+    """Confirmation returned when an invitation is revoked."""
+
+    id: UUID
+    status: InvitationStatus = "revoked"
+    message: str = "Invitation revoked successfully"
+
+
+class TenantInvitationAccept(BaseCreate):
+    """Request payload for an invited user to accept an invitation and create their account."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    token: Annotated[str, Field(min_length=16, max_length=256)]
+    name: Annotated[str, Field(min_length=2, max_length=100, examples=["Jane Doe"])]
+    username: Annotated[str, Field(min_length=2, max_length=50, pattern=r"^[a-z0-9]+$", examples=["janedoe"])]
+    password: Annotated[str, Field(min_length=8, max_length=72)]
+
+    @field_validator("username")
+    @classmethod
+    def validate_username_not_numeric(cls, v: str) -> str:
+        if v.isdigit():
+            raise ValueError("Username cannot consist entirely of numbers")
+        return v
+
+
+class TenantInvitationAcceptResponse(BaseModel):
+    """Response returned when an invitation is accepted."""
+
+    user_id: int
+    tenant_id: UUID
+    tenant_slug: str
+    email: str
+    username: str
+    role_id: int | None = None
+    message: str = "Invitation accepted successfully"

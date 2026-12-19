@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep
 from src.app.api.deps.ai_rate_limit import RateLimitedUser
+from src.app.core.config import settings as app_settings
 from src.app.core.db.database import async_get_db
 from src.app.core.json_utils import json_dumps
 from src.app.modules.ai.factory import AIProviderFactory
@@ -31,6 +32,7 @@ from src.app.modules.ai.schemas import (
 from src.app.modules.ai.service import (
     AISettingsService,
     ChatCompletionError,
+    ChatCompletionService,
     ChatMessageService,
     ChatSessionService,
     get_chat_completion_service,
@@ -67,7 +69,8 @@ async def create_chat_session(
 ) -> Any:
     """Create a new chat session."""
     service = get_chat_session_service(ctx.db)
-    return await service.create_session(ctx.user_id, data)
+    tier_name = (ctx.user.tier or {}).get("name") if isinstance(ctx.user.tier, dict) else None
+    return await service.create_session(ctx.user_id, data, tier_name=tier_name)
 
 
 @router.get("/sessions", response_model=ChatSessionList)
@@ -199,7 +202,7 @@ async def list_available_models(
     models = await provider.list_models()
     return {
         "models": models,
-        "default_model": "gemma3",
+        "default_model": app_settings.ai.OLLAMA_DEFAULT_MODEL,
     }
 
 
@@ -262,9 +265,21 @@ async def chat_completion_stream(
     """
     service = get_chat_completion_service(db)
 
+    # P1.2.2: Run turn preflight (session ownership 404, settings, history,
+    # user message persistence + DB commit) BEFORE returning StreamingResponse
+    # so client/domain errors produce real HTTP 4xx statuses instead of HTTP 200.
+    prepared_turn = None
+    if isinstance(service, ChatCompletionService):
+        prepared_turn = await service.prepare_stream_turn(session_id, current_user.id, request)
+
     async def generate():
         try:
-            async for chunk in service.complete_stream(session_id, current_user.id, request):
+            stream = (
+                service.complete_stream(session_id, current_user.id, request, prepared_turn=prepared_turn)
+                if prepared_turn is not None
+                else service.complete_stream(session_id, current_user.id, request)
+            )
+            async for chunk in stream:
                 data = str(json_dumps(chunk, as_str=True))
                 yield f"data: {data}\n\n"
         except ChatCompletionError as e:

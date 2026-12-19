@@ -16,8 +16,10 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.app.core.cache.l1 import L1Cache, RawKeyCodec
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.monitoring.r1_unified_metrics import record_rbac_cache_hit, record_rbac_cache_miss
+from src.app.core.rbac.dependencies import get_user_permissions
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.modules.rbac.crud import crud_associations, crud_permissions, crud_roles
 from src.app.modules.rbac.models import Permission, Role, RolePermission, UserRole
@@ -36,6 +38,16 @@ logger = structlog.get_logger(__name__)
 #   bare get/set/pop are atomic; values are published copy-on-write.
 # - Key format: "{tenant_id}:{role_id}" -> list of permission dicts
 _L1_RBAC_CACHE: TTLCache[str, list[dict[str, Any]]] = TTLCache(maxsize=500, ttl=30.0)
+_RBAC_L1_INVALIDATION_CHANNEL = "rbac:roles:l1_invalidate"
+# P1.4.3: Wire role-permission L1 into the shared cross-worker pub/sub registry
+# so role mutations drop peer workers' L1 entries immediately.
+_rbac_roles_l1_seam = L1Cache(
+    name="rbac_roles_l1",
+    channel=_RBAC_L1_INVALIDATION_CHANNEL,
+    codec=RawKeyCodec(empty_is_broadcast=True),
+    caches=[_L1_RBAC_CACHE],
+    logger_name="rbac_roles_l1",
+)
 
 
 class RoleService:
@@ -294,6 +306,7 @@ class RoleService:
             )
         except Exception as e:
             logger.warning("rbac_l1_cache_invalidation_failed", error=str(e))
+        await _rbac_roles_l1_seam.publish(l1_cache_key)
 
     async def _invalidate_all_role_caches(self) -> None:
         """Invalidate all local L1 role caches for this tenant.
@@ -316,46 +329,51 @@ class RoleService:
             )
         except Exception as e:
             logger.warning("rbac_l1_cache_invalidation_failed", error=str(e))
+        await _rbac_roles_l1_seam.publish("*")
 
-    async def add_permission_to_role(self, role_id: int, permission_slug: str) -> None:
-        """Add a permission to a role."""
+    async def add_permission_to_role(
+        self,
+        role_id: int,
+        permission_slug: str,
+        *,
+        actor_user_id: int | None = None,
+        actor_is_superuser: bool = False,
+    ) -> None:
+        """Add a permission to a role with grant ceiling and atomic session invalidation."""
         role = await self.get_role(role_id)
 
         if role.is_system:
             raise ForbiddenError("System role permissions cannot be modified", reason="system_role")
 
-        # Get permission by slug
         permission = await crud_permissions.get_by_slug(self.db, permission_slug)
         if not permission:
             raise ModelNotFoundError("Permission", permission_slug)
 
-        # Check if already assigned
+        # P1.4.1: Permission grant ceiling for non-superusers.
+        if actor_user_id is not None and not actor_is_superuser:
+            actor_perms = await get_user_permissions(actor_user_id, self.tenant_id, self.db)
+            if permission.slug not in actor_perms:
+                raise ForbiddenError(
+                    f"Cannot grant permission '{permission.slug}' that you do not hold.",
+                    reason="permission_ceiling",
+                )
+
         existing = await crud_associations.get_role_permission(self.db, self.tenant_id, role_id, permission.id)
         if existing:
-            return  # Already assigned, idempotent
-        role_permission = RolePermission(
-            role_id=role_id,
-            permission_id=permission.id,
-        )
-        self.db.add(role_permission)
+            return
+        role_permission = RolePermission(role_id=role_id, permission_id=permission.id)
 
+        # P1.4.2: Stage inside savepoint and commit atomically with session invalidation.
         try:
-            await self.db.commit()
+            async with self.db.begin_nested():
+                self.db.add(role_permission)
+                await self.db.flush()
         except IntegrityError:
-            await self.db.rollback()
-            return  # Already assigned concurrently, idempotent
+            return
 
-        # Invalidate cache for this role
-        await self._invalidate_role_cache(role_id)
-
-        # Invalidate user permission caches and bump token_version for affected users
         affected_user_ids = await crud_associations.get_role_affected_user_ids(self.db, self.tenant_id, role_id)
-
         if affected_user_ids:
-            from src.app.modules.users.session_invalidation import (
-                InvalidationReason,
-                invalidate_user_sessions,
-            )
+            from src.app.modules.users.session_invalidation import InvalidationReason, invalidate_user_sessions
 
             await invalidate_user_sessions(
                 self.db,
@@ -365,6 +383,10 @@ class RoleService:
                 flush_permissions=True,
                 commit=True,
             )
+        else:
+            await self.db.commit()
+
+        await self._invalidate_role_cache(role_id)
 
     async def remove_permission_from_role(self, role_id: int, permission_slug: str) -> None:
         """Remove a permission from a role."""
@@ -378,20 +400,12 @@ class RoleService:
         if not permission:
             raise ModelNotFoundError("Permission", permission_slug)
 
-        # Find and delete the role permission
+        # Find and delete the role permission (staged; commits atomically below)
         removed = await crud_associations.remove_role_permission(self.db, self.tenant_id, role_id, permission.id)
         if removed:
-            await self.db.commit()
-
-            # Invalidate cache for this role
-            await self._invalidate_role_cache(role_id)
-
             affected_user_ids = await crud_associations.get_role_affected_user_ids(self.db, self.tenant_id, role_id)
             if affected_user_ids:
-                from src.app.modules.users.session_invalidation import (
-                    InvalidationReason,
-                    invalidate_user_sessions,
-                )
+                from src.app.modules.users.session_invalidation import InvalidationReason, invalidate_user_sessions
 
                 await invalidate_user_sessions(
                     self.db,
@@ -401,8 +415,19 @@ class RoleService:
                     flush_permissions=True,
                     commit=True,
                 )
+            else:
+                await self.db.commit()
 
-    async def assign_role_to_user(self, user_id: int, role_id: int) -> None:
+            await self._invalidate_role_cache(role_id)
+
+    async def assign_role_to_user(
+        self,
+        user_id: int,
+        role_id: int,
+        *,
+        actor_user_id: int | None = None,
+        actor_is_superuser: bool = False,
+    ) -> None:
         """Assign a role to a user within the current tenant.
 
         Security: Validates both role AND user belong to the current tenant.
@@ -413,6 +438,16 @@ class RoleService:
 
         if role.is_system:
             raise ForbiddenError("System roles cannot be assigned to users", reason="system_role")
+
+        # P1.4.1: Permission grant ceiling for non-superusers.
+        if actor_user_id is not None and not actor_is_superuser:
+            actor_perms = await get_user_permissions(actor_user_id, self.tenant_id, self.db)
+            role_perms = {p.slug for p in await crud_permissions.get_by_role(self.db, role_id)}
+            if not role_perms.issubset(actor_perms):
+                raise ForbiddenError(
+                    "Cannot assign a role containing permissions that you do not hold.",
+                    reason="permission_ceiling",
+                )
 
         # Verify user belongs to the same tenant (P1 fix: tenant isolation).
         # Membership seam (not the active gate): role bookkeeping must also

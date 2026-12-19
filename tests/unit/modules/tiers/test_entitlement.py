@@ -29,12 +29,21 @@ def test_tier_names_match_settings_keys() -> None:
 
 
 def test_resolve_entitlement_known_tiers() -> None:
-    """Known tier names resolve (case-insensitive, whitespace-tolerant)."""
+    """Known tier names resolve (case-insensitive) with monotonic tier progression (P1.1.4)."""
     for name in ("free", "Free", " FREE ", "pro", "Pro", "enterprise", "ENTERPRISE", "basic"):
         ent = resolve_entitlement(name)
         assert isinstance(ent, Entitlement)
-        assert ent.webhook_test_limit == 10
         assert ent.webhook_test_period == 60
+
+    free = resolve_entitlement("free")
+    basic = resolve_entitlement("basic")
+    pro = resolve_entitlement("pro")
+    enterprise = resolve_entitlement("enterprise")
+
+    assert free.webhook_test_limit < basic.webhook_test_limit < pro.webhook_test_limit < enterprise.webhook_test_limit
+    assert free.storage_quota_bytes < basic.storage_quota_bytes < pro.storage_quota_bytes < enterprise.storage_quota_bytes
+    assert free.ai_monthly_tokens < basic.ai_monthly_tokens < pro.ai_monthly_tokens < enterprise.ai_monthly_tokens
+    assert free.ai_max_sessions < basic.ai_max_sessions < pro.ai_max_sessions < enterprise.ai_max_sessions
 
 
 def test_resolve_entitlement_unknown_falls_back() -> None:

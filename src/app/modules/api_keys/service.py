@@ -126,10 +126,11 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
 
         from sqlalchemy import select
 
+        from src.app.core.rbac.dependencies import get_user_permissions
         from src.app.modules.users.models import User
 
         result = await self.db.execute(
-            select(User.id, User.is_active).where(
+            select(User.id, User.is_active, User.is_superuser).where(
                 User.id == target_user_id,
                 User.tenant_id == tenant_id,
                 User.is_deleted.is_(False),
@@ -140,6 +141,33 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
             raise ModelNotFoundError("User", target_user_id)
         if not row[1]:
             raise ForbiddenError(f"User {target_user_id} is not active and cannot hold an API key")
+
+        target_is_superuser = bool(row[2]) if len(row) > 2 else False
+
+        # P0.1: Privilege-escalation guard for cross-user key issuance.
+        # Resolve the caller's own superuser status from the DB (authoritative,
+        # tamper-proof even for direct service callers). Non-superusers cannot
+        # mint a key for a superuser or for any user whose RBAC permissions
+        # exceed their own.
+        caller_result = await self.db.execute(
+            select(User.is_superuser).where(
+                User.id == caller_user_id,
+                User.is_deleted.is_(False),
+            )
+        )
+        caller_row = caller_result.first()
+        caller_is_superuser = bool(caller_row[0]) if caller_row is not None else False
+
+        if not caller_is_superuser:
+            if target_is_superuser:
+                raise ForbiddenError("Only a superuser may issue an API key for a superuser account.")
+            caller_perms = await get_user_permissions(caller_user_id, tenant_id, self.db)
+            target_perms = await get_user_permissions(target_user_id, tenant_id, self.db)
+            if not target_perms.issubset(caller_perms):
+                raise ForbiddenError(
+                    "Cannot issue an API key for a user whose permissions exceed your own."
+                )
+
         return int(row[0])
 
     async def create_api_key(
@@ -169,6 +197,23 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         """
         # SECURITY FIX: Prevent duplicate API key names within the same tenant
         from sqlalchemy import select
+
+        # P0.1: Wildcard "admin" scope requires superuser authority. Checked
+        # lazily only when requested so default self-service keys pay 0 queries.
+        requested_scopes = {s.lower() for s in (api_key_data.scopes or []) if isinstance(s, str)}
+        if "admin" in requested_scopes:
+            from src.app.modules.users.models import User
+
+            caller_su_row = (
+                await self.db.execute(
+                    select(User.is_superuser).where(
+                        User.id == user_id,
+                        User.is_deleted.is_(False),
+                    )
+                )
+            ).first()
+            if not (caller_su_row is not None and bool(caller_su_row[0])):
+                raise ForbiddenError("Only a superuser may issue an API key with the wildcard 'admin' scope.")
 
         # Resolved BEFORE the write so a bad target costs one read and no row.
         # Everything below this line is about the OWNER, not the caller.

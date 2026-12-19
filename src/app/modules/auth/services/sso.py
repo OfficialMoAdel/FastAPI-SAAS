@@ -1,4 +1,3 @@
-import uuid
 from typing import Any, cast
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -129,13 +128,27 @@ class SSOService:
                 logger.error("invalid_microsoft_sso_config", error=str(exc))
                 raise ValidationError("Microsoft SSO is misconfigured: tenant_id must be a tenant GUID") from exc
         if provider_name == SSOProvider.APPLE:
+            # P0.6: get_decrypted_settings() returns team_id/key_id inside
+            # additional_config and stores the encrypted .p8 signing key in
+            # client_secret (Apple uses a generated JWT rather than a static
+            # client_secret). Fallback to top-level keys only for direct test
+            # dict callers.
+            config = settings.get("additional_config") or {}
+            team_id = config.get("team_id") or settings.get("team_id")
+            key_id = config.get("key_id") or settings.get("key_id")
+            private_key = settings.get("client_secret") or settings.get("private_key")
+            if not team_id or not key_id or not private_key:
+                raise ValidationError(
+                    "Apple SSO is misconfigured: team_id and key_id (in additional_config) "
+                    "and the .p8 private key (in encrypted client_secret) are required"
+                )
             return AppleProvider(
                 client_id=settings["client_id"],
-                client_secret=settings.get("client_secret", ""),
+                client_secret="",
                 redirect_uri=redirect_uri,
-                team_id=settings["team_id"],
-                key_id=settings["key_id"],
-                private_key=settings["private_key"],
+                team_id=str(team_id),
+                key_id=str(key_id),
+                private_key=str(private_key),
             )
         raise ValidationError(f"Provider '{provider_name}' is not supported yet")
 
@@ -536,32 +549,8 @@ class SSOService:
                                 "Registration is closed for this tenant. "
                                 "Ask an administrator to create your account."
                             )
-                        current_tenant = get_current_tenant()
-                        if not current_tenant:
-                            # Auto-create a personal tenant for organic SSO signups
-                            from src.app.modules.tenants import Tenant as TenantModel
-                            from src.app.modules.tenants import get_tenant_service
-                            from src.app.modules.tenants.schemas import TenantCreate
-
-                            tenant_svc = get_tenant_service(db)
-
-                            base_slug = "".join(c for c in user_info.email.split("@")[0] if c.isalnum()).lower()
-                            if not base_slug:
-                                base_slug = "workspace"
-
-                            slug = f"{base_slug}-{str(uuid.uuid4())[:8]}"
-                            tenant_name = f"{user_info.name or base_slug}'s Workspace"
-
-                            tenant_in = TenantCreate(name=tenant_name, slug=slug)
-                            new_tenant_dict = await tenant_svc.create_tenant(tenant_in)
-
-                            # Retrieve ORM object to set in context
-                            tenant_orm = await db.get(TenantModel, new_tenant_dict["id"])
-                            if not tenant_orm:
-                                raise ValidationError("Failed to create personal tenant")
-
-                            set_current_tenant(cast(TenantLike, tenant_orm))
-
+                        # P1.3.4: current_tenant was already asserted non-None at
+                        # callback entry; the legacy auto-tenant branch was unreachable.
                         found_user_data = await self._create_sso_user(db, user_info)
                         user_id = found_user_data.id if hasattr(found_user_data, "id") else found_user_data["id"]
                         await self._link_account(db, user_id, provider, user_info)
@@ -648,8 +637,14 @@ class SSOService:
         import string
 
         base_username = user_info.email.split("@")[0]
-        # Ensure username is lowercase and alphanumeric
-        clean_base = "".join(c for c in base_username if c.isalnum()).lower()
+        # P1.3.4: Ensure username is lowercase, alphanumeric, never all-digits,
+        # and stays well within UserCreate's length bounds; normalize name to
+        # [2, 100] chars so provider display names never trigger Pydantic 422.
+        clean_base = "".join(c for c in base_username if c.isascii() and c.isalnum()).lower()[:24]
+        if not clean_base or clean_base.isdigit():
+            clean_base = f"u{clean_base}"
+        raw_name = (user_info.name or base_username or "SSO User").strip()
+        safe_name = raw_name[:100] if len(raw_name) >= 2 else "SSO User"
 
         user_svc = UserService(db)
 
@@ -657,7 +652,7 @@ class SSOService:
         max_retries = 3
         for attempt in range(max_retries):
             random_suffix = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(4))
-            username = f"{clean_base}{random_suffix}"[:30]  # Limit length
+            username = f"{clean_base}{random_suffix}"[:30]  # Fits UserCreate max_length=50
 
             # Generate a secure random password that satisfies complexity requirements
             # so that even if the process crashes before the sentinel is set, the account is safe.
@@ -675,7 +670,7 @@ class SSOService:
                 email=user_info.email,
                 username=username,
                 password=secure_temp_password,
-                name=user_info.name or base_username,
+                name=safe_name,
             )
 
             try:

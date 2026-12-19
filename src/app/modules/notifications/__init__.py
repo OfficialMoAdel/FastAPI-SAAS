@@ -15,7 +15,10 @@ from src.app.modules.notifications.models import (
     Notification,
     NotificationStatus,
 )
-from src.app.modules.notifications.service import NotificationService
+from src.app.modules.notifications.service import (
+    NotificationService,
+    validate_required_email_templates,
+)
 
 __all__ = [
     "EmailAttachment",
@@ -30,4 +33,5 @@ __all__ = [
     "get_email_provider",
     "reset_email_provider",
     "set_email_provider",
+    "validate_required_email_templates",
 ]

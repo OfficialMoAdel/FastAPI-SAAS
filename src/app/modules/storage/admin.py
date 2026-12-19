@@ -156,7 +156,11 @@ class StorageAdminService:
                 if data.provider is not None
                 else StorageProviderType(settings.provider)
             )
+            # P1.5.2: Release the read transaction before the up-to-10s S3/Azure
+            # network probe so a slow endpoint cannot pin a pooled DB connection.
+            await self.db.rollback()
             await self._validate_credentials(provider_type, new_credentials, tenant_id)
+            settings = await self.get_settings_or_raise(tenant_id)
 
             credentials_json = str(json_dumps(new_credentials, as_str=True))
             encryption = get_encryption()
@@ -180,6 +184,8 @@ class StorageAdminService:
 
         await self.db.commit()
         await self.db.refresh(settings)
+        # P1.5.3: Evict and close superseded cached provider clients for this tenant.
+        await close_tenant_cached_providers(tenant_id, keep_updated_at=settings.updated_at)
 
         logger.info("Storage settings updated for tenant", tenant_id=str(tenant_id), provider=settings.provider)
         return settings
@@ -335,6 +341,32 @@ class StorageAdminService:
         )
 
 
+async def close_tenant_cached_providers(
+    tenant_id: UUID,
+    *,
+    keep_updated_at: datetime | None = None,
+) -> int:
+    """Close and evict superseded cached storage providers for ``tenant_id`` (P1.5.3)."""
+    stale_keys = [
+        key
+        for key in list(_PROVIDER_CACHE.keys())
+        if key[0] == tenant_id and (keep_updated_at is None or key[1] != keep_updated_at)
+    ]
+    closed = 0
+    for key in stale_keys:
+        provider = _PROVIDER_CACHE.pop(key, None)
+        if provider is None:
+            continue
+        try:
+            await provider.close()
+            closed += 1
+        except (OSError, RuntimeError, TimeoutError) as e:
+            get_logger(__name__).warning(
+                "Failed to close evicted storage provider", tenant=str(tenant_id), error=str(e)
+            )
+    return closed
+
+
 async def close_cached_providers() -> int:
     """Close and drop every provider held in ``_PROVIDER_CACHE``.
 
@@ -362,4 +394,4 @@ async def close_cached_providers() -> int:
     return closed
 
 
-__all__ = ["ResolvedStorage", "StorageAdminService", "close_cached_providers"]
+__all__ = ["ResolvedStorage", "StorageAdminService", "close_cached_providers", "close_tenant_cached_providers"]

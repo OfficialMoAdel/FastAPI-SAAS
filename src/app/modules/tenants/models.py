@@ -2,7 +2,7 @@ import uuid as uuid_pkg
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Integer, String, text
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, String, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from uuid6 import uuid7
@@ -123,6 +123,41 @@ class Tenant(Base):
     products: Mapped[list["Product"]] = relationship(back_populates="tenant", init=False, lazy="noload")
     ai_chat_sessions: Mapped[list["AIChatSession"]] = relationship(back_populates="tenant", init=False, lazy="noload")
     ai_token_usage: Mapped[list["AITokenUsage"]] = relationship(back_populates="tenant", init=False, lazy="noload")
+
+
+class TenantInvitation(Base, kw_only=True):
+    """Signed single-use invitation for a teammate to join a tenant workspace (P1.7.1)."""
+
+    __tablename__ = "tenant_invitations"
+    __table_args__ = (Index("idx_tenant_invitations_tenant_email", "tenant_id", "email"),)
+
+    id: Mapped[uuid_pkg.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        insert_default=uuid7,
+        server_default=text("gen_random_uuid()"),
+        init=False,
+    )
+    tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    email: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    role_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("roles.id", ondelete="SET NULL"), index=True, nullable=True, default=None
+    )
+    invited_by_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True, default=None
+    )
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default_factory=lambda: datetime.now(UTC), nullable=False, init=False
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=None, nullable=True, onupdate=lambda: datetime.now(UTC), init=False
+    )
 
 
 # A-M6: registration note. This module deliberately does NOT force-import the

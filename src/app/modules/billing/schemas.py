@@ -70,8 +70,10 @@ class SubscriptionPlanCreate(BaseCreate):
     description: str | None = None
     stripe_price_id_monthly: Annotated[str | None, Field(max_length=255)] = None
     stripe_price_id_yearly: Annotated[str | None, Field(max_length=255)] = None
-    price_monthly_cents: Annotated[int, Field(gt=0)]
-    price_yearly_cents: Annotated[int, Field(gt=0)]
+    # P1.1.1: ge=0 permits $0 Free plans; optional tier_id links plan -> Tier.
+    price_monthly_cents: Annotated[int, Field(ge=0)]
+    price_yearly_cents: Annotated[int, Field(ge=0)]
+    tier_id: int | None = None
     currency: Annotated[str, Field(min_length=3, max_length=3)] = "usd"
     features: list[str] = []
     sort_order: int = 0
@@ -92,8 +94,9 @@ class SubscriptionPlanUpdate(BaseUpdate):
     description: str | None = None
     stripe_price_id_monthly: str | None = None
     stripe_price_id_yearly: str | None = None
-    price_monthly_cents: Annotated[int | None, Field(gt=0)] = None
-    price_yearly_cents: Annotated[int | None, Field(gt=0)] = None
+    price_monthly_cents: Annotated[int | None, Field(ge=0)] = None
+    price_yearly_cents: Annotated[int | None, Field(ge=0)] = None
+    tier_id: int | None = None
     currency: Annotated[str | None, Field(min_length=3, max_length=3)] = None
     features: list[str] | None = None
     sort_order: int | None = None
@@ -105,6 +108,7 @@ class SubscriptionPlanRead(BaseRead):
     """Schema for reading a subscription plan."""
 
     tenant_id: UUID
+    tier_id: int | None = None
     name: str
     description: str | None
     stripe_price_id_monthly: str | None
@@ -257,7 +261,7 @@ class UserSubscriptionRead(BaseRead):
     """Schema for reading a user subscription."""
 
     tenant_id: UUID
-    user_id: int
+    user_id: int | None
     subscription_plan_id: int
     stripe_subscription_id: str | None
     status: str
@@ -285,7 +289,7 @@ BillingRecordStatus = Literal["succeeded", "failed", "pending", "refunded"]
 class BillingRecordCreate(BaseCreate):
     """Schema for creating a billing record (internal use)."""
 
-    user_id: int
+    user_id: int | None
     user_subscription_id: int | None = None
     stripe_payment_intent_id: str | None = None
     stripe_invoice_id: str | None = None
@@ -306,7 +310,7 @@ class BillingRecordRead(BaseRead):
     """Schema for reading a billing record."""
 
     tenant_id: UUID
-    user_id: int
+    user_id: int | None
     user_subscription_id: int | None
     stripe_payment_intent_id: str | None
     stripe_invoice_id: str | None

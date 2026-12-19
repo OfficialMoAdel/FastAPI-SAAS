@@ -47,6 +47,7 @@ def upgrade() -> None:
         "subscription_plans",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
         sa.Column("tenant_id", sa.UUID(), nullable=False),
+        sa.Column("tier_id", sa.Integer(), nullable=True),
         sa.Column("name", sa.String(length=100), nullable=False),
         sa.Column("description", sa.Text(), nullable=True),
         sa.Column("price_monthly_cents", sa.Integer(), nullable=False),
@@ -64,8 +65,12 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(
             ["tenant_id"], ["tenants.id"], name=op.f("fk_subscription_plans_tenant_id"), ondelete="CASCADE"
         ),
-        sa.CheckConstraint("price_monthly_cents > 0", name=op.f("ck_subscription_plans_price_monthly_positive")),
-        sa.CheckConstraint("price_yearly_cents > 0", name=op.f("ck_subscription_plans_price_yearly_positive")),
+        sa.ForeignKeyConstraint(
+            ["tier_id"], ["tier.id"], name=op.f("fk_subscription_plans_tier_id"), ondelete="SET NULL"
+        ),
+        # P1.1.1: Allow $0 Free plans (>= 0) instead of blocking them with > 0.
+        sa.CheckConstraint("price_monthly_cents >= 0", name=op.f("ck_subscription_plans_price_monthly_positive")),
+        sa.CheckConstraint("price_yearly_cents >= 0", name=op.f("ck_subscription_plans_price_yearly_positive")),
     )
     op.create_index("idx_subscription_plans_tenant", "subscription_plans", ["tenant_id"])
     op.create_index("idx_subscription_plans_active", "subscription_plans", ["tenant_id", "is_active"])
@@ -124,7 +129,7 @@ def upgrade() -> None:
         "user_subscriptions",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
         sa.Column("tenant_id", sa.UUID(), nullable=False),
-        sa.Column("user_id", sa.Integer(), nullable=False),
+        sa.Column("user_id", sa.Integer(), nullable=True),
         sa.Column("subscription_plan_id", sa.Integer(), nullable=False),
         sa.Column("stripe_subscription_id", sa.String(length=255), nullable=True),
         sa.Column("status", sa.String(length=50), nullable=False),
@@ -140,7 +145,7 @@ def upgrade() -> None:
             ["tenant_id"], ["tenants.id"], name=op.f("fk_user_subscriptions_tenant_id"), ondelete="CASCADE"
         ),
         sa.ForeignKeyConstraint(
-            ["user_id"], ["users.id"], name=op.f("fk_user_subscriptions_user_id"), ondelete="CASCADE"
+            ["user_id"], ["users.id"], name=op.f("fk_user_subscriptions_user_id"), ondelete="SET NULL"
         ),
         sa.ForeignKeyConstraint(
             ["subscription_plan_id"],
@@ -170,7 +175,7 @@ def upgrade() -> None:
         "billing_records",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
         sa.Column("tenant_id", sa.UUID(), nullable=False),
-        sa.Column("user_id", sa.Integer(), nullable=False),
+        sa.Column("user_id", sa.Integer(), nullable=True),
         sa.Column("user_subscription_id", sa.Integer(), nullable=True),
         sa.Column("amount_cents", sa.Integer(), nullable=False),
         sa.Column("currency", sa.String(length=3), nullable=False, server_default=sa.text("'usd'")),
@@ -186,7 +191,7 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(
             ["tenant_id"], ["tenants.id"], name=op.f("fk_billing_records_tenant_id"), ondelete="CASCADE"
         ),
-        sa.ForeignKeyConstraint(["user_id"], ["users.id"], name=op.f("fk_billing_records_user_id"), ondelete="CASCADE"),
+        sa.ForeignKeyConstraint(["user_id"], ["users.id"], name=op.f("fk_billing_records_user_id"), ondelete="SET NULL"),
         sa.ForeignKeyConstraint(
             ["user_subscription_id"],
             ["user_subscriptions.id"],

@@ -28,10 +28,10 @@ _PASSWORD_SPECIAL_RE = re.compile(r"[^a-zA-Z0-9]")
 class UserBase(BaseModel):
     """Base schema with common user fields."""
 
-    name: Annotated[str, Field(min_length=2, max_length=30, examples=["User Userson"])]
+    name: Annotated[str, Field(min_length=2, max_length=100, examples=["User Userson"])]
     username: Annotated[
         str,
-        Field(min_length=2, max_length=20, pattern=r"^[a-z0-9]+$", examples=["userson"]),
+        Field(min_length=2, max_length=50, pattern=r"^[a-z0-9]+$", examples=["userson"]),
     ]
     email: Annotated[EmailStr, Field(examples=["user.userson@example.com"])]
 
@@ -87,10 +87,10 @@ class UserCreateInternal(UserBase):
 class UserUpdateInternal(BaseUpdate):
     """Internal schema for updating users with timestamp."""
 
-    name: Annotated[str | None, Field(min_length=2, max_length=30, examples=["User Userberg"], default=None)]
+    name: Annotated[str | None, Field(min_length=2, max_length=100, examples=["User Userberg"], default=None)]
     username: Annotated[
         str | None,
-        Field(min_length=2, max_length=20, pattern=r"^[a-z0-9]+$", examples=["userberg"], default=None),
+        Field(min_length=2, max_length=50, pattern=r"^[a-z0-9]+$", examples=["userberg"], default=None),
     ]
     email: Annotated[EmailStr | None, Field(examples=["user.userberg@example.com"], default=None)]
 
@@ -278,10 +278,10 @@ class UserCreate(UserBase, BaseCreate):
 class UserUpdate(BaseUpdate):
     """API request schema for updating a user."""
 
-    name: Annotated[str | None, Field(min_length=2, max_length=30, examples=["User Userberg"], default=None)]
+    name: Annotated[str | None, Field(min_length=2, max_length=100, examples=["User Userberg"], default=None)]
     username: Annotated[
         str | None,
-        Field(min_length=2, max_length=20, pattern=r"^[a-z0-9]+$", examples=["userberg"], default=None),
+        Field(min_length=2, max_length=50, pattern=r"^[a-z0-9]+$", examples=["userberg"], default=None),
     ]
     email: Annotated[EmailStr | None, Field(examples=["user.userberg@example.com"], default=None)]
 

@@ -157,10 +157,12 @@ class TestAfterCreationTheSlugResolves:
 
         session = MagicMock()
         session.execute = AsyncMock(return_value=_scalar_result(db_tenant))
-        session.connection = AsyncMock(return_value=MagicMock())
+        conn = AsyncMock()
+        conn.sync_connection = MagicMock()
+        conn.sync_connection.info = {}
+        session.connection = AsyncMock(return_value=conn)
 
-        with patch("src.app.core.db.rls.bypass_rls", _bypass):
-            resolved = await resolve_tenant_by_slug(_SLUG, session_factory=_factory(session), redis_client=None)
+        resolved = await resolve_tenant_by_slug(_SLUG, session_factory=_factory(session), redis_client=None)
         assert resolved is not None and resolved.tenant_slug == _SLUG
         session.execute.assert_awaited(), "a negative hit would have skipped the DB"
 

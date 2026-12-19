@@ -306,6 +306,10 @@ class _GrantHarness:
     def __init__(self, inner: MagicMock):
         self._inner = inner
         self.db = inner.db
+        if not isinstance(getattr(self.db, "begin_nested", None), MagicMock) or isinstance(
+            getattr(self.db, "begin_nested", None), AsyncMock
+        ):
+            self.db.begin_nested = MagicMock(return_value=AsyncMock())
         self.tenant_id = UUID_()
 
     async def get_role(self, role_id):

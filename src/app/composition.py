@@ -116,6 +116,13 @@ async def _start_permission_graph_gate() -> None:
     ensure_permission_graph_registered()
 
 
+async def _start_email_templates_gate() -> None:
+    """P0.7: verify every built-in email template exists and compiles at boot."""
+    from src.app.modules.notifications import validate_required_email_templates
+
+    await asyncio.to_thread(validate_required_email_templates)
+
+
 async def _start_mfa_fernet_warm() -> None:
     """Derive the MFA Fernet key at BOOT instead of on the first MFA request.
 
@@ -278,17 +285,20 @@ async def _remove_init_event(app: FastAPI) -> None:
 
 
 async def _dispose_engine() -> None:
-    # Dispose database engine to release connection pool
+    # Dispose database engines (main + dedicated RLS audit engine) to release pools
     import src.app.core.db.database as db_module
 
     try:
         engine = db_module.get_async_engine()
         await engine.dispose()
+        if db_module._audit_engine is not None:
+            await db_module._audit_engine.dispose()
     except Exception as exc:  # noqa: BLE001
         # R1-17: engine may not exist if startup failed — but a real dispose
         # failure must be visible, not swallowed.
         logger.warning("engine_dispose_failed", error=str(exc))
     db_module._async_engine = None
+    db_module._audit_engine = None
 
 
 async def _close_sso_http_client() -> None:
@@ -395,6 +405,7 @@ def lifespan_factory(
             StartupPhase("tenant_model_gate", _start_tenant_model_gate, None),
             StartupPhase("permission_graph_gate", _start_permission_graph_gate, None),
             StartupPhase("permission_catalog_reconcile", _start_permission_catalog_reconcile, None),
+            StartupPhase("email_templates_gate", _start_email_templates_gate, None),
             # §9: pay MFA Fernet PBKDF2 derivation at boot, off the loop,
             # instead of during the first MFA verification.
             StartupPhase("mfa_fernet_warm", _start_mfa_fernet_warm, None),
@@ -699,6 +710,7 @@ def import_l1_owner_modules() -> None:
     from src.app.core.cache.l1 import import_l1_core_owner_modules
 
     import_l1_core_owner_modules()
+    from src.app.modules.rbac import RoleService as _RoleService  # noqa: F401
     from src.app.modules.users import cache as _users_cache  # noqa: F401
 
 

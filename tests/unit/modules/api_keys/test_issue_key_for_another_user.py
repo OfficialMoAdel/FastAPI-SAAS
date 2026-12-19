@@ -114,7 +114,8 @@ class TestTheCommonPathIsUnchanged:
 class TestIssuingForSomebodyElse:
     @pytest.mark.asyncio
     async def test_the_key_and_the_audit_both_name_the_target(self) -> None:
-        service, db = _service([(TARGET_ID, True)])
+        # Target row: (id, is_active, is_superuser); caller row: (is_superuser,)
+        service, db = _service([(TARGET_ID, True, False), (True,)])
         _response, audit_spy = await _create(service, _body(user_id=TARGET_ID))
 
         assert db.add.call_args[0][0].user_id == TARGET_ID

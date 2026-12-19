@@ -140,33 +140,38 @@ async def test_bypass_rls_audit_error(mock_session, mock_connection):
         async with bypass_rls(mock_session, reason="test"):
             pass
 
-    # Verify set_config (bypass) was still applied and cleared on the session
-    # connection even though the audit write aborted the bypass.
-    assert mock_connection.execute.call_count == 2  # set_config set + reset
+    # P0.3: Audit runs BEFORE set_config('app.bypass_rls', 'true', false),
+    # so an audit failure never enables the bypass GUC on the connection at all.
+    assert mock_connection.execute.call_count == 0
 
 
 @pytest.mark.asyncio
 async def test_write_bypass_audit_coerces_user_id():
-    """Digit user_ids are stored as ints; non-digit ids move into `reason`."""
+    """P0.3: user_id is normalized to str (<=100 chars) matching VARCHAR(100) on the dedicated audit engine."""
     from src.app.core.db.rls import _write_bypass_audit
 
     audit_conn = AsyncMock()
     audit_cm = MagicMock()
     audit_cm.__aenter__ = AsyncMock(return_value=audit_conn)
     audit_cm.__aexit__ = AsyncMock(return_value=False)
+    mock_engine = MagicMock()
+    mock_engine.connect.return_value = audit_cm
 
-    with patch("src.app.core.db.database.async_engine") as mock_engine:
-        mock_engine.connect.return_value = audit_cm
-
+    with patch("src.app.core.db.database.get_audit_engine", return_value=mock_engine):
         await _write_bypass_audit("42", "numeric actor")
         params = audit_conn.execute.call_args[0][1]
-        assert params["user_id"] == 42
+        assert params["user_id"] == "42"
+        assert isinstance(params["user_id"], str)
         assert params["reason"] == "numeric actor"
 
         await _write_bypass_audit("user-123", "string actor")
         params = audit_conn.execute.call_args[0][1]
-        assert params["user_id"] is None
-        assert "actor=user-123" in params["reason"]
+        assert params["user_id"] == "user-123"
+        assert params["reason"] == "string actor"
+
+        await _write_bypass_audit("x" * 150, "overlong actor")
+        params = audit_conn.execute.call_args[0][1]
+        assert params["user_id"] == "x" * 100
 
         await _write_bypass_audit(None, "anonymous")
         params = audit_conn.execute.call_args[0][1]

@@ -37,7 +37,9 @@ def upgrade() -> None:
     op.create_index("ix_tenants_slug", "tenants", ["slug"], unique=True)
     op.create_index("idx_tenants_slug_lower", "tenants", [sa.text("lower(slug)")])
 
-    # Seed system tenant (id: 00000000-0000-0000-0000-000000000000) for system-level audit logs and RLS bypass
+    # Seed system tenant (id: 00000000-0000-0000-0000-000000000000) for system-level audit logs and RLS bypass.
+    # P0.2: is_active=false so it can never be routed as a live HTTP tenant while
+    # preserving FK referential integrity for system-level audit_logs rows.
     op.execute(
         """
         INSERT INTO tenants (id, name, slug, is_active, created_at, updated_at)
@@ -45,7 +47,7 @@ def upgrade() -> None:
             '00000000-0000-0000-0000-000000000000'::UUID,
             'System',
             'system',
-            true,
+            false,
             now(),
             now()
         )

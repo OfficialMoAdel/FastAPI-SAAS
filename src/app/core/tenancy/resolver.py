@@ -53,6 +53,26 @@ _UNSET: Any = object()
 _SLUG_RE = re.compile(r"^[a-z0-9\-]+$")
 MAX_SLUG_LENGTH = 64
 
+# P0.2: Reserved internal sentinels must never resolve as routable HTTP tenants.
+# The seeded 'system' tenant (UUID(int=0)) exists solely for FK integrity on
+# system-level audit logs and collides with NO_TENANT / SYSTEM_TENANT_ID.
+RESERVED_TENANT_SLUGS: frozenset[str] = frozenset({"system"})
+RESERVED_TENANT_IDS: frozenset[uuid.UUID] = frozenset({uuid.UUID(int=0)})
+
+
+def is_reserved_tenant(slug: str | None = None, tenant_id: Any = None) -> bool:
+    """Return True if *slug* or *tenant_id* refers to a reserved internal sentinel."""
+    if slug is not None and normalize_slug(slug) in RESERVED_TENANT_SLUGS:
+        return True
+    if tenant_id is not None:
+        try:
+            uid = tenant_id if isinstance(tenant_id, uuid.UUID) else uuid.UUID(str(tenant_id))
+            if uid in RESERVED_TENANT_IDS:
+                return True
+        except (ValueError, TypeError, AttributeError):
+            pass
+    return False
+
 
 def is_valid_slug(slug: str) -> bool:
     """Return True when ``slug`` is a well-formed tenant slug."""
@@ -114,6 +134,13 @@ def tenant_context_from_cache_data(slug: str, data: dict[str, Any]) -> TenantCon
     return parsed
 
 
+def _reject_if_reserved(context: TenantContext | None) -> TenantContext | None:
+    """Return None when a resolved TenantContext belongs to a reserved sentinel."""
+    if context is None or is_reserved_tenant(slug=context.tenant_slug, tenant_id=context.tenant_id):
+        return None
+    return context
+
+
 def _parse_l1_entry(slug: str, data: dict[str, Any]) -> TenantContext | None:
     """Parse a cached tenant payload, dropping the entry when it cannot be parsed.
 
@@ -132,7 +159,7 @@ def _parse_l1_entry(slug: str, data: dict[str, Any]) -> TenantContext | None:
         memo) by the time None is returned.
     """
     try:
-        return tenant_context_from_cache_data(slug, data)
+        return _reject_if_reserved(tenant_context_from_cache_data(slug, data))
     except Exception as e:  # noqa: BLE001 - a corrupt entry must not break resolution
         logger.warning("tenant_l1_cache_entry_corrupt", slug=slug, error=str(e))
         invalidate_tenant_l1(slug)
@@ -168,6 +195,9 @@ async def resolve_tenant_by_slug(
         unknown, or negatively-cached slug.
     """
     if not is_valid_slug(slug):
+        return None
+    if is_reserved_tenant(slug=slug):
+        logger.warning("tenant_resolution_reserved_slug_rejected", slug=slug)
         return None
 
     # L1: in-memory caches. D.6: the negative marker lives in its OWN cache, so
@@ -220,47 +250,26 @@ async def resolve_tenant_by_slug(
                             raise ValueError("Corrupt tenant cache payload: expected dict")
                         _L1_TENANT_CACHE[slug] = data
                         _L1_TENANT_PARSED.pop(slug, None)
-                        context = tenant_context_from_cache_data(slug, data)
-                        return context
+                        return _reject_if_reserved(tenant_context_from_cache_data(slug, data))
                 except Exception as e:  # noqa: BLE001 - L2 miss falls to DB
                     logger.warning("tenant_l2_cache_read_failed", error=str(e))
 
-            # L3: database fallback (RLS bypass: resolution precedes context).
+            # L3: database fallback.
+            # P0.3: ``tenants`` is NOT in TENANT_TABLES (migration 08) and has
+            # no RLS policy, so wrapping this lookup in ``bypass_rls()`` checked
+            # out a second DB connection and flooded rls_audit_log for zero
+            # security benefit. Assert a clean unscoped RLS context before and
+            # after the query instead.
             factory = session_factory if session_factory is not None else local_session
             async with factory() as session:
-                from src.app.core.db.rls import (
-                    RLSAuditFailureError,
-                    bypass_rls,
-                    clear_rls_context,
-                )
+                from src.app.core.db.rls import clear_rls_context
 
                 # Row type from the application seam; see core.tenancy.models.
                 tenant_model = require_tenant_model()
                 stmt = select(tenant_model).where(tenant_model.slug == slug)
-                try:
-                    async with bypass_rls(session, reason="Tenant resolution via resolver"):
-                        result = await session.execute(stmt)
-                except RLSAuditFailureError as e:
-                    # Q-M9: typed catch — the audited bypass is unavailable;
-                    # fall back to the standard query (this lookup needs no
-                    # bypass when RLS context is absent).
-                    logger.error(
-                        "RLS bypass audit failed during tenant resolution, falling back to standard query",
-                        error=str(e),
-                    )
-                    # The connection state is ASSERTED, not assumed. The
-                    # bypass flag was already cleared by `bypass_rls`'s
-                    # finally, and the tenant GUC is empty because
-                    # resolution precedes tenant binding — but "should be" is
-                    # not an assertion, and a stale scope left on a pooled
-                    # connection would silently narrow (or widen) this
-                    # lookup. Clearing puts the connection in the fail-closed
-                    # unscoped state; the tenants table carries no RLS policy
-                    # (migration 08's TENANT_TABLES does not list it), so the
-                    # row stays visible there.
-                    conn = await session.connection()
-                    await clear_rls_context(conn)
-                    result = await session.execute(stmt)
+                conn = await session.connection()
+                await clear_rls_context(conn)
+                result = await session.execute(stmt)
                 tenant = result.scalar_one_or_none()
 
                 # SECURITY: clear RLS context before returning conn to pool.
@@ -308,18 +317,16 @@ async def resolve_tenant_by_slug(
 
                 if tenant is None:
                     return None
-                # A Tenant row satisfies TenantLike — it has all four fields —
-                # but mypy cannot match a declarative model structurally,
-                # because its columns are Mapped[...] descriptors rather than
-                # plain attributes. This edge is next in the H-5 queue; when
-                # the Tenant import here goes, the cast goes with it.
-                return TenantContext.from_model(cast("TenantLike", tenant))
+                return _reject_if_reserved(TenantContext.from_model(cast("TenantLike", tenant)))
 
 
 __all__ = [
     "MAX_SLUG_LENGTH",
+    "RESERVED_TENANT_IDS",
+    "RESERVED_TENANT_SLUGS",
     "TENANT_CACHE_TTL",
     "invalidate_tenant_l1",
+    "is_reserved_tenant",
     "is_valid_slug",
     "negative_cache_key",
     "normalize_slug",

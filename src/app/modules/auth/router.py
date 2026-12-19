@@ -37,9 +37,15 @@ from src.app.modules.auth.schemas import (
     SessionCountResponse,
     SessionInfo,
     SessionListResponse,
+    WorkspaceSignupRequest,
+    WorkspaceSignupResponse,
 )
 from src.app.modules.auth.services.email_verification import EmailVerificationService
 from src.app.modules.auth.services.passwords import PasswordLifecycleService
+from src.app.modules.auth.services.workspace_signup import (
+    WorkspaceSignupService,
+    get_workspace_signup_service,
+)
 from src.app.modules.users import UserService
 from src.app.modules.users import get_user_service as _get_user_service
 from src.app.modules.users.schemas import UserCreate, UserReadPublic
@@ -144,6 +150,21 @@ async def register(
         )
 
     return await user_service.create(user, email_verifier=make_email_verifier(db))
+
+
+@router.post(
+    "/signup-workspace",
+    response_model=WorkspaceSignupResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(check_auth_rate_limit)],
+)
+async def signup_workspace(
+    body: WorkspaceSignupRequest,
+    db: Annotated[AsyncSession, Depends(async_get_db)],
+    service: Annotated[WorkspaceSignupService, Depends(get_workspace_signup_service)],
+) -> WorkspaceSignupResponse:
+    """Self-serve B2B workspace signup (feature-flagged via AUTH_SELF_SERVE_WORKSPACE_SIGNUP)."""
+    return await service.signup_workspace(db=db, data=body)
 
 
 @router.post("/refresh", response_model=RefreshTokenResponse, dependencies=[Depends(check_auth_rate_limit)])

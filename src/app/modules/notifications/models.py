@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Optional
 
 from sqlalchemy import (
+    Boolean,
     DateTime,
     Enum,
     ForeignKey,
@@ -13,6 +14,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -85,9 +87,17 @@ class Notification(Base, UUIDMixin):
         comment="Recipient email address",
     )
     subject: Mapped[str] = mapped_column(
-        String(255),
+        String(500),
         nullable=False,
         comment="Email subject line",
+    )
+    # P1.6: Map existing 07_observability columns (body, retry_count, metadata)
+    # so orphaned PENDING outbox rows can be re-enqueued and scrubbed on SENT.
+    body: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        default=None,
+        comment="Rendered HTML body persisted while PENDING for outbox replay; scrubbed on SENT",
     )
 
     # Delivery Status
@@ -119,6 +129,14 @@ class Notification(Base, UUIDMixin):
             "'recovery_window_exhausted'). NULL on a non-failed row. Operators filter "
             "on this instead of parsing the subject text."
         ),
+    )
+    retry_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+        init=False,
+        comment="Number of recovery re-enqueue attempts",
     )
 
     # Relationships
@@ -204,7 +222,7 @@ class EmailTemplateOverride(Base, UUIDMixin):
         comment="Template name to override",
     )
     subject_override: Mapped[str | None] = mapped_column(
-        String(255),
+        String(500),
         nullable=True,
         comment="Custom subject line (null = use default)",
     )
@@ -212,6 +230,14 @@ class EmailTemplateOverride(Base, UUIDMixin):
         Text,
         nullable=False,
         comment="Custom HTML template content (Jinja2)",
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
+        init=False,
+        comment="Whether this template override is active",
     )
 
     # Relationships

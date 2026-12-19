@@ -36,6 +36,7 @@ _EXPECTED_CHANNELS = frozenset(
         "ban_l1",
         "bitmask_l1",
         "rate_limit_policy_l1",
+        "rbac_roles_l1",
         "tenant_l1",
     }
 )

@@ -344,27 +344,28 @@ async def rls_context(
 
 
 async def _write_bypass_audit(user_id: str | None, reason: str) -> None:
-    """Write the RLS bypass audit row on a DEDICATED connection (T2 FIX).
+    """Write the RLS bypass audit row on a DEDICATED audit engine (P0.3 / T2).
 
-    The INSERT runs outside the caller's transaction with an explicit COMMIT
-    so the trail survives request-scoped rollbacks.
+    Uses ``get_audit_engine()`` (a tiny isolated pool without the RLS checkout
+    listener) so a caller holding a main-pool connection inside ``bypass_rls``
+    can never self-deadlock under pool saturation, and commits independently so
+    the compliance trail survives request-scoped rollbacks.
 
-    rls_audit_log.user_id is an INTEGER column while callers pass app-level
-    identifiers that may be UUIDs/strings: digit strings are coerced to int,
-    anything else is preserved inside ``reason`` and stored as NULL so the
-    audit insert itself can never fail on a type mismatch.
+    P0.3 FIX: ``rls_audit_log.user_id`` is ``VARCHAR(100)`` (migration
+    07_observability). Previously this helper coerced digit strings to Python
+    ``int``, which asyncpg rejects with ``DataError`` against a ``VARCHAR``
+    column. Values are now normalized to ``str`` capped at 100 characters.
     """
-    from src.app.core.db.database import async_engine
+    from src.app.core.db.database import get_audit_engine
 
-    audit_user_id: int | None = None
+    audit_user_id: str | None = None
     if user_id is not None:
-        try:
-            audit_user_id = int(user_id)
-        except (TypeError, ValueError):
-            reason = f"{reason} | actor={user_id}"
-            audit_user_id = None
+        normalized = str(user_id).strip()
+        if normalized:
+            audit_user_id = normalized[:100]
 
-    async with async_engine.connect() as audit_conn:
+    audit_engine = get_audit_engine()
+    async with audit_engine.connect() as audit_conn:
         await audit_conn.execute(
             text("""
                 INSERT INTO rls_audit_log (user_id, reason, timestamp, ip_address)
@@ -388,7 +389,8 @@ async def bypass_rls(
     """
     Context manager that bypasses RLS for admin operations.
 
-    CRITICAL: All RLS bypasses are logged to audit trail.
+    CRITICAL: All RLS bypasses are logged to audit trail BEFORE enabling the
+    bypass GUC on the connection (P0.3).
 
     Args:
         session: Database session
@@ -419,7 +421,25 @@ async def bypass_rls(
     # a checkout forces the next checkout to re-assert fail-closed).
     mark_rls_dirty(connection)
 
+    bypass_applied = False
     try:
+        # P0.3 / T2 FIX: Write the mandatory audit row on the dedicated audit
+        # engine BEFORE enabling app.bypass_rls on the caller's connection.
+        # If the audit write fails, the bypass GUC is never set at all.
+        try:
+            await _write_bypass_audit(user_id, reason)
+        except Exception as audit_error:
+            # SECURITY FIX: Audit log failure MUST be fatal. If an attacker can force
+            # the audit log insertion to fail, they could bypass RLS silently.
+            logger.error(
+                "Failed to create RLS bypass audit log (FATAL)",
+                user_id=user_id,
+                reason=reason,
+                error=str(audit_error),
+            )
+            # Re-raise to abort the RLS bypass (Q-M9: typed, not string-matched)
+            raise RLSAuditFailureError(f"RLS bypass aborted due to audit log failure: {audit_error}") from audit_error
+
         # Store in session info for restoration upon new transactions
         if hasattr(session, "info"):
             session.info["rls_bypass"] = True
@@ -435,6 +455,7 @@ async def bypass_rls(
         # failed closed. Session-level is safe: bypass_rls' finally clears it,
         # and restore_rls_context resets it to '' on every pool checkout.
         await connection.execute(text(f"SELECT set_config('{RLS_BYPASS_VAR}', 'true', false)"))
+        bypass_applied = True
 
         # Log bypass event (CRITICAL for security audit)
         logger.warning(
@@ -443,27 +464,6 @@ async def bypass_rls(
             user_id=user_id,
             extra={"security_event": "rls_bypass"},
         )
-
-        # SECURITY FIX: Implement RLS bypass audit logging
-        # Log to rls_audit_log table for compliance and security investigation.
-        # T2 FIX: write on a DEDICATED connection + explicit COMMIT. Previously
-        # the INSERT ran on the request's autobegun transaction which was never
-        # committed (middleware path) or rolled back with the payload work, so
-        # most bypasses left no audit trail despite the MUST-be-fatal design.
-        try:
-            # T2 FIX: dedicated connection + explicit COMMIT (see helper).
-            await _write_bypass_audit(user_id, reason)
-        except Exception as audit_error:
-            # SECURITY FIX: Audit log failure MUST be fatal. If an attacker can force
-            # the audit log insertion to fail, they could bypass RLS silently.
-            logger.error(
-                "Failed to create RLS bypass audit log (FATAL)",
-                user_id=user_id,
-                reason=reason,
-                error=str(audit_error),
-            )
-            # Re-raise to abort the RLS bypass (Q-M9: typed, not string-matched)
-            raise RLSAuditFailureError(f"RLS bypass aborted due to audit log failure: {audit_error}") from audit_error
 
         yield session
 
@@ -476,12 +476,13 @@ async def bypass_rls(
             session.sync_session.info.pop("rls_bypass", None)
             session.sync_session.info.pop("rls_user_id", None)
 
-        try:
-            # K4/T3 FIX: clear at session level to match the session-level set.
-            await connection.execute(text(f"SELECT set_config('{RLS_BYPASS_VAR}', '', false)"))
-            logger.debug("RLS bypass cleared")
-        except Exception as e:
-            logger.warning("Failed to clear RLS bypass", error=str(e))
+        if bypass_applied:
+            try:
+                # K4/T3 FIX: clear at session level to match the session-level set.
+                await connection.execute(text(f"SELECT set_config('{RLS_BYPASS_VAR}', '', false)"))
+                logger.debug("RLS bypass cleared")
+            except Exception as e:
+                logger.warning("Failed to clear RLS bypass", error=str(e))
 
 
 async def get_current_tenant_id(connection: AsyncConnection) -> str | None:

@@ -64,9 +64,11 @@ class User(Base, kw_only=True):
         UUID(as_uuid=True), ForeignKey("tenants.id"), index=True, nullable=False
     )
 
-    name: Mapped[str] = mapped_column(String(30))
-    username: Mapped[str] = mapped_column(String(20), index=True)
-    email: Mapped[str] = mapped_column(String(50), index=True)  # Uniqueness now per-tenant via constraint
+    # P0.8: Aligned with 01_foundation.py (100 / 50 / 255) so ORM, create_all,
+    # and PostgreSQL migrations agree.
+    name: Mapped[str] = mapped_column(String(100))
+    username: Mapped[str] = mapped_column(String(50), index=True)
+    email: Mapped[str] = mapped_column(String(255), index=True)  # Uniqueness now per-tenant via constraint
     hashed_password: Mapped[str] = mapped_column(String)
 
     # B2: nullable, and NO Python-side default. The column used to default to
@@ -116,11 +118,14 @@ class User(Base, kw_only=True):
         back_populates="user", init=False, cascade="all, delete-orphan", lazy="noload"
     )
     # Billing & AI relationships (Phase 3/5)
+    # P0.8: Financial & compliance ledgers (user_subscriptions, billing_records,
+    # audit_logs) MUST NOT cascade-delete on user removal; DB FKs use
+    # ON DELETE SET NULL with passive_deletes=True to preserve immutable history.
     user_subscriptions: Mapped[list["UserSubscription"]] = relationship(
-        back_populates="user", init=False, cascade="all, delete-orphan", lazy="noload"
+        back_populates="user", init=False, passive_deletes=True, lazy="noload"
     )
     billing_records: Mapped[list["BillingRecord"]] = relationship(
-        back_populates="user", init=False, cascade="all, delete-orphan", lazy="noload"
+        back_populates="user", init=False, passive_deletes=True, lazy="noload"
     )
     ai_chat_sessions: Mapped[list["AIChatSession"]] = relationship(
         back_populates="user", init=False, cascade="all, delete-orphan", lazy="noload"
@@ -133,5 +138,5 @@ class User(Base, kw_only=True):
     )
     tier: Mapped["Tier | None"] = relationship(init=False, lazy="noload")
     audit_logs: Mapped[list["AuditLog"]] = relationship(
-        back_populates="user", init=False, cascade="all, delete-orphan", lazy="noload"
+        back_populates="user", init=False, passive_deletes=True, lazy="noload"
     )

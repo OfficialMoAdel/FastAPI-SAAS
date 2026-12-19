@@ -48,11 +48,8 @@ logger = get_logger(__name__)
 class Entitlement:
     """Non-HTTP limits for one tier (frozen value object).
 
-    Field values are today's effective behavior, centralized — not new
-    policy. Webhook-test (10/60) mirrors the webhooks fallback;
-    email quotas (100/min, 1000/hour) mirror the notifications P2-7
-    constants; storage defaults (10000 files, 10 GiB) mirror the
-    storage-settings schema defaults for new tenant settings rows.
+    P1.1.4: Differentiated per tier (FREE < BASIC < PRO < ENTERPRISE) while
+    keeping ``DEFAULT_ENTITLEMENT`` (FREE) equal to the historical safe defaults.
     """
 
     webhook_test_limit: int = 10
@@ -63,18 +60,42 @@ class Entitlement:
     email_hour_window_seconds: int = 3600
     storage_file_count: int = 10000
     storage_quota_bytes: int = 10 * 1024 * 1024 * 1024
+    ai_max_sessions: int = 100
+    ai_monthly_tokens: int = 250_000
 
 
 DEFAULT_ENTITLEMENT = Entitlement()
 
-# Per-tier table. Uniform today (current behavior is tier-agnostic for
-# every limit owned here) — differentiating a tier is a data change in
-# this table, not a code change in each consumer.
+# P1.1.4: Differentiated per-tier entitlement table.
 ENTITLEMENTS: dict[str, Entitlement] = {
     TierName.FREE.value: DEFAULT_ENTITLEMENT,
-    TierName.BASIC.value: DEFAULT_ENTITLEMENT,
-    TierName.PRO.value: DEFAULT_ENTITLEMENT,
-    TierName.ENTERPRISE.value: DEFAULT_ENTITLEMENT,
+    TierName.BASIC.value: Entitlement(
+        webhook_test_limit=30,
+        emails_per_minute=250,
+        emails_per_hour=2500,
+        storage_file_count=25_000,
+        storage_quota_bytes=25 * 1024 * 1024 * 1024,
+        ai_max_sessions=250,
+        ai_monthly_tokens=1_000_000,
+    ),
+    TierName.PRO.value: Entitlement(
+        webhook_test_limit=60,
+        emails_per_minute=500,
+        emails_per_hour=5000,
+        storage_file_count=100_000,
+        storage_quota_bytes=100 * 1024 * 1024 * 1024,
+        ai_max_sessions=500,
+        ai_monthly_tokens=5_000_000,
+    ),
+    TierName.ENTERPRISE.value: Entitlement(
+        webhook_test_limit=300,
+        emails_per_minute=2000,
+        emails_per_hour=20_000,
+        storage_file_count=1_000_000,
+        storage_quota_bytes=1024 * 1024 * 1024 * 1024,
+        ai_max_sessions=2000,
+        ai_monthly_tokens=50_000_000,
+    ),
 }
 
 

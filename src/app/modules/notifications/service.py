@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from jinja2 import FileSystemLoader, Template, TemplateNotFound
+from jinja2 import FileSystemLoader, Template, TemplateError, TemplateNotFound
 from jinja2.sandbox import SandboxedEnvironment
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,6 +38,42 @@ AUTH_CRITICAL_TEMPLATES: frozenset[str] = frozenset(
     }
 )
 
+# P0.7: Every built-in template the application references. Validated at boot
+# so a missing or syntax-broken template fails loudly instead of silently
+# returning HTTP 200 while background delivery errors out.
+REQUIRED_EMAIL_TEMPLATES: frozenset[str] = AUTH_CRITICAL_TEMPLATES | frozenset(
+    {
+        "welcome",
+        "email_changed",
+        "password_changed",
+        "two_factor_code",
+        "webhook_failed",
+        "invitation",
+    }
+)
+
+
+def validate_required_email_templates() -> list[str]:
+    """Verify every built-in email template exists and compiles in ``jinja_env``.
+
+    Returns the list of validated template filenames. Raises ``ValueError``
+    listing any missing or uncompilable templates.
+    """
+    validated: list[str] = []
+    missing_or_broken: list[str] = []
+    for name in sorted(REQUIRED_EMAIL_TEMPLATES):
+        filename = f"{name}.html.jinja2"
+        try:
+            jinja_env.get_template(filename)
+            validated.append(filename)
+        except (TemplateNotFound, TemplateError, OSError) as exc:
+            missing_or_broken.append(f"{filename}: {exc}")
+    if missing_or_broken:
+        raise ValueError(
+            "Required email templates missing or invalid: " + "; ".join(missing_or_broken)
+        )
+    return validated
+
 # Job-level ARQ retry schedule for send_email_task (transmission-level
 # retries happen inside with_retry; these delays govern worker re-runs when
 # the transmission budget is exhausted). Indexed by job_try - 1, so at the
@@ -66,6 +102,7 @@ EMAIL_RATE_LIMIT_HOUR_WINDOW_SECONDS: int = _DEFAULT_QUOTA.email_hour_window_sec
 # ever needed, add a body column first.
 NOTIFICATION_MAX_PENDING_AGE_HOURS: int = 24
 NOTIFICATION_RECOVERY_BATCH_SIZE: int = 100
+NOTIFICATION_MAX_RECOVERY_RETRIES: int = 3
 
 # D4: the machine-readable failure classes carried on
 # ``Notification.error_kind``. These are STABLE identifiers: an operator
@@ -387,13 +424,14 @@ class NotificationService:
         # Render template
         subject, html_content = await self.render_template(tenant_id, template_name, context)
 
-        # Create notification record
+        # Create notification record (P1.6: persist body for outbox replay; scrubbed in mark_sent)
         notification = Notification(
             tenant_id=tenant_id,
             user_id=user_id,
             template_name=template_name,
             to_email=to_email,
             subject=subject,
+            body=html_content,
             status=NotificationStatus.PENDING,
         )
         self.db.add(notification)
@@ -574,15 +612,14 @@ class NotificationService:
         return await self._accept_notification(tenant_id, to_email, template_name, context, user_id)
 
     async def mark_sent(self, notification_id: UUID) -> None:
-        """Mark notification as sent.
-
-        Args:
-            notification_id: Notification ID
-        """
+        """Mark notification as sent and scrub persisted HTML body (P1.6)."""
         notification = await self.db.get(Notification, notification_id)
         if notification:
             notification.status = NotificationStatus.SENT
             notification.sent_at = datetime.now(UTC)
+            # P1.6: Clear rendered body once delivered so sensitive links
+            # (password reset / magic link / verification) do not linger at rest.
+            notification.body = None
             await self.db.commit()
 
     async def mark_failed(self, notification_id: UUID, error_message: str) -> None:
@@ -1305,12 +1342,16 @@ async def recover_stuck_notifications(ctx: dict[str, Any]) -> int:
 
             result = await db.execute(stmt)
             notifications = result.scalars().all()
+            from redis.exceptions import RedisError
+
+            from src.app.core.utils.queue import pool as arq_pool
+
             # One round trip for the whole page, then one commit for the
             # sweep. A page whose jobs are all dead still costs one Redis
             # read, not one per row.
             jobs_live = await _notifications_jobs_live([notification.id for notification in notifications])
             for notification in notifications:
-                # D3: only sweep a row whose enqueue is provably lost. A row
+                # D3: only act on a row whose enqueue is provably lost. A row
                 # whose ARQ job still exists is queued or deferred — the
                 # worker will still deliver it, so sweeping it would destroy
                 # deliverable mail.
@@ -1320,6 +1361,45 @@ async def recover_stuck_notifications(ctx: dict[str, Any]) -> int:
                         notification_id=str(notification.id),
                     )
                     continue
+
+                # P1.6: Real outbox recovery — when the persisted HTML body is
+                # available, retries remain, and ARQ is reachable, re-enqueue
+                # the lost job instead of silently failing deliverable mail.
+                persisted_body = getattr(notification, "body", None)
+                current_retries = getattr(notification, "retry_count", None)
+                if (
+                    arq_pool is not None
+                    and isinstance(persisted_body, str)
+                    and bool(persisted_body)
+                    and isinstance(current_retries, int)
+                    and current_retries < NOTIFICATION_MAX_RECOVERY_RETRIES
+                ):
+                    next_retry = current_retries + 1
+                    try:
+                        await arq_pool.enqueue_job(
+                            "send_email_task",
+                            str(notification.id),
+                            notification.to_email,
+                            notification.subject,
+                            persisted_body,
+                            str(notification.tenant_id) if notification.tenant_id else None,
+                            _job_id=f"{notification.id}:recovery:{next_retry}",
+                        )
+                        notification.retry_count = next_retry
+                        recovered += 1
+                        logger.info(
+                            "notification_recovery_reenqueued",
+                            notification_id=str(notification.id),
+                            retry_count=next_retry,
+                        )
+                        continue
+                    except (RedisError, OSError, TimeoutError, ValueError, RuntimeError) as exc:
+                        logger.warning(
+                            "notification_recovery_reenqueue_failed",
+                            notification_id=str(notification.id),
+                            error=str(exc),
+                        )
+
                 notification.status = NotificationStatus.FAILED
                 notification.error_message = "Recovery window exhausted"
                 notification.error_kind = ERROR_KIND_RECOVERY_EXHAUSTED

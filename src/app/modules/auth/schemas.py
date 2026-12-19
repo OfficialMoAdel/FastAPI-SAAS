@@ -217,12 +217,27 @@ class SSOSettingsBase(BaseModel):
     is_enabled: bool = True
 
 
+def _reject_plaintext_private_key(additional_config: dict | None) -> dict | None:
+    """P0.6: forbid storing raw private keys in plaintext JSONB additional_config."""
+    if isinstance(additional_config, dict) and "private_key" in additional_config:
+        raise ValueError(
+            "Do not store 'private_key' in plaintext additional_config; "
+            "store the Apple .p8 private key in the encrypted 'client_secret' field."
+        )
+    return additional_config
+
+
 class SSOSettingsCreate(BaseCreate):
     provider: str
     additional_config: dict | None = None
     is_enabled: bool = True
     client_id: str
     client_secret: str
+
+    @field_validator("additional_config")
+    @classmethod
+    def validate_no_plaintext_private_key(cls, v: dict | None) -> dict | None:
+        return _reject_plaintext_private_key(v)
 
 
 class SSOSettingsCreateInternal(BaseCreate):
@@ -238,6 +253,11 @@ class SSOSettingsUpdate(BaseUpdate):
     client_secret: str | None = None
     additional_config: dict | None = None
     is_enabled: bool | None = None
+
+    @field_validator("additional_config")
+    @classmethod
+    def validate_no_plaintext_private_key(cls, v: dict | None) -> dict | None:
+        return _reject_plaintext_private_key(v)
 
 
 class SSOSettingsUpdateInternal(BaseUpdate):
@@ -634,6 +654,59 @@ class MFACompleteLoginResponse(BaseModel):
     message: str = "Login successful"
 
 
+# ============================================================================
+# Self-Serve Workspace Signup Schemas (P1.7.2)
+# ============================================================================
+
+
+class WorkspaceSignupRequest(BaseCreate):
+    """Request payload for atomic self-serve B2B workspace signup."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workspace_name: Annotated[str, Field(min_length=1, max_length=100, examples=["Acme Corp"])]
+    workspace_slug: Annotated[str, Field(min_length=3, max_length=50, examples=["acme-corp"])]
+    name: Annotated[str, Field(min_length=2, max_length=100, examples=["Alice Founder"])]
+    username: Annotated[str, Field(min_length=2, max_length=50, pattern=r"^[a-z0-9]+$", examples=["alice"])]
+    email: Annotated[EmailStr, Field(examples=["alice@acme.org"])]
+    password: Annotated[str, Field(min_length=8, max_length=72)]
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip().lower()
+        return v
+
+    @field_validator("workspace_slug", mode="before")
+    @classmethod
+    def normalize_slug(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip().lower()
+        return v
+
+    @field_validator("username")
+    @classmethod
+    def validate_username_not_numeric(cls, v: str) -> str:
+        if v.isdigit():
+            raise ValueError("Username cannot consist entirely of numbers")
+        return v
+
+
+class WorkspaceSignupResponse(BaseModel):
+    """Result of atomic self-serve workspace provisioning."""
+
+    tenant_id: UUID
+    tenant_slug: str
+    tenant_name: str
+    user_id: int
+    email: str
+    username: str
+    default_roles: list[str]
+    subscription_id: int | None = None
+    message: str = "Workspace created successfully"
+
+
 __all__ = [
     # Core Tokens & Session
     "Token",
@@ -710,4 +783,7 @@ __all__ = [
     "MFABackupCodesResponse",
     "MFACompleteLoginRequest",
     "MFACompleteLoginResponse",
+    # Workspace Signup
+    "WorkspaceSignupRequest",
+    "WorkspaceSignupResponse",
 ]

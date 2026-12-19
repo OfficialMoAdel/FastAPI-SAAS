@@ -47,20 +47,32 @@ class SessionManager:
     SESSION_ORDER_PREFIX = "user_sessions_order:"
     # Default max concurrent sessions per user
     DEFAULT_MAX_SESSIONS = 5
-    # Session TTL in seconds (24 hours)
-    SESSION_TTL_SECONDS = 86400
+    # P1.3.1: Driven by settings.auth.AUTH_SESSION_TTL_SECONDS (default 7 days),
+    # rather than a hardcoded 24h literal that disagreed with refresh tokens.
+    SESSION_TTL_SECONDS: int = settings.auth.AUTH_SESSION_TTL_SECONDS
 
     _lua_script_sha: str | None = None
 
-    def __init__(self, redis_client: Any = _UNSET, max_sessions: int = DEFAULT_MAX_SESSIONS) -> None:
+    def __init__(
+        self,
+        redis_client: Any = _UNSET,
+        max_sessions: int = DEFAULT_MAX_SESSIONS,
+        session_ttl_seconds: int | None = None,
+    ) -> None:
         """Initialize session manager.
 
         Args:
             redis_client: Async Redis client instance
             max_sessions: Maximum concurrent sessions per user
+            session_ttl_seconds: Optional TTL override (defaults to AUTH_SESSION_TTL_SECONDS)
         """
         self._redis_client = redis_client
         self._max_sessions = max_sessions
+        self._session_ttl_seconds = (
+            session_ttl_seconds
+            if session_ttl_seconds is not None
+            else settings.auth.AUTH_SESSION_TTL_SECONDS
+        )
         self._lua_script_registered: Any = None
 
     def set_redis_client(self, redis_client: Any) -> None:
@@ -140,7 +152,7 @@ class SessionManager:
                         session_id,
                         cast(str, json_dumps(new_session, as_str=True)),
                         str(timestamp),
-                        str(self.SESSION_TTL_SECONDS),
+                        str(self._session_ttl_seconds),
                         str(settings.r1_unified.SESSION_MAX_EVICTION_BATCH_SIZE),
                     ],
                 ),
@@ -571,7 +583,7 @@ class SessionManager:
                         pipe.hset(hash_key, session["session_id"], json_dumps(session, as_str=True))
 
                     # Set TTL (refresh it)
-                    pipe.expire(hash_key, self.SESSION_TTL_SECONDS)
+                    pipe.expire(hash_key, self._session_ttl_seconds)
 
                     await pipe.execute()
 
@@ -587,4 +599,7 @@ class SessionManager:
 
 
 # Global session manager instance
-session_manager = SessionManager(max_sessions=settings.auth.AUTH_MAX_SESSIONS)
+session_manager = SessionManager(
+    max_sessions=settings.auth.AUTH_MAX_SESSIONS,
+    session_ttl_seconds=settings.auth.AUTH_SESSION_TTL_SECONDS,
+)

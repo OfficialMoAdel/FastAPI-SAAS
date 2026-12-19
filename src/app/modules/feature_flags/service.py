@@ -26,7 +26,7 @@ T = TypeVar("T")
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 
 from src.app.core.cache.client import (
     cache_client,  # P2: ONE Redis access surface (adapter resolves the client at call time)
@@ -128,6 +128,29 @@ def reset_feature_flag_locks() -> None:
     _flag_cache_locks.clear()
 
 
+_FEATURE_FLAG_INIT_FIELDS: frozenset[str] = frozenset(
+    {"id", "key", "description", "default_value", "value_type", "flag_metadata", "is_system"}
+)
+_FEATURE_FLAG_POST_INIT_FIELDS: tuple[str, ...] = ("uuid", "created_at", "updated_at")
+
+
+def _hydrate_feature_flag(data: dict[str, Any]) -> FeatureFlag:
+    """Build a detached ``FeatureFlag`` from a full DB/cache row dict (P0.5).
+
+    ``FeatureFlag`` inherits ``MappedAsDataclass`` with ``uuid``,
+    ``created_at``, and ``updated_at`` declared ``init=False``. Passing the
+    full dict from FastCRUD or Redis straight into ``FeatureFlag(**data)``
+    raises ``TypeError`` at runtime. Populate initable fields through the
+    constructor and hydrate ``init=False`` columns via ``set_committed_value``.
+    """
+    init_kwargs = {k: v for k, v in data.items() if k in _FEATURE_FLAG_INIT_FIELDS}
+    flag = FeatureFlag(**init_kwargs)
+    for attr in _FEATURE_FLAG_POST_INIT_FIELDS:
+        if attr in data:
+            set_committed_value(flag, attr, data[attr])
+    return flag
+
+
 class FeatureFlagService(BaseService[FeatureFlag]):
     """Service for managing feature flags using BaseService pattern."""
 
@@ -172,8 +195,8 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             if cached:
                 data = json_loads(cached)
                 # Return an actual FeatureFlag model to satisfy type checker,
-                # but it's detached from session
-                return FeatureFlag(**data)
+                # but it's detached from session (P0.5: safe init=False hydration).
+                return _hydrate_feature_flag(data)
         except Exception as e:
             # Q-M3: cache read failure is production-relevant (serves stale
             # defaults while degraded) — warn, don't hide at debug.
@@ -202,10 +225,10 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         result = await self.crud.get(db=self.db, key=data.key)
         if result is None:
             raise ModelNotFoundError("FeatureFlag", data.key)
-        # C-4: dict-shaped results normalized to the ORM model contract;
-        # already-typed results (real models, test doubles) pass through.
+        # C-4 / P0.5: dict-shaped results hydrated safely (skipping init=False
+        # columns on constructor, populating via set_committed_value).
         if isinstance(result, dict):
-            return FeatureFlag(**result)
+            return _hydrate_feature_flag(result)
         return result  # type: ignore[return-value]
 
     async def update_flag(self, flag_id: int, data: FeatureFlagUpdate) -> FeatureFlag:
@@ -247,10 +270,10 @@ class FeatureFlagService(BaseService[FeatureFlag]):
                 # — warn with the flag key so operators can flush manually.
                 logger.warning("Feature flag cache invalidation failed", flag_key=flag_key, error=str(e))
 
-        # C-4: dict-shaped results normalized to the ORM model contract;
-        # already-typed results (real models, test doubles) pass through.
+        # C-4 / P0.5: dict-shaped results hydrated safely (skipping init=False
+        # columns on constructor, populating via set_committed_value).
         if isinstance(flag, dict):
-            return FeatureFlag(**flag)
+            return _hydrate_feature_flag(flag)
         return flag  # type: ignore[return-value]
 
     async def delete_flag(self, flag_id: int) -> None:

@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.db.database import async_get_db
+from src.app.core.principal import AuthContext, get_auth_context
 from src.app.core.rbac.dependencies import requires_permission
 from src.app.core.rbac.permissions import Permission
 from src.app.core.tenancy.context import TenantContext, get_current_tenant
@@ -121,10 +122,16 @@ async def get_role_permissions(
 async def add_permission_to_role(
     role_id: int,
     permission_slug: str,
+    auth_context: Annotated[AuthContext, Depends(get_auth_context)],
     service: Annotated[RoleService, Depends(get_role_service)],
 ) -> None:
     """Add a permission to a role. Idempotent operation."""
-    await service.add_permission_to_role(role_id, permission_slug)
+    await service.add_permission_to_role(
+        role_id,
+        permission_slug,
+        actor_user_id=auth_context.user.id,
+        actor_is_superuser=auth_context.user.is_superuser,
+    )
 
 
 @router.delete(
@@ -150,10 +157,16 @@ async def remove_permission_from_role(
 async def assign_role_to_user(
     role_id: int,
     user_id: int,
+    auth_context: Annotated[AuthContext, Depends(get_auth_context)],
     service: Annotated[RoleService, Depends(get_role_service)],
 ) -> None:
     """Assign a role to a user. Idempotent operation."""
-    await service.assign_role_to_user(user_id, role_id)
+    await service.assign_role_to_user(
+        user_id,
+        role_id,
+        actor_user_id=auth_context.user.id,
+        actor_is_superuser=auth_context.user.is_superuser,
+    )
 
 
 @router.delete(

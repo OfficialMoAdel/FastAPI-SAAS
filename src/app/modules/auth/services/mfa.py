@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pyotp
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, MultiFernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from fastapi import Request, Response
@@ -665,6 +665,18 @@ class MFAService:
         # We now use fast SHA256 hashing to prevent bcrypt DoS when iterating 10 codes
         hashed_input = await self._hash_backup_code(formatted_code, user_id)
 
+        # P0.4: Key-rotation fallback — also compute the HMAC under
+        # ENCRYPTION_KEY_OLD when configured so existing backup codes keep
+        # working across zero-downtime ENCRYPTION_KEY rotations.
+        rotated_old_hashed_input: str | None = None
+        old_enc_key = settings.crypt.ENCRYPTION_KEY_OLD
+        if old_enc_key is not None:
+            old_enc_val = old_enc_key.get_secret_value()
+            if old_enc_val:
+                rotated_old_hashed_input = self._hash_backup_code_with_key(
+                    formatted_code, user_id, old_enc_val
+                )
+
         # Pre-compute old SHA256 hash for legacy fallback
         import hashlib
 
@@ -679,8 +691,14 @@ class MFAService:
                 if await verify_password(formatted_code, stored_hash):
                     matched_hash = stored_hash
                     break
-            # Fast HMAC-SHA256
+            # Fast HMAC-SHA256 (current ENCRYPTION_KEY)
             elif hmac_mod.compare_digest(hashed_input, stored_hash):
+                matched_hash = stored_hash
+                break
+            # Fast HMAC-SHA256 (rotated ENCRYPTION_KEY_OLD fallback)
+            elif rotated_old_hashed_input is not None and hmac_mod.compare_digest(
+                rotated_old_hashed_input, stored_hash
+            ):
                 matched_hash = stored_hash
                 break
             # Legacy simple SHA256 fallback
@@ -785,7 +803,14 @@ class MFAService:
             totp_token=totp_token,
             backup_code=backup_code,
         )
-        await self.verify_totp_token(user_id=user_id, request=verify_req, db=db)
+        # P1.3.2: Prevent TOTP replay across the 90s skew window when disabling MFA.
+        await self.verify_totp_token(
+            user_id=user_id,
+            request=verify_req,
+            db=db,
+            prevent_replay=True,
+            redis_client=get_redis(),
+        )
 
         # Delete MFA method
         await crud_mfa_methods.delete(db=db, id=mfa_method_dict["id"])
@@ -905,7 +930,14 @@ class MFAService:
             totp_token=totp_token,
             backup_code=backup_code,
         )
-        await self.verify_totp_token(user_id=user_id, request=verify_req, db=db)
+        # P1.3.2: Prevent TOTP replay across the 90s skew window when regenerating backup codes.
+        await self.verify_totp_token(
+            user_id=user_id,
+            request=verify_req,
+            db=db,
+            prevent_replay=True,
+            redis_client=get_redis(),
+        )
 
         # Generate new backup codes and hash them concurrently
         backup_codes = await self._generate_backup_codes()
@@ -959,6 +991,15 @@ class MFAService:
             codes.append(formatted_code)
         return codes
 
+    @staticmethod
+    def _hash_backup_code_with_key(code: str, user_id: int, base_key: str) -> str:
+        """Compute HMAC-SHA256 backup code digest under a specific base key."""
+        import hashlib
+        import hmac
+
+        salt = f"{base_key}_{user_id}".encode()
+        return hmac.new(salt, code.encode(), hashlib.sha256).hexdigest()
+
     async def _hash_backup_code(self, code: str, user_id: int) -> str:
         """Hash a backup code for secure storage using HMAC-SHA256.
 
@@ -969,9 +1010,6 @@ class MFAService:
         Returns:
             Hashed code string.
         """
-        import hashlib
-        import hmac
-
         # SECURITY FIX (M-6): Fail fast when ENCRYPTION_KEY is not set, consistent with core encryption.
         if not settings.crypt.ENCRYPTION_KEY:
             raise ValueError(
@@ -980,25 +1018,41 @@ class MFAService:
                 'Fernet; print(Fernet.generate_key().decode())"'
             )
         base_key = settings.crypt.ENCRYPTION_KEY.get_secret_value()
-        salt = f"{base_key}_{user_id}".encode()
-        return hmac.new(salt, code.encode(), hashlib.sha256).hexdigest()
+        return self._hash_backup_code_with_key(code, user_id, base_key)
 
-    _fernet_instance: Fernet | None = None
+    _fernet_instance: Fernet | MultiFernet | None = None
 
-    def _get_fernet(self) -> Fernet:
-        """Get Fernet instance for encryption/decryption.
+    @staticmethod
+    def _derive_fernet_for_key(base_key: str, salt: bytes) -> Fernet:
+        """Derive a Fernet instance from ``base_key`` and ``salt`` via PBKDF2HMAC."""
+        kdf = PBKDF2HMAC(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=salt,
+            iterations=480000,  # OWASP recommended minimum
+        )
+        key = base64.urlsafe_b64encode(kdf.derive(base_key.encode()))
+        return Fernet(key)
 
-        Derives a valid Fernet key from SECRET_KEY using PBKDF2HMAC.
-        Uses proper key derivation with salt instead of simple truncation.
+    @classmethod
+    def reset_fernet_cache(cls) -> None:
+        """Clear the cached Fernet/MultiFernet instance (tests and key rotation)."""
+        cls._fernet_instance = None
+
+    def _get_fernet(self) -> Fernet | MultiFernet:
+        """Get Fernet/MultiFernet instance for encryption/decryption.
+
+        Derives a valid Fernet key from ENCRYPTION_KEY using PBKDF2HMAC.
+        P0.4: When ``ENCRYPTION_KEY_OLD`` is configured, builds a
+        ``MultiFernet([primary, old])`` so existing TOTP secrets continue to
+        decrypt seamlessly during zero-downtime key rotation while new secrets
+        encrypt with the active key.
 
         Returns:
-            Fernet instance.
+            Fernet or MultiFernet instance.
         """
         if MFAService._fernet_instance is not None:
             return MFAService._fernet_instance
-
-        # FIXED: Use proper PBKDF2HMAC key derivation with salt
-        # instead of simple truncation + null padding (security vulnerability)
 
         # Use a consistent salt derived from ENCRYPTION_SALT or fallback
         salt_str = (
@@ -1007,12 +1061,7 @@ class MFAService:
             else settings.SECRET_KEY.get_secret_value()
         )
         salt = salt_str.encode()[:16]
-        kdf = PBKDF2HMAC(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            iterations=480000,  # OWASP recommended minimum
-        )
+
         # SECURITY FIX (M-6): Fail fast when ENCRYPTION_KEY is not set.
         if not settings.crypt.ENCRYPTION_KEY:
             raise ValueError(
@@ -1021,9 +1070,15 @@ class MFAService:
                 'Fernet; print(Fernet.generate_key().decode())"'
             )
         base_key = settings.crypt.ENCRYPTION_KEY.get_secret_value()
-        secret = base_key.encode()
-        key = base64.urlsafe_b64encode(kdf.derive(secret))
-        MFAService._fernet_instance = Fernet(key)
+        fernets: list[Fernet] = [self._derive_fernet_for_key(base_key, salt)]
+
+        old_key_setting = settings.crypt.ENCRYPTION_KEY_OLD
+        if old_key_setting is not None:
+            old_base_key = old_key_setting.get_secret_value()
+            if old_base_key and old_base_key != base_key:
+                fernets.append(self._derive_fernet_for_key(old_base_key, salt))
+
+        MFAService._fernet_instance = MultiFernet(fernets) if len(fernets) > 1 else fernets[0]
         return MFAService._fernet_instance
 
     @classmethod

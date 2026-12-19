@@ -25,12 +25,19 @@ class AITokenUsageService:
     # Token costs per 1M tokens (approximate, update as needed)
     TOKEN_COSTS = {
         "openai": {
+            "gpt-4o": {"prompt": 2.5, "completion": 10.0},
+            "gpt-4o-mini": {"prompt": 0.15, "completion": 0.6},
+            "o3-mini": {"prompt": 1.1, "completion": 4.4},
             "gpt-4": {"prompt": 30.0, "completion": 60.0},
             "gpt-4-turbo": {"prompt": 10.0, "completion": 30.0},
             "gpt-3.5-turbo": {"prompt": 0.5, "completion": 1.5},
-            "default": {"prompt": 0.5, "completion": 1.5},
+            "default": {"prompt": 2.5, "completion": 10.0},
         },
         "anthropic": {
+            "claude-sonnet-4-20250514": {"prompt": 3.0, "completion": 15.0},
+            "claude-3-7-sonnet": {"prompt": 3.0, "completion": 15.0},
+            "claude-3-5-sonnet": {"prompt": 3.0, "completion": 15.0},
+            "claude-3-5-haiku": {"prompt": 0.8, "completion": 4.0},
             "claude-3-opus": {"prompt": 15.0, "completion": 75.0},
             "claude-3-sonnet": {"prompt": 3.0, "completion": 15.0},
             "claude-3-haiku": {"prompt": 0.25, "completion": 1.25},

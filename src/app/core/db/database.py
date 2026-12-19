@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio.session import AsyncSession
 
 if TYPE_CHECKING:
     async_engine: AsyncEngine
+    audit_engine: AsyncEngine
     local_session: async_sessionmaker[AsyncSession]
     async_session_maker: async_sessionmaker[AsyncSession]
 from sqlalchemy.orm import DeclarativeBase, MappedAsDataclass
@@ -63,6 +64,7 @@ import threading
 
 _init_lock = threading.RLock()
 _async_engine = None
+_audit_engine = None
 _local_session = None
 
 def _create_engine() -> AsyncEngine:
@@ -133,6 +135,45 @@ def _create_engine() -> AsyncEngine:
     return engine
 
 
+def _create_audit_engine() -> AsyncEngine:
+    """Create a tiny dedicated engine for mandatory RLS bypass audit writes (P0.3).
+
+    Isolated from the main application pool so ``bypass_rls()`` holding a main
+    pool connection can never self-deadlock waiting for a second slot from the
+    same pool under saturation. Deliberately carries NO ``restore_rls_context``
+    checkout listener because ``rls_audit_log`` has no RLS policies.
+    """
+    _is_testing = "PYTEST_CURRENT_TEST" in os.environ or os.environ.get("TESTING", "").lower() in ("1", "true", "yes")
+
+    if _is_testing:
+        return create_async_engine(
+            get_database_url(),
+            echo=False,
+            future=True,
+            poolclass=NullPool,
+        )
+    return create_async_engine(
+        get_database_url(),
+        echo=False,
+        future=True,
+        pool_size=2,
+        max_overflow=2,
+        pool_recycle=3600,
+        pool_timeout=settings.postgres.DB_POOL_TIMEOUT,
+    )
+
+
+def get_audit_engine() -> AsyncEngine:
+    """Get or create the dedicated RLS-audit async engine (P0.3)."""
+    global _audit_engine
+    if _audit_engine is not None:
+        return _audit_engine
+    with _init_lock:
+        if _audit_engine is None:
+            _audit_engine = _create_audit_engine()
+    return _audit_engine
+
+
 def get_async_engine() -> AsyncEngine:
     """Get or create the async engine.
 
@@ -174,6 +215,9 @@ def __getattr__(name: str) -> Any:
     """
     if name == "async_engine":
         return get_async_engine()
+
+    if name == "audit_engine":
+        return get_audit_engine()
 
     if name in ("local_session", "async_session_maker"):
         return _get_local_session()

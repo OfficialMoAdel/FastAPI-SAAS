@@ -58,6 +58,7 @@ def _subscription_plan_to_dict(plan: SubscriptionPlan) -> dict[str, Any]:
     return {
         "id": plan.id,
         "tenant_id": plan.tenant_id,
+        "tier_id": plan.tier_id,
         "name": plan.name,
         "description": plan.description,
         "sort_order": plan.sort_order,
@@ -186,6 +187,15 @@ class SubscriptionPlanService(BaseService[SubscriptionPlan], TenantScopedService
             return None
         # F4: crud returns dicts (FastCRUD raw-dict default) — no ORM branch.
         return plan.get("tenant_id")
+
+    async def get_plan_tier_target(self, plan_id: int) -> tuple[int | None, str | None]:
+        """Return ``(tier_id, plan_name)`` for a plan, unscoped, for checkout tier sync (P1.1.3)."""
+        plan = await crud_subscription_plans.get(db=self.db, id=plan_id, _allow_unscoped=True)
+        if plan is None:
+            return (None, None)
+        raw_tier_id = plan.get("tier_id")
+        raw_name = plan.get("name")
+        return (int(raw_tier_id) if raw_tier_id is not None else None, str(raw_name) if raw_name else None)
 
 
 class UserSubscriptionService(BaseService[UserSubscription], TenantScopedService):

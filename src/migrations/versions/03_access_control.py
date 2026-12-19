@@ -104,6 +104,39 @@ def upgrade() -> None:
     op.create_index("idx_user_roles_tenant_user", "user_roles", ["tenant_id", "user_id"])
     op.create_index("idx_user_roles_role_tenant", "user_roles", ["role_id", "tenant_id"])
 
+    # ===== TENANT_INVITATIONS (P1.7.1) =====
+    op.create_table(
+        "tenant_invitations",
+        sa.Column("id", sa.UUID(), nullable=False, server_default=sa.text("gen_random_uuid()")),
+        sa.Column("tenant_id", sa.UUID(), nullable=False),
+        sa.Column("email", sa.String(length=255), nullable=False),
+        sa.Column("token_hash", sa.String(length=64), nullable=False),
+        sa.Column("role_id", sa.Integer(), nullable=True),
+        sa.Column("invited_by_user_id", sa.Integer(), nullable=True),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("accepted_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("revoked_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_tenant_invitations")),
+        sa.ForeignKeyConstraint(
+            ["tenant_id"], ["tenants.id"], name=op.f("fk_tenant_invitations_tenant_id"), ondelete="CASCADE"
+        ),
+        sa.ForeignKeyConstraint(
+            ["role_id"], ["roles.id"], name=op.f("fk_tenant_invitations_role_id"), ondelete="SET NULL"
+        ),
+        sa.ForeignKeyConstraint(
+            ["invited_by_user_id"],
+            ["users.id"],
+            name=op.f("fk_tenant_invitations_invited_by_user_id"),
+            ondelete="SET NULL",
+        ),
+    )
+    op.create_index("ix_tenant_invitations_tenant_id", "tenant_invitations", ["tenant_id"])
+    op.create_index("ix_tenant_invitations_email", "tenant_invitations", ["email"])
+    op.create_index("ix_tenant_invitations_token_hash", "tenant_invitations", ["token_hash"], unique=True)
+    op.create_index("idx_tenant_invitations_tenant_email", "tenant_invitations", ["tenant_id", "email"])
+
     # ===== API_KEYS =====
     op.create_table(
         "api_keys",
@@ -177,6 +210,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_table("rate_limit")
     op.drop_table("api_keys")
+    op.drop_table("tenant_invitations")
     op.drop_table("user_roles")
     op.drop_table("role_permissions")
     op.drop_table("roles")

@@ -35,6 +35,7 @@ TENANT_TABLES = [
     "billing_records",
     "roles",
     "user_roles",
+    "tenant_invitations",
     "storage_settings",
     "webhook_endpoints",
     "webhook_deliveries",

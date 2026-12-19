@@ -135,12 +135,12 @@ async def test_the_previous_image_is_deleted_only_after_the_db_points_at_the_new
         index for index, event in enumerate(harness.events) if event.startswith("delete:") and "previous" in event
     )
     assert update_at < old_delete_at, "the old object is unreferenced only after the DB update"
-    assert result["image_url"].startswith("https://cdn.example.com/users/1/profile.png.")
+    assert result["image_url"].startswith("https://cdn.example.com/tenants/tenant-uuid/users/1/profile.png.")
 
 
 @pytest.mark.asyncio
 async def test_the_extension_comes_from_the_detected_type_not_the_filename() -> None:
-    """R2-18: a hostile filename must not reach the storage key."""
+    """R2-18 / P1.5: a hostile filename must not reach the tenant-scoped storage key."""
     harness = _Harness(old_url=None)
 
     with harness.patches()[0], harness.patches()[1], harness.patches()[2]:
@@ -152,5 +152,5 @@ async def test_the_extension_comes_from_the_detected_type_not_the_filename() -> 
         )
 
     uploaded_path = harness.storage.upload.await_args.args[1]
-    assert uploaded_path.startswith("users/1/profile.png."), "PNG content must produce a .png key"
-    assert uploaded_path.count("/") == 2, f"the key must stay under users/1/: {uploaded_path!r}"
+    assert uploaded_path.startswith("tenants/tenant-uuid/users/1/profile.png."), "PNG content must produce a .png key"
+    assert uploaded_path.count("/") == 4, f"the key must stay under tenants/<tid>/users/1/: {uploaded_path!r}"

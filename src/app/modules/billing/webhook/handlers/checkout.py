@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -86,8 +87,21 @@ async def handle_checkout_session_completed(event: StripeEvent) -> None:
     # the Stripe key, the membership check, the written row, the tenant
     # context — uses this value.
     # I10: ownership lookup via SubscriptionPlanService, not raw crud.
+    target_tier_id: int | None = None
+    target_plan_name: str | None = None
     async with _pkg.job_bypass_context("Checkout plan ownership check") as plan_db:
-        plan_tenant = await SubscriptionPlanService(plan_db).get_plan_tenant_id(plan_id)
+        plan_svc = SubscriptionPlanService(plan_db)
+        plan_tenant = await plan_svc.get_plan_tenant_id(plan_id)
+        if plan_tenant is not None:
+            tier_lookup = getattr(plan_svc, "get_plan_tier_target", None)
+            if callable(tier_lookup):
+                tier_target = tier_lookup(plan_id)
+                if inspect.isawaitable(tier_target):
+                    tier_target = await tier_target
+                if isinstance(tier_target, tuple) and len(tier_target) == 2:
+                    raw_tid, raw_name = tier_target
+                    target_tier_id = raw_tid if isinstance(raw_tid, int) else None
+                    target_plan_name = raw_name if isinstance(raw_name, str) else None
     if plan_tenant is None:
         # P1 FIX: a missing/ownerless plan never heals on retry — ack.
         _pkg.logger.error(
@@ -218,9 +232,10 @@ async def handle_checkout_session_completed(event: StripeEvent) -> None:
                     object=update_data,
                     commit=False,
                 )
-                await db.commit()
+                effective_status = str(update_data["status"])
             else:
                 # Record doesn't exist - try to create, handle race condition
+                effective_status = str(subscription_data.status)
                 try:
                     await _pkg.crud_user_subscriptions.create(
                         db=db,
@@ -233,7 +248,6 @@ async def handle_checkout_session_completed(event: StripeEvent) -> None:
                         user_id=user_id,
                         tenant_id=tenant_id,
                     )
-                    await db.commit()
                 except IntegrityError:
                     # Race condition: another request created it first
                     await db.rollback()
@@ -245,6 +259,7 @@ async def handle_checkout_session_completed(event: StripeEvent) -> None:
                     # Re-fetch and update
                     raw_status = stripe_sub.get("status", "")
                     mapped_status = map_stripe_status(raw_status)
+                    effective_status = str(mapped_status)
 
                     # P1-4: items.data[0] first, top-level fallback (see extract_period_timestamps)
                     race_start, race_end = extract_period_timestamps(stripe_sub)
@@ -268,7 +283,21 @@ async def handle_checkout_session_completed(event: StripeEvent) -> None:
                         object=race_update_data,
                         commit=False,
                     )
-                    await db.commit()
+
+            # P1.1.3: Atomically upgrade the subscriber's tier when checkout
+            # yields an active or trialing subscription (symmetric with
+            # downgrade_to_free_tier on cancellation).
+            if effective_status in ("active", "trialing") and (
+                target_tier_id is not None or target_plan_name is not None
+            ):
+                from src.app.modules.users import UserService
+
+                await UserService(db).upgrade_to_tier(
+                    user_id,
+                    tier_id=target_tier_id,
+                    tier_name=target_plan_name,
+                )
+            await db.commit()
 
         _pkg.logger.info("Created subscription for user in tenant", user_id=user_id, tenant_id=tenant_id)
 

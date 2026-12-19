@@ -66,6 +66,10 @@ class SubscriptionPlan(Base, kw_only=True):
     price_monthly_cents: Mapped[int] = mapped_column(Integer, nullable=False)
     price_yearly_cents: Mapped[int] = mapped_column(Integer, nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    # P1.1.1: Explicit link from a commercial SubscriptionPlan to its Tier/Entitlement.
+    tier_id: Mapped[int | None] = mapped_column(
+        ForeignKey("tier.id", ondelete="SET NULL"), index=True, nullable=True, default=None
+    )
 
     stripe_price_id_monthly: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
     stripe_price_id_yearly: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
@@ -194,7 +198,10 @@ class UserSubscription(Base, kw_only=True):
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("tenants.id"), index=True, nullable=False
     )
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    # P0.8: SET NULL preserves subscription history if a user row is hard-deleted.
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True
+    )
     subscription_plan_id: Mapped[int] = mapped_column(ForeignKey("subscription_plans.id"), index=True, nullable=False)
 
     # Required fields (no defaults) must come first
@@ -221,12 +228,12 @@ class UserSubscription(Base, kw_only=True):
 
     # Relationships
     tenant: Mapped["Tenant"] = relationship(init=False, lazy="noload")
-    user: Mapped["User"] = relationship(back_populates="user_subscriptions", init=False, lazy="noload")
+    user: Mapped["User | None"] = relationship(back_populates="user_subscriptions", init=False, lazy="noload")
     subscription_plan: Mapped["SubscriptionPlan"] = relationship(
         back_populates="user_subscriptions", init=False, lazy="noload"
     )
     billing_records: Mapped[list["BillingRecord"]] = relationship(
-        back_populates="user_subscription", init=False, cascade="all, delete-orphan", lazy="noload"
+        back_populates="user_subscription", init=False, passive_deletes=True, lazy="noload"
     )
 
 
@@ -239,7 +246,10 @@ class BillingRecord(Base, kw_only=True):
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("tenants.id"), index=True, nullable=False
     )
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    # P0.8: SET NULL preserves immutable payment ledger if a user row is hard-deleted.
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True
+    )
 
     # Required fields (no defaults) must come first
     amount_cents: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -264,7 +274,7 @@ class BillingRecord(Base, kw_only=True):
 
     # Relationships
     tenant: Mapped["Tenant"] = relationship(init=False, lazy="noload")
-    user: Mapped["User"] = relationship(back_populates="billing_records", init=False, lazy="noload")
+    user: Mapped["User | None"] = relationship(back_populates="billing_records", init=False, lazy="noload")
     user_subscription: Mapped["UserSubscription | None"] = relationship(
         back_populates="billing_records", init=False, lazy="noload"
     )

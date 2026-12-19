@@ -91,13 +91,17 @@ def _get_state_cookie_kwargs(provider: str | None = None) -> dict:
     }
 
 
-def _get_clear_cookie_str() -> str:
-    secure_flag = "Secure; " if settings.admin.SESSION_SECURE_COOKIES else ""
-    return f'sso_state=""; Max-Age=0; Path=/; HttpOnly; {secure_flag}SameSite=Lax'
+def _get_clear_cookie_str(provider: str | None = None) -> str:
+    kwargs = _get_state_cookie_kwargs(provider)
+    secure_flag = "Secure; " if kwargs["secure"] else ""
+    samesite = "None" if kwargs["samesite"] == "none" else "Lax"
+    return f'sso_state=""; Max-Age=0; Path=/; HttpOnly; {secure_flag}SameSite={samesite}'
 
 
 def _access_only_response(
-    tokens: AuthTokenResponse | dict[str, Any], issuance_response: Response
+    tokens: AuthTokenResponse | dict[str, Any],
+    issuance_response: Response,
+    provider: str | None = None,
 ) -> Response:
     """Build the access-only JSON response and transport Issuance cookies."""
     if isinstance(tokens, AuthTokenResponse):
@@ -116,8 +120,16 @@ def _access_only_response(
         if name.lower() == b"set-cookie":
             json_response.raw_headers.append((name, value))
 
-    # Clear the login-CSRF state cookie on the same response we hand back.
-    json_response.delete_cookie("sso_state")
+    # Clear the login-CSRF state cookie using the same Secure/SameSite flags
+    # it was issued with (P1.3.5: Apple uses SameSite=None; Secure).
+    cookie_kwargs = _get_state_cookie_kwargs(provider)
+    json_response.delete_cookie(
+        "sso_state",
+        path="/",
+        httponly=True,
+        secure=cookie_kwargs["secure"],
+        samesite=cookie_kwargs["samesite"],
+    )
     return json_response
 
 
@@ -165,6 +177,16 @@ def _validate_redirect_uri(uri: str | None) -> None:
         raise _DomainValidationError("Relative redirect URI must not carry an authority component.")
 
 
+def _resolve_redirect_uri(uri: str | None) -> str | None:
+    """Validate and resolve relative redirect URIs to absolute URLs for OAuth IdPs (P1.3.5)."""
+    _validate_redirect_uri(uri)
+    if not uri:
+        return None
+    if uri.startswith("/"):
+        return f"{SSOService._configured_public_origin()}{uri}"
+    return uri
+
+
 @router.get("/providers", response_model=SSOProvidersResponse)
 async def list_providers(
     request: Request,
@@ -186,14 +208,14 @@ async def initiate_sso(
     redirect_uri: Annotated[str | None, Query] = None,
 ) -> RedirectResponse:
     """Initiate SSO OAuth flow and redirect to provider."""
-    # Validate redirect URI to prevent open redirects (H-11)
-    _validate_redirect_uri(redirect_uri)
+    # Validate & resolve relative redirect URI to absolute origin for OAuth IdPs (H-11 / P1.3.5)
+    resolved_redirect_uri = _resolve_redirect_uri(redirect_uri)
 
     # tenant context available via get_current_tenant() if needed
 
     auth_url, state = await sso_service.get_authorization_url(
         provider=provider,
-        redirect_uri=redirect_uri,
+        redirect_uri=resolved_redirect_uri,
         request=request,
         db=db,
     )
@@ -251,7 +273,7 @@ async def handle_callback(
             db=db,
             response=response,
         )
-        return _access_only_response(tokens, response)
+        return _access_only_response(tokens, response, provider=provider.value)
     except _DomainAppException as e:
         raise _with_cleared_cookie(e)
     except httpx.TimeoutException:
@@ -314,7 +336,7 @@ async def handle_post_callback(
             user_data=user_data,
             response=response,
         )
-        return _access_only_response(tokens, response)
+        return _access_only_response(tokens, response, provider=provider.value)
     except _DomainAppException as e:
         raise _with_cleared_cookie(e)
     except httpx.TimeoutException:
@@ -343,7 +365,7 @@ async def connect_provider(
     redirect_uri: Annotated[str | None, Query] = None,
 ) -> RedirectResponse:
     """Connect SSO provider to existing authenticated account."""
-    _validate_redirect_uri(redirect_uri)
+    resolved_redirect_uri = _resolve_redirect_uri(redirect_uri)
 
     tenant_id = ctx.tenant_id
     if not ctx.has_tenant:
@@ -364,7 +386,7 @@ async def connect_provider(
 
     auth_url, state = await sso_service.get_authorization_url(
         provider=provider,
-        redirect_uri=redirect_uri,
+        redirect_uri=resolved_redirect_uri,
         request=request,
         db=ctx.db,
         connect_mode=True,
@@ -376,9 +398,7 @@ async def connect_provider(
         "sso_state",
         state,
         max_age=600,  # 10 minutes to match Redis TTL
-        httponly=True,
-        secure=settings.admin.SESSION_SECURE_COOKIES,
-        samesite="lax",
+        **_get_state_cookie_kwargs(provider.value),
     )
     return response
 

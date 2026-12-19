@@ -32,6 +32,9 @@ USER_CACHE_PREFIX = "user:profile"
 AUTH_INFO_CACHE_PREFIX = "user:auth"
 
 
+_SYSTEM_SENTINEL_STR = str(UUID(int=0))
+
+
 def _require_tenant_id(tenant_id: int | str | None = None) -> str | None:
     """Get current tenant ID if available, without raising when called outside tenant context.
 
@@ -59,13 +62,16 @@ def _require_tenant_id(tenant_id: int | str | None = None) -> str | None:
     "no tenant" and "exempt" agree on the same key.
     """
     if tenant_id is not None:
-        return str(tenant_id)
+        tid_str = str(tenant_id)
+        # P0.2: Never namespace cache keys under the UUID-zero sentinel.
+        return None if tid_str == _SYSTEM_SENTINEL_STR else tid_str
 
     tenant = get_current_tenant()
     # Truthiness, not `is not None`: NO_TENANT is falsy by design.
     if not tenant:
         return None
-    return str(tenant.id)
+    tid_str = str(tenant.id)
+    return None if tid_str == _SYSTEM_SENTINEL_STR else tid_str
 
 
 def _user_cache_key(user_id: int | str | UUID) -> str:

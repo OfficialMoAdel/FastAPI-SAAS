@@ -66,6 +66,12 @@ class AuthSettings(BaseSettings):
         default=False,
         description="Allow self-service registration into existing tenants (default False: first-user bootstrap only)",
     )
+    # P1.7.2: Feature flag for atomic self-serve B2B workspace signup
+    # (POST /api/v1/account/signup-workspace). Fail-closed (False) by default.
+    AUTH_SELF_SERVE_WORKSPACE_SIGNUP: bool = Field(
+        default=False,
+        description="Allow self-service creation of a new workspace (Tenant + Owner + default RBAC + Free plan)",
+    )
     # Run-3 finding tenancy.zero_user_tenant_claim_by_slug: the empty-tenant
     # bootstrap was gated on "the tenant has no users", a STANDING property. Any
     # caller who could guess a freshly created or user-emptied tenant's slug

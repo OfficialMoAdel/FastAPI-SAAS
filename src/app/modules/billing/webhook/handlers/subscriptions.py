@@ -114,7 +114,7 @@ async def handle_subscription_updated(event: StripeEvent) -> None:
         # M-04: Explicitly downgrade user to free tier if canceled/expired.
         # R2-1: safe to key off new_status — rejected transitions returned
         # above, so reaching here means the transition was accepted.
-        if new_status in ("canceled", "expired"):
+        if new_status in ("canceled", "expired") and user_id is not None:
             from src.app.modules.users import UserService
 
             await UserService(db).downgrade_to_free_tier(user_id)
@@ -197,10 +197,11 @@ async def handle_subscription_deleted(event: StripeEvent) -> None:
             commit=False,
         )
 
-        # M-04: Explicitly downgrade user to free tier
-        from src.app.modules.users import UserService
+        # M-04: Explicitly downgrade user to free tier (skip if user was hard-deleted)
+        if user_id is not None:
+            from src.app.modules.users import UserService
 
-        await UserService(db).downgrade_to_free_tier(user_id)
+            await UserService(db).downgrade_to_free_tier(user_id)
 
         await db.commit()
 

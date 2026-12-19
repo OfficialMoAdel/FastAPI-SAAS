@@ -186,6 +186,7 @@ SECURITY.md
 Phase*
 coverage_report*
 *failed*
+!src/app/templates/email/webhook_failed.html.jinja2
 baseline*
 storage_test/tenants/1/files/*.txt*
 auto_test_from_report.py
@@ -201,6 +202,7 @@ graphify-out
 .codegraph
 codegraph.json
 *.html
+!src/app/templates/email/base.html
 .benchmarks
 *.svg
 .workbuddy-ai

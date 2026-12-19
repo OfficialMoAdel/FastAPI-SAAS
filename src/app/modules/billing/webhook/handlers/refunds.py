@@ -99,8 +99,13 @@ async def handle_charge_refunded(event: StripeEvent) -> None:
                 # toward skipping (safe direction), never toward a 500.
                 scope_filters.append(BillingRecord.user_subscription_id == subscription_id)
 
-            recorded_result = await db.execute(
-                select(_func.coalesce(_func.sum(BillingRecord.amount_cents), 0)).where(*scope_filters)
+            # P1.1.5: Route refund delta aggregation through execute_scoped()
+            # so tenant scoping and db_circuit_guard apply consistently.
+            recorded_result = await execute_scoped(
+                select(_func.coalesce(_func.sum(BillingRecord.amount_cents), 0)).where(*scope_filters),
+                db=db,
+                model=BillingRecord,
+                scope=ExplicitTenant(tenant_id=tenant_id, reason="billing:refund_delta_sum"),
             )
             # Stored refund amounts are negative.
             already_refunded_cents = -int(recorded_result.scalar_one() or 0)

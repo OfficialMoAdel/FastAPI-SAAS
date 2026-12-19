@@ -56,15 +56,20 @@ _NOTIFICATION_ALIASES: tuple[tuple[str, str], ...] = (
 )
 
 
-def _profile_key_from_url(url: str | None, user_id: int) -> str | None:
-    """Recover this user's profile-image storage key from its public URL.
+def _profile_key_from_url(url: str | None, user_id: int, tenant_id: Any = None) -> str | None:
+    """Recover this user's profile-image storage key from its public URL or stored key.
 
-    Returns ``None`` for an unrecognised URL so the caller can fail soft
-    instead of deleting a key it did not verify.
+    Supports both tenant-scoped keys (``tenants/{tenant_id}/users/{user_id}/profile.*``)
+    and legacy unscoped keys (``users/{user_id}/profile.*``). Returns ``None`` for an
+    unrecognised format so callers fail soft instead of deleting an unverified key.
     """
     if not url:
         return None
     base_url = url.split("?")[0]
+    if tenant_id is not None:
+        tenant_marker = f"tenants/{tenant_id}/" + _PROFILE_KEY_MARKER.format(user_id=user_id)
+        if tenant_marker in base_url:
+            return base_url[base_url.find(tenant_marker) :]
     marker = _PROFILE_KEY_MARKER.format(user_id=user_id)
     if marker not in base_url:
         return None
@@ -408,7 +413,12 @@ class PreferencesService:
         # a deleted object. A per-upload suffix makes the swap atomic: the DB
         # reference moves to a fully-written object, and the previous object is
         # dropped only once nothing points at it.
-        new_path = f"users/{user_id}/profile.{file_ext}.{uuid4().hex}"
+        # R2-14 + P1.5: versioned, tenant-scoped key + upload-first.
+        new_path = f"tenants/{tenant_ctx.tenant_id}/users/{user_id}/profile.{file_ext}.{uuid4().hex}"
+
+        # P1.5.2: Release the read transaction before external storage upload I/O
+        # so slow S3/Azure transfers do not pin a pooled DB connection.
+        await db.rollback()
 
         # UploadFile.file IS a binary file-like object
         result = await storage.upload(file.file, new_path, file.content_type)
@@ -445,7 +455,7 @@ class PreferencesService:
 
         # 7. Only now is the previous object unreferenced. Best-effort: a failed
         #    cleanup leaves an orphan, never a broken image.
-        previous_path = _profile_key_from_url(old_url, user_id)
+        previous_path = _profile_key_from_url(old_url, user_id, tenant_id=tenant_ctx.tenant_id)
         if previous_path is not None and previous_path != new_path:
             await _delete_object_quietly(storage, previous_path, user_id=user_id)
 
@@ -482,7 +492,7 @@ class PreferencesService:
             return
 
         # Extract precise path from URL to accurately find it (avoid guessing extensions)
-        old_path = _profile_key_from_url(old_url, user_id)
+        old_path = _profile_key_from_url(old_url, user_id, tenant_id=tenant_ctx.tenant_id)
         if old_path is None:
             # Conservative path: fail soft on unrecognized URL formats to preserve the audit
             # trail and prevent orphaning storage objects without a verified key.

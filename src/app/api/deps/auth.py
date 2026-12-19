@@ -648,6 +648,10 @@ async def get_current_superuser(
         raise denial(DenialReason.INACTIVE_SUPERUSER)
     if not current_user.is_superuser:
         raise denial(DenialReason.NOT_SUPERUSER)
+    # P0.1: API keys are scoped machine credentials and must never satisfy
+    # the platform superuser gate.
+    if getattr(current_user, "api_key_id", None) is not None:
+        raise denial(DenialReason.NOT_SUPERUSER)
 
     enforce_superuser_tenant_rule(
         user_tenant_id=current_user.tenant_id,

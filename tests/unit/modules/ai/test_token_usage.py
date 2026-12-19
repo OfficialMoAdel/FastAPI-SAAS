@@ -16,9 +16,9 @@ def test_calculate_cost() -> None:
     cost = AITokenUsageService._calculate_cost("unknown", "model", 1000, 500)
     assert cost == 0.0
 
-    # Test unknown model defaults to default
+    # Test unknown model defaults to openai default (gpt-4o class: 2.5 / 10.0)
     cost = AITokenUsageService._calculate_cost("openai", "unknown-model", 1000, 500)
-    expected_cost = (1000 / 1_000_000) * 0.5 + (500 / 1_000_000) * 1.5
+    expected_cost = (1000 / 1_000_000) * 2.5 + (500 / 1_000_000) * 10.0
     assert abs(cost - expected_cost) < 1e-6
 
 
