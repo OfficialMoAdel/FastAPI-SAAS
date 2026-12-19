@@ -67,18 +67,25 @@ def reset_permission_graph() -> None:
 
 
 def require_permission_graph() -> PermissionGraph:
-    """The registered row types, or a loud failure when the seam is unwired."""
-    if _permission_graph is None:
+    """The registered row types (container-first, fallback to module binding)."""
+    from src.app.core.container import resolve_binding
+
+    graph: PermissionGraph | None = resolve_binding("permission_graph")
+    if graph is None:
+        graph = _permission_graph
+    if graph is None:
         raise RuntimeError(
             "permission graph is not registered. Import src.app.models (the "
             "single model-registration point) before resolving permissions."
         )
-    return _permission_graph
+    return graph
 
 
 def ensure_permission_graph_registered() -> None:
     """Boot gate: raise when the seam is unwired. Call once at startup."""
-    if _permission_graph is None:
+    from src.app.core.container import resolve_binding
+
+    if resolve_binding("permission_graph") is None and _permission_graph is None:
         logger.error("permission_graph_unwired")
     require_permission_graph()
 

@@ -39,7 +39,6 @@ from src.app.core.worker.functions import (
     deliver_webhook_task,
     flush_audit_logs_task,
     migrate_sessions_task,
-    sample_background_task,
     shutdown,
     startup,
 )
@@ -56,7 +55,6 @@ from src.app.worker import *  # noqa: F401,F403 -- worker composition root (A-M3
 # The core-owned half of the worker registry. Feature-owned tasks arrive as a
 # registered batch instead; see src/app/worker.py and core/worker/registry.py.
 CORE_TASKS: tuple[Any, ...] = (
-    sample_background_task,
     deliver_webhook_task,
     migrate_sessions_task,
     flush_audit_logs_task,

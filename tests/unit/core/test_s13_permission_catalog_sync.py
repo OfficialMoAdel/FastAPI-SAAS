@@ -121,8 +121,8 @@ async def test_empty_blacklist_warmup_is_logged() -> None:
         patch("src.app.core.db.database.async_session_maker", _Ctx),
         patch("src.app.core.db.rls.bypass_rls", _noop_bypass),
         patch("src.app.core.security.token_blacklist_cache.warm_cache_from_db", AsyncMock()) as warm,
-        patch("src.app.composition.logger") as log,
-        patch("src.app.composition.settings.app.TOKEN_BLACKLIST_WARMUP_LIMIT", 100),
+        patch("src.app.lifecycle.logger") as log,
+        patch("src.app.lifecycle.settings.app.TOKEN_BLACKLIST_WARMUP_LIMIT", 100),
     ):
         await _warm_token_blacklist_cache()
 

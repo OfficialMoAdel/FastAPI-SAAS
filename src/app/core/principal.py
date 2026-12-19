@@ -282,13 +282,20 @@ def reset_principal_provider() -> None:
     _principal_provider = None
 
 
+def _resolve_principal_provider() -> PrincipalProvider | None:
+    from src.app.core.container import resolve_binding
+
+    bound: PrincipalProvider | None = resolve_binding("principal_provider")
+    return bound if bound is not None else _principal_provider
+
+
 def ensure_principal_provider_registered() -> None:
     """Assert the DIP seam is wired; call once at startup after imports.
 
     Raises :class:`ServiceUnavailableError` when the provider is missing so
     the app fails fast at boot instead of surfacing as mass 401s.
     """
-    if _principal_provider is None:
+    if _resolve_principal_provider() is None:
         logger.error("principal_provider_unwired")
         raise denial(DenialReason.PROVIDER_UNWIRED)
 
@@ -308,7 +315,7 @@ async def get_auth_context(
     Raises:
         AppException: The :data:`DENIAL_TABLE` row for the refusal cause.
     """
-    provider = _principal_provider
+    provider = _resolve_principal_provider()
     if provider is None:
         raise denial(DenialReason.PROVIDER_UNWIRED)
     ctx = await provider(request, token)

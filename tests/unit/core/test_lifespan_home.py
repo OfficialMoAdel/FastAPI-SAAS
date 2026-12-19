@@ -21,8 +21,10 @@ class TestLifespanHome:
         for marker in ("def _init_", "def _warm_", "def _teardown_", "def _load_", "setattr(settings"):
             assert marker not in source, f"main.py should not contain {marker!r}"
 
-    def test_phases_live_in_composition(self) -> None:
-        source = inspect.getsource(composition)
+    def test_phases_live_in_lifecycle_and_reexported_by_composition(self) -> None:
+        from src.app import lifecycle
+
+        source = inspect.getsource(lifecycle)
         for name in (
             "_warm_token_blacklist_cache",
             "_init_pool_metrics",
@@ -33,7 +35,8 @@ class TestLifespanHome:
             "_init_admin",
             "_teardown_security_listeners",
         ):
-            assert f"def {name}" in source, f"{name} should live in setup.py"
+            assert f"def {name}" in source, f"{name} should live in lifecycle.py"
+            assert hasattr(composition, name), f"{name} should remain accessible on composition"
 
     def test_lifespan_still_composes_factory(self) -> None:
         assert "lifespan_factory" in inspect.getsource(lifespan_with_admin)

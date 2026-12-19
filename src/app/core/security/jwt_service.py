@@ -139,19 +139,35 @@ def reset_jwt_security_lookups() -> None:
     _user_tenant_lookup = None
 
 
+def _resolve_token_version_lookup() -> Callable[[str], Awaitable[int | None]] | None:
+    from src.app.core.container import resolve_binding
+
+    bound: Callable[[str], Awaitable[int | None]] | None = resolve_binding("token_version_lookup")
+    return bound if bound is not None else _token_version_lookup
+
+
+def _resolve_user_tenant_lookup() -> Callable[[str, AsyncSession], Awaitable[Any | None]] | None:
+    from src.app.core.container import resolve_binding
+
+    bound: Callable[[str, AsyncSession], Awaitable[Any | None]] | None = resolve_binding("user_tenant_lookup")
+    return bound if bound is not None else _user_tenant_lookup
+
+
 def ensure_jwt_lookups_registered() -> None:
     """Assert DIP seams are wired; call once at startup after imports (P0).
 
     Raises ServiceUnavailableError when either lookup is missing so the app
     fails fast instead of silently skipping token_version enforcement.
     """
-    if _token_version_lookup is None or _user_tenant_lookup is None:
+    version_lookup = _resolve_token_version_lookup()
+    tenant_lookup = _resolve_user_tenant_lookup()
+    if version_lookup is None or tenant_lookup is None:
         from src.app.shared.exceptions import ServiceUnavailableError
 
         missing = []
-        if _token_version_lookup is None:
+        if version_lookup is None:
             missing.append("token_version")
-        if _user_tenant_lookup is None:
+        if tenant_lookup is None:
             missing.append("user_tenant")
         _jwt_logger.error("jwt_security_lookups_unwired", missing=missing)
         raise ServiceUnavailableError(f"JWT security lookups unwired: {', '.join(missing)}")
@@ -367,12 +383,13 @@ async def _load_token_version(cache_key: str, username_or_email: str) -> int | N
     returning None so verify_token rejects the token explicitly rather than
     silently skipping version enforcement.
     """
-    if _token_version_lookup is None:
+    lookup = _resolve_token_version_lookup()
+    if lookup is None:
         from src.app.shared.exceptions import ServiceUnavailableError
 
         _jwt_logger.error("token_version_lookup_unwired", user_ref=subject_log_ref(username_or_email))
         raise ServiceUnavailableError("Token version service unavailable")
-    version = await _token_version_lookup(username_or_email)
+    version = await lookup(username_or_email)
     if version is None:
         return None
     try:
@@ -590,8 +607,9 @@ async def _resolve_tenant_id_for_token(payload: dict[str, Any], db: AsyncSession
         return tenant.id
 
     sub = payload.get("sub")
-    if sub and _user_tenant_lookup is not None:
-        return await _user_tenant_lookup(sub, db)
+    tenant_lookup = _resolve_user_tenant_lookup()
+    if sub and tenant_lookup is not None:
+        return await tenant_lookup(sub, db)
 
     if sub:
         _jwt_logger.warning("user_tenant_lookup_unwired", user_ref=subject_log_ref(sub))

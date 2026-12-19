@@ -49,18 +49,25 @@ def reset_tenant_model() -> None:
 
 
 def require_tenant_model() -> type[Any]:
-    """The tenant row type, or a loud failure when the seam is unwired."""
-    if _tenant_model is None:
+    """The tenant row type (container-first, fallback to module binding)."""
+    from src.app.core.container import resolve_binding
+
+    model: type[Any] | None = resolve_binding("tenant_model")
+    if model is None:
+        model = _tenant_model
+    if model is None:
         raise RuntimeError(
             "tenant model is not registered. Import src.app.models (the single "
             "model-registration point) before resolving or warming tenants."
         )
-    return _tenant_model
+    return model
 
 
 def ensure_tenant_model_registered() -> None:
     """Boot gate: raise when the seam is unwired. Call once at startup."""
-    if _tenant_model is None:
+    from src.app.core.container import resolve_binding
+
+    if resolve_binding("tenant_model") is None and _tenant_model is None:
         logger.error("tenant_model_unwired")
     require_tenant_model()
 

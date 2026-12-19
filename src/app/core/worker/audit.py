@@ -52,24 +52,25 @@ def reset_bypass_recorder() -> None:
 
 
 def require_bypass_recorder() -> BypassRecorder:
-    """The registered recorder, or a loud failure when the seam is unwired."""
-    if _bypass_recorder is None:
+    """The registered recorder (container-first, fallback to module binding)."""
+    from src.app.core.container import resolve_binding
+
+    recorder: BypassRecorder | None = resolve_binding("bypass_recorder")
+    if recorder is None:
+        recorder = _bypass_recorder
+    if recorder is None:
         raise RuntimeError(
             "RLS bypass recorder is not registered. Import src.app.modules."
             "audit_logs (or src.app.models) before bypassing RLS."
         )
-    return _bypass_recorder
+    return recorder
 
 
 def ensure_bypass_recorder_registered() -> None:
-    """Boot gate: raise when the seam is unwired. Call once at startup.
+    """Boot gate: raise when the seam is unwired. Call once at startup."""
+    from src.app.core.container import resolve_binding
 
-    This one matters more than the others. A missing recorder would not fail
-    loudly at the bypass — ``_record_bypass_audit`` swallows exceptions by
-    design, so a job would proceed with a silently unaudited bypass. The gate
-    turns that into a startup failure.
-    """
-    if _bypass_recorder is None:
+    if resolve_binding("bypass_recorder") is None and _bypass_recorder is None:
         logger.error("bypass_recorder_unwired")
     require_bypass_recorder()
 

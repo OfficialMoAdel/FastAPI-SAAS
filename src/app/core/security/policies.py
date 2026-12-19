@@ -52,18 +52,25 @@ def reset_rate_policy_fetcher() -> None:
 
 
 def require_rate_policy_fetcher() -> RatePolicyFetcher:
-    """The registered fetcher, or a loud failure when the seam is unwired."""
-    if _rate_policy_fetcher is None:
+    """The registered fetcher (container-first, fallback to module binding)."""
+    from src.app.core.container import resolve_binding
+
+    fetcher: RatePolicyFetcher | None = resolve_binding("rate_policy_fetcher")
+    if fetcher is None:
+        fetcher = _rate_policy_fetcher
+    if fetcher is None:
         raise RuntimeError(
             "rate policy fetcher is not registered. Import src.app.models (the "
             "single model-registration point) before resolving tier policies."
         )
-    return _rate_policy_fetcher
+    return fetcher
 
 
 def ensure_rate_policy_fetcher_registered() -> None:
     """Boot gate: raise when the seam is unwired. Call once at startup."""
-    if _rate_policy_fetcher is None:
+    from src.app.core.container import resolve_binding
+
+    if resolve_binding("rate_policy_fetcher") is None and _rate_policy_fetcher is None:
         logger.error("rate_policy_fetcher_unwired")
     require_rate_policy_fetcher()
 

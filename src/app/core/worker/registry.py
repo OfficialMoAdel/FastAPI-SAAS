@@ -67,24 +67,18 @@ def reset_feature_tasks() -> None:
 
 
 def registered_feature_tasks() -> tuple[FeatureTask, ...]:
-    """The registered feature tasks. Empty when nothing has registered.
+    """The registered feature tasks (active WorkerContainer first, then module binding)."""
+    from src.app.core.container import get_active_worker_container
 
-    Deliberately not a raise: ``core.worker.settings`` reads this at import
-    time, and arq may import it in a context where the application seam was
-    never loaded. A missing batch is caught loudly at boot by
-    :func:`ensure_feature_tasks_registered` instead of at import.
-    """
+    wc = get_active_worker_container()
+    if wc is not None and wc.feature_tasks:
+        return wc.feature_tasks
     return _feature_tasks
 
 
 def ensure_feature_tasks_registered() -> None:
-    """Boot gate: raise when the batch is empty. Call once at worker startup.
-
-    An empty batch is not a harmless no-op — the worker would start and never
-    run magic-link delivery, email sending, or the stuck-job recoverers, with
-    nothing in the logs to say why. The gate turns that into a startup failure.
-    """
-    if not _feature_tasks:
+    """Boot gate: raise when the batch is empty. Call once at worker startup."""
+    if not registered_feature_tasks():
         logger.error("feature_tasks_unwired")
         raise RuntimeError(
             "no feature background tasks registered. The worker would start "
@@ -120,18 +114,30 @@ def register_feature_collaborators(collaborators: FeatureCollaborators) -> None:
 
 
 def require_feature_collaborators() -> FeatureCollaborators:
-    """The registered collaborators, or a loud failure when unwired."""
-    if _feature_collaborators is None:
+    """The registered collaborators (active WorkerContainer first, then module binding)."""
+    from src.app.core.container import get_active_worker_container
+
+    wc = get_active_worker_container()
+    collaborators = (
+        wc.feature_collaborators
+        if wc is not None and wc.feature_collaborators is not None
+        else _feature_collaborators
+    )
+    if collaborators is None:
         raise RuntimeError(
             "worker feature collaborators are not registered. Import "
             "src.app.worker before running worker tasks."
         )
-    return _feature_collaborators
+    return collaborators
 
 
 def ensure_feature_collaborators_registered() -> None:
     """Boot gate: raise when unwired. Call once at worker startup."""
-    if _feature_collaborators is None:
+    from src.app.core.container import get_active_worker_container
+
+    wc = get_active_worker_container()
+    has_active = wc is not None and wc.feature_collaborators is not None
+    if not has_active and _feature_collaborators is None:
         logger.error("feature_collaborators_unwired")
     require_feature_collaborators()
 

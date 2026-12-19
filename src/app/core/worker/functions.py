@@ -221,8 +221,16 @@ async def startup(ctx: Worker) -> None:
     ensure_permission_graph_registered()
 
     from src.app.core.config import settings
+    from src.app.core.container import CoreBindings, WorkerContainer, set_active_container
+    from src.app.core.db.database import get_async_engine
+    from src.app.core.rbac.models import require_permission_graph
     from src.app.core.redis_provider import create_arq_pool, create_cache_client
+    from src.app.core.tenancy.models import require_tenant_model
+    from src.app.core.worker.audit import require_bypass_recorder
+    from src.app.core.worker.registry import registered_feature_tasks
 
+    redis_client: Any = None
+    arq_pool: Any = None
     if settings.redis_cache.REDIS_CACHE_ENABLED or settings.redis_queue.REDIS_QUEUE_ENABLED:
         # P1-#3: construction lives in the provider — no raw
         # ``redis.asyncio.Redis(...)`` here (the last escape hatch).
@@ -244,13 +252,39 @@ async def startup(ctx: Worker) -> None:
 
         session_manager.set_redis_client(redis_client)
 
+    worker_container = WorkerContainer(
+        settings=settings,
+        bindings=CoreBindings(
+            tenant_model=require_tenant_model(),
+            permission_graph=require_permission_graph(),
+            bypass_recorder=require_bypass_recorder(),
+        ),
+        feature_tasks=registered_feature_tasks(),
+        feature_collaborators=require_feature_collaborators(),
+        db_engine=get_async_engine(),
+        redis_client=redis_client,
+        arq_pool=arq_pool,
+    )
+    worker_container.validate_bindings()
+    container_token = set_active_container(worker_container)
+    if isinstance(ctx, dict):
+        ctx["container"] = worker_container
+        ctx["_container_token"] = container_token
+
     logger.info("Worker Started")
 
 
 async def shutdown(ctx: Worker) -> None:
     """Tear down the worker runtime in reverse order."""
+    from src.app.core.container import reset_active_container
     from src.app.core.events import reset_event_bus
     from src.app.core.redis_provider import shutdown as shutdown_clients
+
+    if isinstance(ctx, dict):
+        token = ctx.pop("_container_token", None)
+        if token is not None:
+            reset_active_container(token)
+        ctx.pop("container", None)
 
     try:
         reset_event_bus()
@@ -275,7 +309,6 @@ ENQUEUED_JOB_NAMES: frozenset[str] = frozenset(
         "deliver_webhook_task",
         "cleanup_leaked_webhook_lock",
         "send_email_task",
-        "sample_background_task",
     }
 )
 

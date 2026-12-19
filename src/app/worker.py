@@ -27,12 +27,16 @@ from src.app.core.logger import setup_logging
 
 setup_logging()
 
+from src.app.core.config import settings
+from src.app.core.container import CoreBindings, WorkerContainer
+from src.app.core.rbac.models import PermissionGraph
 from src.app.core.worker.registry import (  # noqa: E402
     FeatureCollaborators,
     FeatureTask,
     register_feature_collaborators,
     register_feature_tasks,
 )
+from src.app.modules.audit_logs import _record_rls_bypass
 from src.app.modules.audit_logs.service import (  # noqa: E402
     AUDIT_LOG_MAX_FLUSH_PER_RUN,
     flush_audit_log_buffer,
@@ -42,32 +46,44 @@ from src.app.modules.notifications.service import (
     recover_stuck_notifications,
     send_email_task,
 )
+from src.app.modules.rbac import Permission, Role, RolePermission, UserRole
+from src.app.modules.tenants import Tenant
 from src.app.modules.webhooks.delivery import deliver, recover_stuck_deliveries
 
-# The feature background tasks this worker runs. Adding one means adding it
-# here; the batch is registered as a unit because the decision is one — "which
-# feature tasks does this worker run?" — and four separate hooks would give a
-# partially-wired worker somewhere to hide.
 _EVERY_FIVE_MINUTES = {"minute": set(range(0, 60, 5))}
 
-register_feature_tasks(
-    [
-        FeatureTask(send_email_task),
-        FeatureTask(recover_stuck_notifications, _EVERY_FIVE_MINUTES),
-        FeatureTask(recover_stuck_deliveries, _EVERY_FIVE_MINUTES),
-    ]
-)
 
-
-# The feature-owned helpers that core worker tasks call. Registered here for
-# the same reason as the task batch: core.worker.functions may not name them
-# (H-5), and the worker has no opportunity to call in before its module is
-# imported by the ARQ CLI.
-register_feature_collaborators(
-    FeatureCollaborators(
-        deliver=deliver,
-        flush_audit_log_buffer=flush_audit_log_buffer,
-        audit_log_max_flush_per_run=AUDIT_LOG_MAX_FLUSH_PER_RUN,
-        release_webhook_event_lock=_release_webhook_event_lock,
+def build_worker_container(settings_obj: object = settings) -> WorkerContainer:
+    """Construct and validate the typed ARQ ``WorkerContainer`` (P4.1.1)."""
+    container = WorkerContainer(
+        settings=settings_obj,
+        bindings=CoreBindings(
+            tenant_model=Tenant,
+            permission_graph=PermissionGraph(
+                user_role=UserRole,
+                role=Role,
+                role_permission=RolePermission,
+                permission=Permission,
+            ),
+            bypass_recorder=_record_rls_bypass,
+        ),
+        feature_tasks=(
+            FeatureTask(send_email_task),
+            FeatureTask(recover_stuck_notifications, _EVERY_FIVE_MINUTES),
+            FeatureTask(recover_stuck_deliveries, _EVERY_FIVE_MINUTES),
+        ),
+        feature_collaborators=FeatureCollaborators(
+            deliver=deliver,
+            flush_audit_log_buffer=flush_audit_log_buffer,
+            audit_log_max_flush_per_run=AUDIT_LOG_MAX_FLUSH_PER_RUN,
+            release_webhook_event_lock=_release_webhook_event_lock,
+        ),
     )
-)
+    container.validate_bindings()
+    return container
+
+
+_default_worker_container = build_worker_container()
+register_feature_tasks(_default_worker_container.feature_tasks)
+assert _default_worker_container.feature_collaborators is not None
+register_feature_collaborators(_default_worker_container.feature_collaborators)

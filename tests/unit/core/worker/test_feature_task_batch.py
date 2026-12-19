@@ -84,7 +84,6 @@ def test_the_worker_registry_is_unchanged_in_size_and_names():
             "process_event_handler",
             "recover_stuck_deliveries",
             "recover_stuck_notifications",
-            "sample_background_task",
             "send_email_task",
         ]
     )
