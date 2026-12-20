@@ -131,8 +131,8 @@ async def test_fail_closed_budget_blocks_on_outage_despite_fail_open():
             "src.app.core.config.settings.rate_limit.RATE_LIMIT_FAIL_OPEN",
             True,
         ),
-        # ...and Redis is down, which the limiter reports as an outage.
-        patch.object(RateLimiter, "get_client", side_effect=Exception("redis down")),
+        # ...and Redis/GCRA is down, which the limiter reports as an outage.
+        patch("src.app.core.utils.gcra_rate_limit.get_gcra_rate_limiter", return_value=None),
     ):
         verdict = await probe(SecurityAction.REFRESH, Identity(ip="9.9.9.9"), limiter=real)
 

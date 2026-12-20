@@ -86,7 +86,7 @@ async def setup_tenants_and_users(db_session):
     logger.info(f"Created {len(users_b)} users in Tenant B")
 
     # Clear tenant cache to ensure fresh lookups
-    from src.app.middleware.tenant import _L1_TENANT_CACHE, _L1_TENANT_PARSED
+    from src.app.core.tenancy.cache import _L1_TENANT_CACHE, _L1_TENANT_PARSED
 
     _L1_TENANT_CACHE.clear()
     _L1_TENANT_PARSED.clear()
@@ -572,7 +572,7 @@ class TestTenantIsolationE2E:
         logger.info(f"Created {len(tenants)} tenants with 10 users each (100 users total)")
 
         # Clear tenant cache
-        from src.app.middleware.tenant import _L1_TENANT_CACHE, _L1_TENANT_PARSED
+        from src.app.core.tenancy.cache import _L1_TENANT_CACHE, _L1_TENANT_PARSED
 
         _L1_TENANT_CACHE.clear()
         _L1_TENANT_PARSED.clear()

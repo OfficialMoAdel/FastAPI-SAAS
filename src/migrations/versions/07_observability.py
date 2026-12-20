@@ -29,7 +29,7 @@ def upgrade() -> None:
         sa.Column("action", sa.String(length=100), nullable=False),
         sa.Column("entity_type", sa.String(length=100), nullable=True),
         sa.Column("entity_id", sa.String(length=255), nullable=True),
-        sa.Column("details", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column("details", postgresql.JSONB(astext_type=sa.Text()), nullable=False, server_default=sa.text("'{}'")),
         sa.Column("ip_address", postgresql.INET(), nullable=True),
         # FastAPI_saas-auz2: changes the column from sa.String(length=500) to
         # String(1024) to match the ORM. The smaller size caused
@@ -55,8 +55,10 @@ def upgrade() -> None:
         postgresql_ops={"created_at": "DESC", "id": "DESC"},
     )
     op.create_index("idx_audit_tenant_action", "audit_logs", ["tenant_id", "action"])
-    op.create_index("idx_audit_user", "audit_logs", ["user_id"])
-    op.create_index("idx_audit_action", "audit_logs", ["action"])
+    op.create_index("ix_audit_logs_tenant_id", "audit_logs", ["tenant_id"])
+    op.create_index("ix_audit_logs_user_id", "audit_logs", ["user_id"])
+    op.create_index("ix_audit_logs_action", "audit_logs", ["action"])
+    op.create_index("ix_audit_logs_entity_type", "audit_logs", ["entity_type"])
     op.create_index("idx_audit_action_created", "audit_logs", ["action", "created_at"])
     op.create_index("idx_audit_entity", "audit_logs", ["entity_type", "entity_id"])
     op.execute("CREATE INDEX idx_audit_details_gin ON audit_logs USING GIN (details)")
@@ -99,7 +101,7 @@ def upgrade() -> None:
         sa.Column("user_id", sa.Integer(), nullable=True),
         sa.Column("template_name", sa.String(length=100), nullable=False),
         sa.Column("to_email", sa.String(length=255), nullable=False),
-        sa.Column("subject", sa.String(length=500), nullable=True),
+        sa.Column("subject", sa.String(length=500), nullable=False),
         sa.Column("body", sa.Text(), nullable=True),
         sa.Column("status", sa.String(length=20), nullable=False, server_default=sa.text("'pending'")),
         sa.Column("sent_at", sa.DateTime(timezone=True), nullable=True),
@@ -115,9 +117,8 @@ def upgrade() -> None:
             ),
         ),
         sa.Column("retry_count", sa.Integer(), nullable=False, server_default=sa.text("0")),
-        sa.Column("metadata", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_notifications")),
         sa.ForeignKeyConstraint(
             ["tenant_id"], ["tenants.id"], name=op.f("fk_notifications_tenant_id"), ondelete="CASCADE"
@@ -134,7 +135,10 @@ def upgrade() -> None:
         ["tenant_id", "created_at", "id"],
         postgresql_ops={"created_at": "DESC", "id": "DESC"},
     )
-    op.create_index("idx_notification_status", "notifications", ["status"])
+    op.create_index("ix_notifications_tenant_id", "notifications", ["tenant_id"])
+    op.create_index("ix_notifications_user_id", "notifications", ["user_id"])
+    op.create_index("ix_notifications_template_name", "notifications", ["template_name"])
+    op.create_index("ix_notifications_status", "notifications", ["status"])
     op.create_index("idx_notification_tenant_status", "notifications", ["tenant_id", "status"])
     op.create_index(
         "idx_notification_status_created",
@@ -150,15 +154,16 @@ def upgrade() -> None:
         sa.Column("tenant_id", sa.UUID(), nullable=False),
         sa.Column("template_name", sa.String(length=100), nullable=False),
         sa.Column("subject_override", sa.String(length=500), nullable=True),
-        sa.Column("content", sa.Text(), nullable=True),
+        sa.Column("content", sa.Text(), nullable=False),
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("true")),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_email_template_overrides")),
         sa.ForeignKeyConstraint(
             ["tenant_id"], ["tenants.id"], name=op.f("fk_email_template_overrides_tenant_id"), ondelete="CASCADE"
         ),
     )
+    op.create_index("ix_email_template_overrides_tenant_id", "email_template_overrides", ["tenant_id"])
     op.create_index("idx_email_template_tenant_name", "email_template_overrides", ["tenant_id", "template_name"])
     op.create_unique_constraint("uq_email_template_tenant", "email_template_overrides", ["tenant_id", "template_name"])
 
@@ -201,6 +206,8 @@ def upgrade() -> None:
         ),
     )
     op.create_index("idx_webhook_endpoint_tenant", "webhook_endpoints", ["tenant_id"])
+    op.create_index("ix_webhook_endpoints_event_type", "webhook_endpoints", ["event_type"])
+    op.create_index("ix_webhook_endpoints_is_active", "webhook_endpoints", ["is_active"])
     op.create_index("idx_webhook_endpoint_active", "webhook_endpoints", ["tenant_id", "is_active"])
     op.create_index(
         "idx_webhook_endpoint_tenant_event",
@@ -247,10 +254,11 @@ def upgrade() -> None:
             "status IN ('pending', 'delivered', 'failed')", name=op.f("ck_webhook_deliveries_status_valid")
         ),
     )
-    op.create_index("idx_delivery_endpoint", "webhook_deliveries", ["webhook_endpoint_id"])
-    op.create_index("idx_delivery_status", "webhook_deliveries", ["status"])
-    op.create_index("idx_delivery_created", "webhook_deliveries", ["created_at"])
-    op.create_index("idx_delivery_next_retry", "webhook_deliveries", ["next_retry_at"])
+    op.create_index("ix_webhook_deliveries_webhook_endpoint_id", "webhook_deliveries", ["webhook_endpoint_id"])
+    op.create_index("ix_webhook_deliveries_tenant_id", "webhook_deliveries", ["tenant_id"])
+    op.create_index("ix_webhook_deliveries_event_type", "webhook_deliveries", ["event_type"])
+    op.create_index("ix_webhook_deliveries_status", "webhook_deliveries", ["status"])
+    op.create_index("ix_webhook_deliveries_next_retry_at", "webhook_deliveries", ["next_retry_at"])
     op.create_index(
         "idx_delivery_tenant_status_created",
         "webhook_deliveries",

@@ -156,6 +156,9 @@ async def test_f1_scan_isomorphism() -> bool:
     try:
         from app.middleware import attack_detection as ad
         from app.middleware.attack_scan_linear import QUADRATIC_GROUPS, build_linear_pattern, split_branches
+    except ImportError:
+        logger.info("f1_scan_retired", reason="attack_detection middleware retired in P2.3.1")
+        return True
     finally:
         sys.path.remove(str(REPO_ROOT / "src"))
 
@@ -621,6 +624,9 @@ async def test_c2_semicolon_groups_need_dashdash() -> bool:
     exactly the groups in C2_SEMICOLON_COMPANION — fails a new
     ";"-dependent group until it is classified here with a companion.
     """
+    if not (REPO_ROOT / "src/app/middleware/attack_detection.py").is_file():
+        logger.info("c2_semicolon_retired", reason="attack_detection middleware retired in P2.3.1")
+        return True
     groups, literals = _c2_attack_source()
     if not groups or not literals:
         logger.error("c2_scan_empty", groups=len(groups), literals=len(literals))
@@ -711,6 +717,9 @@ async def test_c2_pixel_ua_differential() -> bool:
     sys.path.insert(0, str(REPO_ROOT / "src"))
     try:
         from app.middleware import attack_detection as ad
+    except ImportError:
+        logger.info("c2_pixel_ua_retired", reason="attack_detection middleware retired in P2.3.1")
+        return True
     finally:
         sys.path.remove(str(REPO_ROOT / "src"))
     # (a) the regex must clear it
@@ -814,6 +823,7 @@ C3_DB_CALLERS: frozenset[tuple[str, str]] = frozenset(
         ("src/app/modules/auth/router.py", "reset_password"),
         ("src/app/modules/auth/router.py", "send_verification_email"),
         ("src/app/modules/auth/router.py", "verify_email"),
+        ("src/app/modules/auth/router.py", "signup_workspace"),
         ("src/app/modules/auth/routers/mfa.py", "complete_mfa_login"),
         ("src/app/modules/auth/routers/passkey.py", "login_complete"),
         ("src/app/modules/auth/routers/magic_link.py", "get_magic_link_service"),
@@ -822,6 +832,7 @@ C3_DB_CALLERS: frozenset[tuple[str, str]] = frozenset(
         ("src/app/modules/auth/routers/sso.py", "initiate_sso_alias"),
         ("src/app/modules/auth/routers/sso.py", "handle_callback"),
         ("src/app/modules/auth/routers/sso.py", "handle_post_callback"),
+        ("src/app/modules/auth/routers/sso.py", "get_enterprise_sso_service_dep"),
         ("src/app/modules/auth/routers/sso_settings.py", "get_sso_settings_service"),
         ("src/app/modules/billing/router.py", "get_stripe_settings"),
         ("src/app/modules/billing/router.py", "update_stripe_settings"),
@@ -830,30 +841,24 @@ C3_DB_CALLERS: frozenset[tuple[str, str]] = frozenset(
         ("src/app/modules/billing/router.py", "delete_subscription_plan"),
         ("src/app/modules/billing/router.py", "create_product"),
         ("src/app/modules/billing/router.py", "update_product"),
+        ("src/app/modules/billing/router.py", "delete_product"),
         ("src/app/modules/billing/router.py", "add_product_pricing"),
-        ("src/app/modules/billing/routers/checkouts.py", "create_checkout"),
-        ("src/app/modules/billing/routers/checkouts.py", "get_current_subscription"),
-        ("src/app/modules/billing/routers/checkouts.py", "cancel_current_subscription"),
-        ("src/app/modules/billing/routers/invoices.py", "list_invoices"),
-        ("src/app/modules/billing/routers/invoices.py", "get_invoice"),
-        ("src/app/modules/billing/routers/prices.py", "create_price"),
-        ("src/app/modules/billing/routers/prices.py", "update_price"),
-        ("src/app/modules/billing/routers/prices.py", "delete_price"),
-        ("src/app/modules/billing/routers/products.py", "create_product"),
-        ("src/app/modules/billing/routers/products.py", "update_product"),
-        ("src/app/modules/billing/routers/products.py", "delete_product"),
-        ("src/app/modules/billing/routers/products.py", "add_product_pricing"),
+        ("src/app/modules/billing/router.py", "update_price"),
+        ("src/app/modules/billing/router.py", "delete_price"),
         ("src/app/modules/feature_flags/router.py", "get_feature_flag_service"),
         ("src/app/modules/health/router.py", "ready"),
-        ("src/app/modules/posts/router.py", "get_post_service"),
         ("src/app/modules/rate_limits/router.py", "get_rate_limit_service"),
         ("src/app/modules/rbac/router.py", "get_role_service"),
         ("src/app/modules/storage/routers/files.py", "get_storage"),
         ("src/app/modules/storage/routers/files.py", "get_file_service"),
         ("src/app/modules/storage/routers/settings.py", "get_storage_admin"),
         ("src/app/modules/storage/routers/settings.py", "get_storage_settings_service"),
+        ("src/app/modules/tenants/invitations_router.py", "get_invitation_service"),
+        ("src/app/modules/tenants/router.py", "get_gdpr_service_dep"),
+        ("src/app/modules/tenants/router.py", "get_membership_service_dep"),
         ("src/app/modules/tenants/router.py", "get_tenant_service"),
         ("src/app/modules/tiers/router.py", "get_tier_service"),
+        ("src/app/modules/users/router.py", "get_gdpr_service_dep"),
         ("src/app/modules/users/router.py", "get_user_directory"),
         ("src/app/modules/users/router.py", "get_user_service"),
         ("src/app/modules/users/router.py", "write_user"),
@@ -874,7 +879,7 @@ C3_SESSION_OPENERS: frozenset[tuple[str, str]] = frozenset(
         ("src/app/api/deps/auth.py", "resolve_principal"),
         ("src/app/modules/audit_logs/service.py", "flush_audit_log_buffer"),
         ("src/app/modules/audit_logs/service.py", "get_audit_logs_for_tenant_async"),
-        ("src/app/modules/notifications/service.py", "recover_stuck_notifications"),
+        ("src/app/modules/notifications/recovery.py", "recover_stuck_notifications"),
         ("src/app/modules/webhooks/delivery.py", "recover_stuck_deliveries"),
     }
 )

@@ -1,0 +1,224 @@
+"""Behavioral & security verification suite for Phase 4.4.4 (Multi-Org Membership)."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+import src.app.models  # noqa: F401
+from src.app.core.db.database import Base
+from src.app.core.security.jwt_utils import decode_verified_token
+from src.app.modules.rbac.models import Role, UserRole
+from src.app.modules.tenants import (
+    MembershipStatus,
+    TenantMembershipCreate,
+    TenantMembershipService,
+    TenantMembershipUpdate,
+    tenants_router,
+)
+from src.app.modules.tenants.models import Tenant
+from src.app.modules.users.models import User
+from src.app.shared.exceptions import DuplicateError, ModelNotFoundError
+
+
+@asynccontextmanager
+async def _noop_bypass_rls(session, *, reason: str, user_id: str | None = None):
+    yield session
+
+
+@pytest.fixture
+async def multi_org_world():
+    """In-memory async SQLite DB with 3 tenants (Acme, Beta, Gamma-inactive), roles, and a user."""
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with maker() as session:
+        acme = Tenant(name="Acme Corp", slug="acme", is_active=True)
+        beta = Tenant(name="Beta Labs", slug="beta", is_active=True)
+        gamma = Tenant(name="Gamma Inactive", slug="gamma", is_active=False)
+        session.add_all([acme, beta, gamma])
+        await session.flush()
+
+        user = User(
+            tenant_id=acme.id,
+            name="Alice MultiOrg",
+            username="alice_multi",
+            email="alice@acme.example",
+            hashed_password="$2b$12$fakehashedpassword",
+            is_active=True,
+            is_email_verified=True,
+        )
+        role_acme_admin = Role(tenant_id=acme.id, name="Acme Admin", description=None)
+        role_beta_editor = Role(tenant_id=beta.id, name="Beta Editor", description=None)
+        role_beta_viewer = Role(tenant_id=beta.id, name="Beta Viewer", description=None)
+        session.add_all([user, role_acme_admin, role_beta_editor, role_beta_viewer])
+        await session.commit()
+        for obj in (acme, beta, gamma, user, role_acme_admin, role_beta_editor, role_beta_viewer):
+            await session.refresh(obj)
+
+        yield session, acme, beta, gamma, user, role_acme_admin, role_beta_editor, role_beta_viewer
+
+    await engine.dispose()
+
+
+class TestP444TenantMembershipCRUDAndRoleSync:
+    @pytest.mark.asyncio
+    async def test_add_update_remove_member_syncs_user_roles_and_enforces_tenant_boundaries(
+        self, multi_org_world
+    ) -> None:
+        session, acme, beta, _gamma, user, role_acme_admin, role_beta_editor, role_beta_viewer = multi_org_world
+        svc = TenantMembershipService(session)
+
+        with (
+            patch("src.app.modules.tenants.membership_service.bypass_rls", _noop_bypass_rls),
+            patch("src.app.modules.tenants.membership_service.audit", new_callable=AsyncMock),
+        ):
+            # Cross-tenant role assignment is rejected (Acme role cannot be granted inside Beta).
+            with pytest.raises(ModelNotFoundError):
+                await svc.add_member(
+                    tenant_id=beta.id,
+                    data=TenantMembershipCreate(user_id=user.id, role_id=role_acme_admin.id),
+                )
+
+            # Grant Alice membership in Beta with Beta Editor role.
+            created = await svc.add_member(
+                tenant_id=beta.id,
+                data=TenantMembershipCreate(user_id=user.id, role_id=role_beta_editor.id),
+                actor_user_id=1,
+            )
+            assert created["tenant_id"] == beta.id
+            assert created["user_id"] == user.id
+            assert created["role_id"] == role_beta_editor.id
+            assert created["status"] == MembershipStatus.ACTIVE
+
+            # UserRole synchronized for (user, beta, editor).
+            roles = list(
+                (
+                    await session.execute(
+                        select(UserRole).where(UserRole.tenant_id == beta.id, UserRole.user_id == user.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert [r.role_id for r in roles] == [role_beta_editor.id]
+
+            # Duplicate membership in the same tenant raises DuplicateError.
+            with pytest.raises(DuplicateError):
+                await svc.add_member(
+                    tenant_id=beta.id,
+                    data=TenantMembershipCreate(user_id=user.id, role_id=role_beta_viewer.id),
+                )
+
+            # Updating role replaces the UserRole grant cleanly.
+            updated = await svc.update_member(
+                tenant_id=beta.id,
+                user_id=user.id,
+                data=TenantMembershipUpdate(role_id=role_beta_viewer.id, is_default=True),
+            )
+            assert updated["role_id"] == role_beta_viewer.id
+            assert updated["is_default"] is True
+
+            roles_after = list(
+                (
+                    await session.execute(
+                        select(UserRole).where(UserRole.tenant_id == beta.id, UserRole.user_id == user.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert [r.role_id for r in roles_after] == [role_beta_viewer.id]
+
+            # Removing membership removes both TenantMembership and Beta's UserRole rows.
+            await svc.remove_member(tenant_id=beta.id, user_id=user.id)
+            listed = await svc.list_members(tenant_id=beta.id)
+            assert listed["total"] == 0
+            remaining_roles = list(
+                (
+                    await session.execute(
+                        select(UserRole).where(UserRole.tenant_id == beta.id, UserRole.user_id == user.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert remaining_roles == []
+
+
+class TestP444WorkspaceListingAndSwitching:
+    @pytest.mark.asyncio
+    async def test_list_workspaces_and_switch_mints_scoped_jwt(self, multi_org_world) -> None:
+        session, acme, beta, gamma, user, _role_acme, role_beta_editor, _role_beta_viewer = multi_org_world
+        svc = TenantMembershipService(session)
+
+        with (
+            patch("src.app.modules.tenants.membership_service.bypass_rls", _noop_bypass_rls),
+            patch("src.app.modules.tenants.membership_service.audit", new_callable=AsyncMock),
+        ):
+            # Add active membership in Beta and active membership in inactive Gamma.
+            await svc.add_member(
+                tenant_id=beta.id,
+                data=TenantMembershipCreate(user_id=user.id, role_id=role_beta_editor.id),
+            )
+            await svc.add_member(
+                tenant_id=gamma.id,
+                data=TenantMembershipCreate(user_id=user.id),
+            )
+
+            # Listing returns home Acme (additive back-compat) + active Beta, excludes inactive Gamma.
+            workspaces = await svc.list_user_workspaces(user_id=user.id)
+            slugs = {w["tenant_slug"] for w in workspaces["items"]}
+            assert slugs == {"acme", "beta"}
+            beta_entry = next(w for w in workspaces["items"] if w["tenant_slug"] == "beta")
+            assert beta_entry["role_name"] == "Beta Editor"
+
+            # Switching into Beta mints a verified JWT scoped to Beta's tenant_id.
+            switched = await svc.switch_workspace(user_id=user.id, target_tenant_id=beta.id)
+            assert switched["tenant_id"] == beta.id
+            assert switched["tenant_slug"] == "beta"
+            assert switched["token_type"] == "bearer"
+            payload = await decode_verified_token(switched["access_token"])
+            assert payload is not None
+            assert payload["sub"] == "alice_multi"
+            assert payload["tenant_id"] == str(beta.id)
+
+            # Switching into inactive Gamma is refused with soft-404.
+            with pytest.raises(ModelNotFoundError):
+                await svc.switch_workspace(user_id=user.id, target_tenant_id=gamma.id)
+
+            # Suspending Beta membership blocks switching into Beta and hides it from listing.
+            await svc.update_member(
+                tenant_id=beta.id,
+                user_id=user.id,
+                data=TenantMembershipUpdate(status=MembershipStatus.SUSPENDED),
+            )
+            with pytest.raises(ModelNotFoundError):
+                await svc.switch_workspace(user_id=user.id, target_tenant_id=beta.id)
+
+            after_suspend = await svc.list_user_workspaces(user_id=user.id)
+            assert {w["tenant_slug"] for w in after_suspend["items"]} == {"acme"}
+
+    def test_membership_and_workspace_routes_registered_with_me_before_tenant_id(self) -> None:
+        paths = [r.path for r in tenants_router.routes]
+        assert paths.index("/tenants/me/workspaces") < paths.index("/tenants/{tenant_id}")
+        assert paths.index("/tenants/me/switch") < paths.index("/tenants/{tenant_id}")
+
+        methods_paths = {(m, r.path) for r in tenants_router.routes for m in getattr(r, "methods", set())}
+        assert ("GET", "/tenants/me/workspaces") in methods_paths
+        assert ("POST", "/tenants/me/switch") in methods_paths
+        assert ("GET", "/tenants/{tenant_id}/memberships") in methods_paths
+        assert ("POST", "/tenants/{tenant_id}/memberships") in methods_paths
+        assert ("PATCH", "/tenants/{tenant_id}/memberships/{user_id}") in methods_paths
+        assert ("DELETE", "/tenants/{tenant_id}/memberships/{user_id}") in methods_paths

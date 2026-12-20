@@ -34,16 +34,6 @@ EXPECTED_INDEXES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     # tie-breaker that makes equal timestamps pageable.
     ("audit_logs", "idx_audit_logs_tenant_created_id", ("tenant_id", "created_at", "id")),
     ("audit_logs", "idx_audit_tenant_action", ("tenant_id", "action")),
-    # posts: the composite behind get_posts_keyset. NOT idx_post_tenant_active
-    # (tenant_id, created_at): that one cannot serve the keyset seek, because
-    # get_posts_keyset filters (tenant_id, created_by_user_id, is_deleted) and
-    # orders (created_at DESC, id DESC). Asserting the wrong index meant an
-    # operator got a green SUCCESS while the seek was unindexed.
-    (
-        "post",
-        "idx_posts_tenant_user_created_id",
-        ("tenant_id", "created_by_user_id", "is_deleted", "created_at", "id"),
-    ),
     # files: the unfiltered tenant list is `WHERE tenant_id = ? ORDER BY
     # created_at DESC` (modules/storage/service.py::list_files), served by the
     # ORM-declared idx_files_tenant_created. NOT idx_files_tenant_active, which

@@ -34,13 +34,13 @@ def upgrade() -> None:
         # tenant-secret lookup would break verification). See webhook/ingest.py.
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_stripe_settings")),
         sa.ForeignKeyConstraint(
             ["tenant_id"], ["tenants.id"], name=op.f("fk_stripe_settings_tenant_id"), ondelete="CASCADE"
         ),
     )
-    op.create_index("idx_stripe_settings_tenant", "stripe_settings", ["tenant_id"], unique=True)
+    op.create_index("ix_stripe_settings_tenant_id", "stripe_settings", ["tenant_id"], unique=True)
 
     # ===== SUBSCRIPTION_PLANS =====
     op.create_table(
@@ -55,12 +55,12 @@ def upgrade() -> None:
         sa.Column("stripe_price_id_monthly", sa.String(length=255), nullable=True),
         sa.Column("stripe_price_id_yearly", sa.String(length=255), nullable=True),
         sa.Column("currency", sa.String(length=3), nullable=False, server_default=sa.text("'usd'")),
-        sa.Column("features", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column("features", postgresql.JSONB(astext_type=sa.Text()), nullable=False, server_default=sa.text("'[]'")),
         sa.Column("is_popular", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("true")),
         sa.Column("sort_order", sa.Integer(), nullable=False, server_default=sa.text("0")),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_subscription_plans")),
         sa.ForeignKeyConstraint(
             ["tenant_id"], ["tenants.id"], name=op.f("fk_subscription_plans_tenant_id"), ondelete="CASCADE"
@@ -72,8 +72,8 @@ def upgrade() -> None:
         sa.CheckConstraint("price_monthly_cents >= 0", name=op.f("ck_subscription_plans_price_monthly_positive")),
         sa.CheckConstraint("price_yearly_cents >= 0", name=op.f("ck_subscription_plans_price_yearly_positive")),
     )
-    op.create_index("idx_subscription_plans_tenant", "subscription_plans", ["tenant_id"])
-    op.create_index("idx_subscription_plans_active", "subscription_plans", ["tenant_id", "is_active"])
+    op.create_index("ix_subscription_plans_tenant_id", "subscription_plans", ["tenant_id"])
+    op.create_index("ix_subscription_plans_tier_id", "subscription_plans", ["tier_id"])
 
     # ===== PRODUCTS =====
     op.create_table(
@@ -84,14 +84,12 @@ def upgrade() -> None:
         sa.Column("description", sa.Text(), nullable=True),
         sa.Column("stripe_product_id", sa.String(length=255), nullable=True),
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("true")),
-        sa.Column("metadata", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_products")),
         sa.ForeignKeyConstraint(["tenant_id"], ["tenants.id"], name=op.f("fk_products_tenant_id"), ondelete="CASCADE"),
     )
-    op.create_index("idx_products_tenant", "products", ["tenant_id"])
-    op.create_index("idx_products_active", "products", ["tenant_id", "is_active"])
+    op.create_index("ix_products_tenant_id", "products", ["tenant_id"])
 
     # ===== PRICING =====
     op.create_table(
@@ -102,16 +100,12 @@ def upgrade() -> None:
         sa.Column("name", sa.String(length=100), nullable=False),
         sa.Column("amount_cents", sa.Integer(), nullable=False),
         sa.Column("interval", sa.String(length=20), nullable=False),
-        # Declared on the ORM (billing/models.py Pricing.currency, String(3),
-        # nullable=False, default "usd") and READ by billing/service.py, so it
-        # belongs in this layer's table definition. The sibling tables
-        # (subscription_plans, billing_records) already carry it.
         sa.Column("currency", sa.String(length=3), nullable=False, server_default=sa.text("'usd'")),
         sa.Column("stripe_price_id", sa.String(length=255), nullable=True),
-        sa.Column("features", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column("features", postgresql.JSONB(astext_type=sa.Text()), nullable=False, server_default=sa.text("'[]'")),
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("true")),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_pricing")),
         sa.ForeignKeyConstraint(
             ["product_id"], ["products.id"], name=op.f("fk_pricing_product_id"), ondelete="CASCADE"
@@ -120,9 +114,8 @@ def upgrade() -> None:
         sa.CheckConstraint("amount_cents >= 0", name=op.f("ck_pricing_amount_non_negative")),
         sa.CheckConstraint("interval IN ('monthly', 'yearly', 'one_time')", name=op.f("ck_pricing_interval_valid")),
     )
-    op.create_index("idx_pricing_product", "pricing", ["product_id"])
-    op.create_index("idx_pricing_active", "pricing", ["product_id", "is_active"])
-    op.create_index("idx_pricing_tenant", "pricing", ["tenant_id"])
+    op.create_index("ix_pricing_product_id", "pricing", ["product_id"])
+    op.create_index("ix_pricing_tenant_id", "pricing", ["tenant_id"])
 
     # ===== USER_SUBSCRIPTIONS =====
     op.create_table(
@@ -139,7 +132,7 @@ def upgrade() -> None:
         sa.Column("cancel_at_period_end", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("canceled_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_user_subscriptions")),
         sa.ForeignKeyConstraint(
             ["tenant_id"], ["tenants.id"], name=op.f("fk_user_subscriptions_tenant_id"), ondelete="CASCADE"
@@ -158,8 +151,10 @@ def upgrade() -> None:
             name=op.f("ck_user_subscriptions_status_valid"),
         ),
     )
-    op.create_index("idx_user_subscriptions_tenant", "user_subscriptions", ["tenant_id"])
-    op.create_index("idx_user_subscriptions_user", "user_subscriptions", ["user_id"])
+    op.create_index("ix_user_subscriptions_tenant_id", "user_subscriptions", ["tenant_id"])
+    op.create_index("ix_user_subscriptions_user_id", "user_subscriptions", ["user_id"])
+    op.create_index("ix_user_subscriptions_subscription_plan_id", "user_subscriptions", ["subscription_plan_id"])
+    op.create_index("ix_user_subscriptions_stripe_subscription_id", "user_subscriptions", ["stripe_subscription_id"])
     op.create_index("idx_subscription_tenant_user_status", "user_subscriptions", ["tenant_id", "user_id", "status"])
     # Partial unique index: a Stripe subscription ID can only be attached to one row
     op.create_index(
@@ -184,9 +179,7 @@ def upgrade() -> None:
         sa.Column("stripe_invoice_id", sa.String(length=255), nullable=True),
         sa.Column("stripe_refund_id", sa.String(length=255), nullable=True),
         sa.Column("description", sa.Text(), nullable=True),
-        sa.Column("metadata", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_billing_records")),
         sa.ForeignKeyConstraint(
             ["tenant_id"], ["tenants.id"], name=op.f("fk_billing_records_tenant_id"), ondelete="CASCADE"
@@ -202,9 +195,13 @@ def upgrade() -> None:
             "status IN ('succeeded', 'failed', 'pending', 'refunded')", name=op.f("ck_billing_records_status_valid")
         ),
     )
-    op.create_index("idx_billing_records_tenant", "billing_records", ["tenant_id"])
-    op.create_index("idx_billing_records_user", "billing_records", ["user_id"])
-    op.create_index("idx_billing_records_created", "billing_records", ["created_at"], postgresql_using="brin")
+    op.create_index("ix_billing_records_tenant_id", "billing_records", ["tenant_id"])
+    op.create_index("ix_billing_records_user_id", "billing_records", ["user_id"])
+    op.create_index("ix_billing_records_user_subscription_id", "billing_records", ["user_subscription_id"])
+    op.create_index("ix_billing_records_stripe_payment_intent_id", "billing_records", ["stripe_payment_intent_id"])
+    op.create_index("ix_billing_records_stripe_invoice_id", "billing_records", ["stripe_invoice_id"])
+    op.create_index("ix_billing_records_stripe_refund_id", "billing_records", ["stripe_refund_id"])
+    op.create_index("ix_billing_records_created_at", "billing_records", ["created_at"])
     # Partial unique indexes: Stripe invoice/refund IDs can only be attached to one row
     op.create_index(
         "uq_billing_records_stripe_invoice",
@@ -244,7 +241,7 @@ def upgrade() -> None:
         sa.Column("claimed_at", sa.DateTime(timezone=True), nullable=True),
         sa.PrimaryKeyConstraint("event_id", name=op.f("pk_webhook_events")),
     )
-    op.create_index("idx_webhook_events_event", "webhook_events", ["event_id"])
+    op.create_index("ix_webhook_events_event_id", "webhook_events", ["event_id"])
     # Partial index over ABANDONED claims only — the reclaim path in
     # `_db_idempotency_check` is the sole consumer, and it never scans
     # completed rows.

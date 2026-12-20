@@ -116,19 +116,11 @@ def _the_repositorys_logging_configuration() -> Iterator[None]:
         for name, level in silenced.items():
             logging.getLogger(name).setLevel(level)
 
-#: Every test file that observes a DEBUG record, with the event it observes
-#: and the level it observes it at. A-3 updates each of these same-commit.
-#: See the module docstring for why the set has exactly two entries.
-DEBUG_OBSERVING_TESTS: dict[str, dict[str, str]] = {
-    "tests/unit/middleware/test_attack_scan_method_gate.py": {
-        "event": "skipped_body_scan",
-        "level": "DEBUG",
-    },
-    "tests/e2e/core/security/test_attack_scan_bounds_e2e.py": {
-        "event": "skipped_body_scan",
-        "level": "DEBUG",
-    },
-}
+#: Every test file that observes a DEBUG record — closed world.
+#: Both former attack-scan observers (`test_attack_scan_method_gate.py` and
+#: `test_attack_scan_bounds_e2e.py`) were retired alongside `attack_detection`
+#: in Phase 2.
+DEBUG_OBSERVING_TESTS: dict[str, dict[str, str]] = {}
 
 
 def _names_debug_in_observation_position(tree: ast.AST) -> bool:
@@ -251,12 +243,6 @@ class TestDebugRecordsSurviveAtDebug:
 class TestPreflightTable:
     """Every DEBUG-observing test file is named here — closed world."""
 
-    def test_the_scan_finds_the_files_it_is_meant_to_find(self) -> None:
-        """Anti-vacuity: a scan finding nothing would pass everything below."""
-        found = _debug_observing_files()
-        assert found, "the debug-observer scan found no files — the rule is broken"
-        assert "tests/unit/middleware/test_attack_scan_method_gate.py" in found
-
     def test_every_debug_observing_file_is_in_the_table(self) -> None:
         """A new DEBUG-observing test forces a same-commit table update."""
         assert _debug_observing_files() == set(DEBUG_OBSERVING_TESTS), (
@@ -274,8 +260,3 @@ class TestPreflightTable:
             assert spec["level"] in text, (
                 f"{rel} no longer mentions {spec['level']!r} — the table is stale"
             )
-
-    def test_the_table_covers_more_than_one_file(self) -> None:
-        """A one-entry table would pass while missing the e2e twin."""
-        assert len(DEBUG_OBSERVING_TESTS) >= 2
-        assert any("e2e" in rel for rel in DEBUG_OBSERVING_TESTS)

@@ -135,7 +135,7 @@ async def _evaluate(
             AsyncMock(return_value=(BanInfo(False), False, False, (False, 999, 3600, False), False, False)),
         ),
         patch("src.app.core.security.request_admission.check_and_auto_ban", auto_ban_check),
-        patch("src.app.core.security.request_admission.uses_gcra", MagicMock(return_value=True)),
+        patch("src.app.core.security.rate_policy.uses_gcra", MagicMock(return_value=True), create=True),
         patch.object(RequestAdmissionService, "_check_anonymous_aggregate", aggregate),
     ):
         settings_mock.security.AUTO_BAN_ENABLED = auto_ban

@@ -107,7 +107,7 @@ class TestVerifyTokenAbsoluteExp:
         redis_client.get = AsyncMock(return_value=None)
         user = {"token_version": payload.get("token_version", 0)}
         with (
-            patch("src.app.core.security.jwt_service.jwt.decode", return_value=payload),
+            patch("src.app.core.security.jwt_utils.jwt.decode", return_value=payload),
             patch(
                 "src.app.core.security.jwt_service.is_token_blacklisted",
                 new=AsyncMock(return_value=False),
@@ -509,7 +509,7 @@ class TestTokenVersionSingleflight:
             return {"token_version": 7}
 
         with (
-            patch("src.app.core.security.jwt_service.jwt.decode", return_value=payload),
+            patch("src.app.core.security.jwt_utils.jwt.decode", return_value=payload),
             patch(
                 "src.app.core.security.jwt_service.is_token_blacklisted",
                 new=AsyncMock(return_value=False),

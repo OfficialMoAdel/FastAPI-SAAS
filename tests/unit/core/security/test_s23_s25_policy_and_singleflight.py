@@ -66,7 +66,7 @@ class TestS25SingleflightPopOwnership:
     @pytest.mark.asyncio
     async def test_non_owner_does_not_evict_a_newer_task(self) -> None:
         """A waiter finishing late must not remove someone else's task."""
-        from src.app.core.security import jwt_service as js
+        from src.app.core.security import verification as js
 
         js._in_flight_db_checks.clear()
         ours = MagicMock(name="our_task")
@@ -91,7 +91,7 @@ class TestS25SingleflightPopOwnership:
     @pytest.mark.asyncio
     async def test_owner_still_releases_its_own_entry(self) -> None:
         """No leak: the owner's task must be removed so the next call re-queries."""
-        from src.app.core.security import jwt_service as js
+        from src.app.core.security import verification as js
 
         js._in_flight_db_checks.clear()
         ours = MagicMock(name="our_task")
@@ -107,7 +107,7 @@ class TestS25SingleflightPopOwnership:
         """Both singleflights must carry the same guard."""
         import inspect
 
-        from src.app.core.security import jwt_service as js
+        from src.app.core.security import verification as js
 
         src = inspect.getsource(js)
         assert src.count("is task") >= 2, "both singleflights must check task identity"

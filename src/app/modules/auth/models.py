@@ -20,8 +20,10 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     String,
     Text,
     UniqueConstraint,
@@ -30,6 +32,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import BYTEA, INET, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from uuid6 import uuid7
 
 from src.app.core.db.database import Base
 
@@ -384,7 +387,7 @@ class MagicLink(Base, kw_only=True):
         index=True,
     )
     token: Mapped[str] = mapped_column(
-        String(64),
+        String(255),
         nullable=False,
         unique=True,
         index=True,
@@ -457,10 +460,71 @@ class MFAMethod(Base, kw_only=True):
     user: Mapped[User] = relationship(back_populates="mfa_methods", init=False, lazy="noload")
 
 
+class TenantSSOProvider(Base, kw_only=True):
+    """Per-tenant Enterprise SSO provider configuration (OIDC / SAML 2.0, RLS-protected, P4.4.1)."""
+
+    __tablename__ = "tenant_sso_providers"
+    __table_args__ = (
+        UniqueConstraint("email_domain", name="uq_tenant_sso_providers_email_domain"),
+        Index("idx_tenant_sso_providers_tenant_enabled", "tenant_id", "is_enabled"),
+        CheckConstraint("protocol IN ('oidc', 'saml')", name="ck_tenant_sso_providers_protocol_valid"),
+    )
+
+    id: Mapped[uuid_pkg.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        insert_default=uuid7,
+        server_default=text("gen_random_uuid()"),
+        init=False,
+    )
+    tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    protocol: Mapped[str] = mapped_column(String(16), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    email_domain: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+    # OIDC fields
+    issuer_url: Mapped[str | None] = mapped_column(String(512), nullable=True, default=None)
+    authorization_url: Mapped[str | None] = mapped_column(String(512), nullable=True, default=None)
+    token_url: Mapped[str | None] = mapped_column(String(512), nullable=True, default=None)
+    jwks_url: Mapped[str | None] = mapped_column(String(512), nullable=True, default=None)
+    client_id_encrypted: Mapped[bytes | None] = mapped_column(BYTEA, nullable=True, default=None)
+    client_secret_encrypted: Mapped[bytes | None] = mapped_column(BYTEA, nullable=True, default=None)
+
+    # SAML 2.0 fields
+    saml_metadata_url: Mapped[str | None] = mapped_column(String(512), nullable=True, default=None)
+    saml_entity_id: Mapped[str | None] = mapped_column(String(512), nullable=True, default=None)
+    saml_sso_url: Mapped[str | None] = mapped_column(String(512), nullable=True, default=None)
+    saml_x509_cert_encrypted: Mapped[bytes | None] = mapped_column(BYTEA, nullable=True, default=None)
+
+    attribute_mapping: Mapped[dict | None] = mapped_column(JSONB, nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default_factory=lambda: datetime.now(UTC),
+        server_default=text("CURRENT_TIMESTAMP"),
+        init=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default_factory=lambda: datetime.now(UTC),
+        server_default=text("CURRENT_TIMESTAMP"),
+        onupdate=lambda: datetime.now(UTC),
+        init=False,
+    )
+
+
 __all__ = [
     "PasswordResetToken",
     "EmailVerificationToken",
     "SSOSettings",
+    "TenantSSOProvider",
     "UserSSOConnection",
     "PasskeyCredential",
     "MagicLink",

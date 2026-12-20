@@ -55,9 +55,6 @@ REQUIRED_SUITES: dict[str, str] = {
     "tests/unit/test_middleware_order.py": (
         "middleware order is invisible in a diff and total in behaviour; H-1 reorders guards"
     ),
-    "tests/benchmarks/test_nrgi3_scan_cost.py": (
-        "encodes the scan-cost figure ADR-0008 found stale, mirrored in attack_detection.py; S-7 touches it"
-    ),
     "tests/benchmarks/test_p2_micros.py": (
         "the P-2 micro-cost ceilings; fixed values, never 'new < old'"
     ),

@@ -35,7 +35,7 @@ from src.app.modules.tenants.schemas import (
     TenantInvitationCreatedResponse,
     TenantInvitationRead,
 )
-from src.app.modules.tiers import Tier
+from src.app.modules.tiers.models import Tier
 from src.app.modules.users import User
 from src.app.modules.users.schemas import UserCreate
 from src.app.shared.exceptions import (
@@ -80,7 +80,12 @@ def _to_read(invitation: TenantInvitation) -> TenantInvitationRead:
 
 
 class TenantInvitationService:
-    """Manages signed single-use workspace invitations under tenant RLS isolation."""
+    """Manages signed single-use workspace invitations under tenant RLS isolation.
+
+    Deliberately does not inherit ``BaseService`` because invitation creation
+    and acceptance coordinate role ceiling checks, token hashing, and user
+    provisioning across tables rather than single-model CRUD.
+    """
 
     def __init__(self, db: AsyncSession) -> None:
         self.db = db

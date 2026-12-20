@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from src.app.middleware.tenant import _L1_TENANT_CACHE, _L1_TENANT_NEGATIVE, _L1_TENANT_PARSED
+from src.app.core.tenancy.cache import _L1_TENANT_CACHE, _L1_TENANT_NEGATIVE, _L1_TENANT_PARSED
 
 
 @pytest.fixture(autouse=True)

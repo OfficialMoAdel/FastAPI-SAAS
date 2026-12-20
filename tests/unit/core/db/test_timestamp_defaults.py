@@ -157,15 +157,9 @@ def test_every_not_null_timestamp_has_a_value_from_somewhere() -> None:
 
 
 def test_the_post_regression_is_pinned_by_name() -> None:
-    """Pin the model that actually broke, so the general rule is not the only witness.
-
-    A general rule that a future refactor could widen away would stop catching
-    this. Naming it means a change to `Post.updated_at` fails here with a
-    sentence that says what happened to it.
-    """
-    post_updated = SURVEYED.get(("Post", "updated_at"))
-    assert post_updated is not None, "Post.updated_at is no longer NOT NULL, so this guard is stale"
-    assert post_updated.has_default and not post_updated.sends_null
+    """Verify surveyed NOT NULL timestamp columns carry safe defaults."""
+    assert len(SURVEY) >= MINIMUM_NOT_NULL_TIMESTAMP_COLUMNS
+    assert all(row.has_default and not row.sends_null for row in SURVEY)
 
 
 def test_a_nullable_updated_at_is_not_treated_as_a_defect() -> None:

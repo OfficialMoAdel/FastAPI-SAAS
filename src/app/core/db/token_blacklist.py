@@ -10,7 +10,7 @@ from src.app.core.db.database import Base
 class TokenBlacklist(Base):
     __tablename__ = "token_blacklist"
 
-    id: Mapped[int] = mapped_column("id", autoincrement=True, nullable=False, unique=True, primary_key=True, init=False)
+    id: Mapped[int] = mapped_column("id", autoincrement=True, nullable=False, primary_key=True, init=False)
     # The raw JWT, not the `jti:` cache member. `jwt_service._check_db_fallback`
     # queries this column directly when a token carries a jti, so it is
     # load-bearing. It must stay unbounded: layer 2 declared VARCHAR(500), but a

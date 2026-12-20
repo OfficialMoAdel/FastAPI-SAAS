@@ -22,6 +22,7 @@ from src.app.modules.auth.models import (
     PasskeyCredential,
     PasswordResetToken,
     SSOSettings,
+    TenantSSOProvider,
     UserSSOConnection,
 )
 from src.app.modules.billing.models import (
@@ -38,7 +39,7 @@ from src.app.modules.notifications.models import EmailTemplateOverride, Notifica
 from src.app.modules.rate_limits.models import RateLimit  # noqa: F401
 from src.app.modules.rbac.models import Permission, Role, RolePermission, UserRole  # noqa: F401
 from src.app.modules.storage.models import File, StorageProviderType, StorageSettings  # noqa: F401
-from src.app.modules.tenants.models import Tenant, TenantInvitation  # noqa: F401
+from src.app.modules.tenants.models import Tenant, TenantInvitation, TenantMembership  # noqa: F401
 from src.app.modules.tiers.models import Tier  # noqa: F401
 from src.app.modules.user_preferences.models import UserPreferences  # noqa: F401
 from src.app.modules.users.models import User  # noqa: F401
@@ -76,6 +77,8 @@ __all__ = [
     "SubscriptionPlan",
     "Tenant",
     "TenantInvitation",
+    "TenantMembership",
+    "TenantSSOProvider",
     "Tier",
     "TokenBlacklist",
     "User",

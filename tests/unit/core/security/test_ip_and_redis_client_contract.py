@@ -47,7 +47,7 @@ async def test_get_redis_client_raises_rather_than_yielding_none() -> None:
     Falsifiability: a wrapper that swallowed the error and yielded `None`
     fails this immediately.
     """
-    with patch("src.app.core.cache.dependencies._cache.client", None):
+    with patch("src.app.core.utils.cache.client", None):
         with pytest.raises(MissingClientError):
             async with get_redis_client():
                 pass
@@ -59,7 +59,7 @@ async def test_get_redis_client_yields_the_client_when_present() -> None:
     Without this, a wrapper that simply always raised would pass (B).
     """
     sentinel = MagicMock(name="redis-client")
-    with patch("src.app.core.cache.dependencies._cache.client", sentinel):
+    with patch("src.app.core.utils.cache.client", sentinel):
         async with get_redis_client() as got:
             assert got is sentinel, f"yielded {got!r}, expected the shared client"
 

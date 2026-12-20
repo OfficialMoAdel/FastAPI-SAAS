@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.app.modules.posts.models import Post
+from src.app.modules.ai.models import AIChatSession
 from src.app.modules.tenants.models import Tenant
 from src.app.modules.users.models import User
 
@@ -97,31 +97,20 @@ async def test_posts(
     db_session: AsyncSession,
     test_tenants: tuple[Tenant, Tenant],
     test_users: tuple[User, User],
-) -> AsyncGenerator[tuple[Post, Post]]:
-    """Create test posts for each tenant.
-
-    Args:
-        db_session: Database session
-        test_tenants: Tuple of test tenants
-        test_users: Tuple of test users
-
-    Returns:
-        Tuple of (post_a, post_b) associated with respective tenants
-    """
+) -> AsyncGenerator[tuple[AIChatSession, AIChatSession]]:
+    """Create test tenant-scoped records (AIChatSession) for each tenant."""
     tenant_a, tenant_b = test_tenants
     user_a, user_b = test_users
 
-    post_a = Post(
-        title="Post by Tenant A",
-        text="Content A",
+    post_a = AIChatSession(
+        title="Session by Tenant A",
         tenant_id=tenant_a.id,
-        created_by_user_id=user_a.id,
+        user_id=user_a.id,
     )
-    post_b = Post(
-        title="Post by Tenant B",
-        text="Content B",
+    post_b = AIChatSession(
+        title="Session by Tenant B",
         tenant_id=tenant_b.id,
-        created_by_user_id=user_b.id,
+        user_id=user_b.id,
     )
 
     db_session.add_all([post_a, post_b])

@@ -74,87 +74,6 @@ class TestSecurityMiddlewareIntegration:
 
     @pytest.mark.asyncio
     @pytest.mark.uses_real_redis
-    async def test_ip_blacklist_blocks_before_attack_detection(
-        self,
-        async_client: AsyncClient,
-        redis_client: Any,
-        test_user: dict[str, Any],
-        monkeypatch: pytest.MonkeyPatch,
-    ):
-        """Verify blacklisted IP is blocked by IPFilter before AttackDetection."""
-        # Disable whitelist to test blacklist
-        monkeypatch.setattr(settings, "IP_WHITELIST_ENABLED", False)
-        monkeypatch.setattr(settings, "IP_BLACKLIST_ENABLED", True)
-
-        # Blacklist a test IP
-        test_ip = "192.168.100.100"
-        filter_service = IPFilterService()
-        await filter_service.add_to_blacklist(test_ip, reason="Test blacklist")
-
-        # Send attack pattern from blacklisted IP
-        response = await async_client.get(
-            "/api/v1/users?query=union+select+*+from+users",
-            headers={
-                "Authorization": f"Bearer {test_user['access_token']}",
-                "X-Forwarded-For": test_ip,
-            },
-        )
-
-        # Should be blocked by IPFilter (403), not AttackDetection (400)
-        assert response.status_code == 403
-        assert "blacklisted" in response.text.lower() or "forbidden" in response.text.lower()
-
-        logger.info(f"IP blacklist blocked request before attack detection | ip={test_ip}")
-
-    @pytest.mark.asyncio
-    @pytest.mark.uses_real_redis
-    async def test_attack_detection_triggers_auto_ban(
-        self,
-        async_client: AsyncClient,
-        redis_client: Any,
-        auth_headers: dict[str, str],
-        override_settings,
-    ):
-        """Verify attack detection in 'ban' mode adds IP to blacklist."""
-        with override_settings(
-            IP_WHITELIST_ENABLED=False,
-            IP_BLACKLIST_ENABLED=True,
-            ATTACK_DETECTION_MODE="ban",
-            ATTACK_DETECTION_ENABLED=True,
-        ):
-            test_ip = "192.168.100.101"
-
-            # Send attack pattern
-            response = await async_client.get(
-                "/api/v1/users?query=union+select+*+from+users",
-                headers={
-                    **auth_headers,
-                    "X-Forwarded-For": test_ip,
-                },
-            )
-
-            assert response.status_code == 403
-            assert "banned" in response.text.lower() or "forbidden" in response.text.lower()
-
-            # Verify IP is now in blacklist
-            filter_service = IPFilterService()
-            is_blacklisted = await filter_service.is_blacklisted(test_ip)
-            assert is_blacklisted, "IP should be auto-banned after attack detection"
-
-            # Use non-exempt path for blacklist verification
-            response2 = await async_client.get(
-                "/api/v1/users",
-                headers={
-                    **auth_headers,
-                    "X-Forwarded-For": test_ip,
-                },
-            )
-            assert response2.status_code in (403, 429)
-
-            logger.info(f"Attack detection auto-banned IP | ip={test_ip}")
-
-    @pytest.mark.asyncio
-    @pytest.mark.uses_real_redis
     async def test_rate_limit_escalates_to_ban(
         self,
         async_client: AsyncClient,
@@ -231,103 +150,6 @@ class TestSecurityMiddlewareIntegration:
                 logger.info(f"Rate limit escalation auto-banned IP | ip={test_ip}")
             else:
                 logger.info(f"Rate-limit protection triggered without persistent blacklist | ip={test_ip}")
-
-    @pytest.mark.asyncio
-    @pytest.mark.uses_real_redis
-    async def test_whitelist_bypasses_all_security(
-        self,
-        async_client: AsyncClient,
-        redis_client: Any,
-        auth_headers: dict[str, str],
-        monkeypatch: pytest.MonkeyPatch,
-    ):
-        """Verify whitelisted IP bypasses all security checks including attack detection."""
-        # Enable whitelist mode
-        monkeypatch.setattr(settings, "IP_WHITELIST_ENABLED", True)
-        monkeypatch.setattr(settings, "IP_BLACKLIST_ENABLED", False)
-        monkeypatch.setattr(settings, "ATTACK_DETECTION_MODE", "block")
-        monkeypatch.setattr(settings, "ATTACK_DETECTION_ENABLED", True)
-
-        test_ip = "192.168.100.103"
-
-        # Add IP to whitelist
-        filter_service = IPFilterService()
-        await filter_service.add_to_whitelist(test_ip, reason="Test whitelist")
-
-        # Send attack patterns from whitelisted IP
-        response = await async_client.get(
-            "/api/v1/users?query=union+select+*+from+users",
-            headers={
-                **auth_headers,
-                "X-Forwarded-For": test_ip,
-            },
-        )
-
-        # Whitelist should bypass IP filter + attack detection layers.
-        # Auth can still reject, but request must not be blocked by attack middleware.
-        assert response.status_code not in (400, 403), (
-            f"Whitelisted IP should bypass attack detection blocking, got {response.status_code}"
-        )
-
-        logger.info(f"Whitelist successfully bypassed all security | ip={test_ip}")
-
-    @pytest.mark.asyncio
-    @pytest.mark.uses_real_redis
-    async def test_full_attack_lifecycle(
-        self,
-        async_client: AsyncClient,
-        redis_client: Any,
-        auth_headers: dict[str, str],
-        override_settings,
-    ):
-        """Test full attack lifecycle: log → block → ban modes."""
-        test_ip = "192.168.100.104"
-        filter_service = IPFilterService()
-
-        with override_settings(IP_WHITELIST_ENABLED=False, IP_BLACKLIST_ENABLED=True):
-            # Phase 1: Log mode - attacks logged but not blocked
-            with override_settings(ATTACK_DETECTION_MODE="log", ATTACK_DETECTION_ENABLED=True):
-                for i in range(3):
-                    response = await async_client.get(
-                        "/api/v1/users?query=union+select+*+from+users",
-                        headers={
-                            **auth_headers,
-                            "X-Forwarded-For": test_ip,
-                        },
-                    )
-                    logger.info(f"Log mode request {i + 1}: status={response.status_code}")
-
-            # Phase 2: Block mode - attacks return 400
-            with override_settings(ATTACK_DETECTION_MODE="block", ATTACK_DETECTION_ENABLED=True):
-                response = await async_client.get(
-                    "/api/v1/users?query=union+select+*+from+users",
-                    headers={
-                        **auth_headers,
-                        "X-Forwarded-For": test_ip,
-                    },
-                )
-                assert response.status_code != 200, (
-                    "ATTACK_DETECTION_MODE='block' served a 200 for a SQL-injection "
-                    "probe on /api/v1/users. Block mode is not being enforced."
-                )
-                assert response.status_code in (400, 403), "Block phase should reject malicious request"
-                assert any(term in response.text.lower() for term in ("attack", "bad request", "forbidden", "banned"))
-
-            # Phase 3: Ban mode - attacks return 403 and IP banned
-            with override_settings(ATTACK_DETECTION_MODE="ban", ATTACK_DETECTION_ENABLED=True):
-                response = await async_client.get(
-                    "/api/v1/users?query=union+select+*+from+users",
-                    headers={
-                        **auth_headers,
-                        "X-Forwarded-For": test_ip,
-                    },
-                )
-                assert response.status_code == 403, "Ban mode should return 403"
-
-            is_blacklisted = await filter_service.is_blacklisted(test_ip)
-            assert is_blacklisted, "IP should be banned after attack in ban mode"
-
-            logger.info(f"Full attack lifecycle test passed | ip={test_ip}")
 
 
 class TestBadBotFiltering:
@@ -495,14 +317,16 @@ class TestConcurrentAndPerformance:
         monkeypatch: pytest.MonkeyPatch,
     ):
         """Test that concurrent requests from banned IP are all blocked."""
-        monkeypatch.setattr(settings, "IP_WHITELIST_ENABLED", False)
-        monkeypatch.setattr(settings, "IP_BLACKLIST_ENABLED", True)
+        from src.app.core.security.auto_ban import ban_ip
+
+        monkeypatch.setattr(settings.security, "AUTO_BAN_ENABLED", True)
+        monkeypatch.setattr(settings.security, "IP_WHITELIST_BYPASS_RATE_LIMIT", False)
 
         test_ip = "192.168.100.250"
-        filter_service = IPFilterService()
 
-        # Ban the IP first
-        await filter_service.add_to_blacklist(test_ip, reason="Test concurrent ban")
+        # Ban the IP via auto_ban (read by RequestAdmissionService / RateLimitMiddleware)
+        banned = await ban_ip(test_ip, reason="Test concurrent ban")
+        assert banned is True
 
         async def make_request():
             return await async_client.get(

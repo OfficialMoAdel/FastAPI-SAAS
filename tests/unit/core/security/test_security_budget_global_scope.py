@@ -52,6 +52,9 @@ EXPECTED_DOORS: dict[str, str] = {
     # the leg is keyed on the principal, and scoping it per tenant would
     # let an attacker mint a fresh budget by varying the tenant header.
     "app/modules/auth/services/step_up.py": "check",
+    # Workspace invitation acceptance (P1.7.1). Unauthenticated IP-keyed
+    # token brute-force door; deliberately GLOBAL like every other IP-keyed auth door.
+    "app/modules/tenants/invitations_router.py": "check",
 }
 
 
@@ -74,7 +77,7 @@ def _discover_doors() -> dict[str, list[ast.Call]]:
             alias.asname or alias.name
             for node in ast.walk(tree)
             if isinstance(node, ast.ImportFrom) and node.module
-            and node.module.endswith("core.security.budgets")
+            and node.module.endswith(("core.security.budgets", "core.rate_limit"))
             for alias in node.names
         }
         calls = [

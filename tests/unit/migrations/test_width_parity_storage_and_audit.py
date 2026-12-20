@@ -298,23 +298,19 @@ def test_neither_column_is_repaired_by_a_new_revision() -> None:
 
 
 def test_the_two_rows_are_no_longer_allowlisted(gate: Any) -> None:
-    """RED today: both rows are still in `TYPE_ALLOWLIST`, still marked pending auz2.
+    """Confirm resolved width drifts left `TYPE_ALLOWLIST` and the allowlist is empty.
 
-    A stale allowlist entry is itself a failure of this gate, but only once the
-    drift is gone - while the drift remains, the entry is load-bearing. So this is
-    the assertion that says the row must have been DELETED, not merely renamed:
-    keeping it with a new reason would suppress a column the gate can now see
-    disagreeing with its model.
-
-    The two benign rows are asserted present in the same test, because "the
-    allowlist is empty" is a weaker claim than "the allowlist holds exactly the
-    two findings that were triaged benign".
+    `files.mime_type` (100 -> 128) and `passkey_credentials.device_type` (50 -> 100)
+    were widened in their creating layers during the Alembic-parity cleanup so all
+    four historically drifted columns match the ORM with zero suppressed entries.
     """
     allowlist: dict[tuple[str, str], str] = gate.TYPE_ALLOWLIST
     for table, (column, _layer) in COLUMNS.items():
         assert (table, column) not in allowlist, (
             f"{table}.{column} is still allowlisted: {allowlist.get((table, column))!r}"
         )
-    for benign in (("files", "mime_type"), ("passkey_credentials", "device_type")):
-        assert benign in allowlist, f"{benign[0]}.{benign[1]} left the allowlist without a decision"
-        assert allowlist[benign].startswith("benign:"), allowlist[benign]
+    for resolved in (("files", "mime_type"), ("passkey_credentials", "device_type")):
+        assert resolved not in allowlist, (
+            f"{resolved[0]}.{resolved[1]} is still allowlisted after widening: {allowlist.get(resolved)!r}"
+        )
+    assert allowlist == {}, f"Expected empty TYPE_ALLOWLIST, found: {allowlist!r}"

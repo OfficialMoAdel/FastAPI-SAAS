@@ -93,9 +93,9 @@ async def test_rate_limit_fail_open():
 
     limiter = RateLimiter()
 
-    # Mock get_client to raise Exception
+    # Mock GCRA limiter unavailable to simulate Redis outage (P3.1.2: GCRA-only)
     with (
-        patch.object(RateLimiter, "get_client", side_effect=Exception("Redis down")),
+        patch("src.app.core.utils.gcra_rate_limit.get_gcra_rate_limiter", return_value=None),
         patch_setting("RATE_LIMIT_FAIL_OPEN", True),
     ):
         is_limited, _ = await limiter.check_rate_limit("key", 10, 60)

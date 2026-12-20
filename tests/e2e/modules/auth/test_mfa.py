@@ -173,7 +173,10 @@ class TestMFASetupFlow:
         assert status_data["backup_codes_remaining"] == 10
         assert status_data["last_used"] is not None  # Used during backup codes regeneration
 
-        # Cleanup: Disable MFA and delete user
+        # Cleanup: Disable MFA and delete user (use next TOTP interval to avoid A2-04 replay rejection)
+        import time
+
+        valid_token = totp.at(int(time.time()) + 30)
         disable_response = await async_client.post(
             "/api/v1/mfa/disable",
             headers={**headers, **ip_headers()},
@@ -793,7 +796,12 @@ class TestMFARegenerateBackupCodes:
         # Note: backup_codes_remaining may not be returned in status endpoint
         # We'll verify by checking if the code can't be reused
 
-        # [STEP 1] Regenerate backup codes (needs TOTP since MFA is enabled)
+        # [STEP 1] Regenerate backup codes (needs TOTP since MFA is enabled;
+        # use next TOTP interval to avoid A2-04 replay rejection within same 30s window)
+        import time
+
+        _next_totp = totp.at(int(time.time()) + 30)
+        totp.now = lambda: _next_totp  # type: ignore[method-assign]
         regenerate_response = await async_client.post(
             "/api/v1/mfa/backup-codes",
             headers=new_headers,

@@ -117,10 +117,9 @@ class TestPoolLifecycle:
         composition_path = Path(__file__).parents[4] / "src" / "app" / "composition.py"
         source = composition_path.read_text()
 
-        # Pool created on startup
-        assert "create_redis_cache_pool" in source
-        # Pool closed on shutdown
-        assert "close_redis_cache_pool" in source
+        assert "AppContainer" in source
+        # Pool closed on shutdown via lifecycle phase
+        assert "_stop_redis_cache_pool" in source
         # Lifespan factory exists
         assert "lifespan_factory" in source
 

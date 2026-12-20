@@ -18,7 +18,7 @@ import pytest
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.app.modules.posts.models import Post
+from src.app.modules.ai.models import AIChatSession as Post
 from src.app.modules.tenants.models import Tenant
 from src.app.modules.users.models import User
 
@@ -110,10 +110,9 @@ async def benchmark_posts(
     for i in range(100):
         tenant_idx = i % len(benchmark_tenants)
         post = Post(
-            title=f"Benchmark Post {i}",
-            text=f"Content for benchmark post {i}",
+            title=f"Benchmark Session {i}",
             tenant_id=benchmark_tenants[tenant_idx].id,
-            created_by_user_id=benchmark_users[tenant_idx].id,
+            user_id=benchmark_users[tenant_idx].id,
         )
         posts.append(post)
 
@@ -154,7 +153,7 @@ class TestRLSPerformance:
         times = []
         for _ in range(iterations):
             start = time.perf_counter()
-            result = await db_session.execute(select(Post).where(not Post.is_deleted).limit(20))
+            result = await db_session.execute(select(Post).limit(20))
             _ = result.scalars().all()
             times.append(time.perf_counter() - start)
 
@@ -187,7 +186,7 @@ class TestRLSPerformance:
         times = []
         for _ in range(iterations):
             start = time.perf_counter()
-            result = await db_session.execute(select(Post).where(not Post.is_deleted).limit(20))
+            result = await db_session.execute(select(Post).limit(20))
             _ = result.scalars().all()
             times.append(time.perf_counter() - start)
 
@@ -222,7 +221,7 @@ class TestRLSPerformance:
         times = []
         for _ in range(iterations):
             start = time.perf_counter()
-            result = await db_session.execute(text("SELECT COUNT(*) FROM post WHERE is_deleted = false"))
+            result = await db_session.execute(text("SELECT COUNT(*) FROM ai_chat_sessions"))
             _ = result.scalar()
             times.append(time.perf_counter() - start)
 
@@ -254,7 +253,7 @@ class TestRLSPerformance:
         )
 
         # Get query plan
-        result = await db_session.execute(text("EXPLAIN (FORMAT TEXT) SELECT * FROM post WHERE is_deleted = false"))
+        result = await db_session.execute(text("EXPLAIN (FORMAT TEXT) SELECT * FROM ai_chat_sessions"))
         plan = "\n".join([row[0] for row in result.fetchall()])
 
         print(f"\nQuery Plan with RLS:\n{plan}")
@@ -282,7 +281,7 @@ class TestRLSPerformance:
                 {"tenant_id": str(tenant_id)},
             )
 
-            result = await db_session.execute(select(Post).where(not Post.is_deleted).limit(10))
+            result = await db_session.execute(select(Post).limit(10))
             return result.scalars().all()
 
         # Run 10 concurrent queries
@@ -321,7 +320,7 @@ class TestRLSPerformanceComparison:
         baseline_times = []
         for _ in range(iterations):
             start = time.perf_counter()
-            result = await db_session.execute(select(Post).where(not Post.is_deleted).limit(20))
+            result = await db_session.execute(select(Post).limit(20))
             _ = result.scalars().all()
             baseline_times.append(time.perf_counter() - start)
 
@@ -337,7 +336,7 @@ class TestRLSPerformanceComparison:
         rls_times = []
         for _ in range(iterations):
             start = time.perf_counter()
-            result = await db_session.execute(select(Post).where(not Post.is_deleted).limit(20))
+            result = await db_session.execute(select(Post).limit(20))
             _ = result.scalars().all()
             rls_times.append(time.perf_counter() - start)
 

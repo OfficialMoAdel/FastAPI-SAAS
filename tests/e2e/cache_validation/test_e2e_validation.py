@@ -43,7 +43,8 @@ class TestL1CacheE2E:
 
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from src.app.middleware.tenant import _L1_TENANT_CACHE, _L1_TENANT_PARSED, TenantMiddleware
+        from src.app.core.tenancy.cache import _L1_TENANT_CACHE, _L1_TENANT_PARSED
+        from src.app.middleware.tenant import TenantMiddleware
 
         # Clear cache
         _L1_TENANT_CACHE.clear()
@@ -204,7 +205,7 @@ class TestCacheConfigE2E:
         """E2E: Verify L1 cache sizing is appropriate."""
         log_section("L1 Cache Sizing")
 
-        from src.app.middleware.tenant import _L1_TENANT_CACHE
+        from src.app.core.tenancy.cache import _L1_TENANT_CACHE
         from src.app.modules.rbac.service import _L1_RBAC_CACHE
 
         logger.info("L1 Cache Configurations:")

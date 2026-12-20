@@ -152,21 +152,21 @@ class TestCachePerformance:
         mock_db = MagicMock()
 
         # Import additional models for testing
-        from src.app.modules.posts.models import Post
+        from src.app.modules.rbac.models import Role
 
         user_service = BaseService(User, mock_db)
         tenant_service = BaseService(Tenant, mock_db)
-        post_service = BaseService(Post, mock_db)
+        role_service = BaseService(Role, mock_db)
 
         # All should be cached
         assert User in _CRUD_CACHE
         assert Tenant in _CRUD_CACHE
-        assert Post in _CRUD_CACHE
+        assert Role in _CRUD_CACHE
 
         # All should be different instances
         assert user_service.crud is not tenant_service.crud
-        assert tenant_service.crud is not post_service.crud
-        assert user_service.crud is not post_service.crud
+        assert tenant_service.crud is not role_service.crud
+        assert user_service.crud is not role_service.crud
 
     def test_cache_reduces_object_creation(self) -> None:
         """Verify cache reduces number of FastCRUD instantiations."""

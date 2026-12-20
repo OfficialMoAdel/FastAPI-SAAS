@@ -41,7 +41,6 @@
         "token_type"
       ],
       "response_header_names": [
-        "content-encoding",
         "content-length",
         "content-security-policy",
         "content-type",

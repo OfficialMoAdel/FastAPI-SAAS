@@ -70,7 +70,7 @@ AUTH_MIGRATION = VERSIONS / "02_authentication.py"
 PREFERENCES_MODEL = Path("src/app/modules/user_preferences/models.py")
 AUTH_MODEL = Path("src/app/modules/auth/models.py")
 AUTH_SCHEMAS = Path("src/app/modules/auth/schemas.py")
-CONSUMER = Path("src/app/modules/notifications/service.py")
+CONSUMER = Path("src/app/modules/notifications/sender.py")
 
 CREATING_LAYER = "05_content_storage"
 QUIET_HOURS_COLUMNS = ("quiet_hours_start", "quiet_hours_end")

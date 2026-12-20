@@ -17,8 +17,8 @@ from sqlalchemy.orm import sessionmaker
 
 from src.app.core.config import settings
 
-# Skip entire module if using SQLite (conftest uses SQLite for tests by default)
-_use_sqlite = settings.SQLITE_ASYNC_PREFIX is not None and "sqlite" in str(settings.SQLITE_ASYNC_PREFIX).lower()
+# P3.4.3 removed SQLiteSettings from Settings; PostgreSQL is the sole backend.
+_use_sqlite = False
 if _use_sqlite:
     pytest.skip("These tests require PostgreSQL and cannot run on SQLite", allow_module_level=True)
 
@@ -32,8 +32,9 @@ async def db_session():
     if _use_sqlite:
         pytest.skip("This fixture requires PostgreSQL")
 
+    _pw = settings.POSTGRES_PASSWORD.get_secret_value() if hasattr(settings.POSTGRES_PASSWORD, "get_secret_value") else settings.POSTGRES_PASSWORD
     engine = create_async_engine(
-        f"{settings.POSTGRES_ASYNC_PREFIX}{settings.POSTGRES_USER}:{settings.POSTGRES_PASSWORD}"
+        f"{settings.POSTGRES_ASYNC_PREFIX}{settings.POSTGRES_USER}:{_pw}"
         f"@{settings.POSTGRES_SERVER}:{settings.POSTGRES_PORT}/{settings.POSTGRES_DB}",
         echo=False,
     )
@@ -70,7 +71,7 @@ async def test_tenants(db_session: AsyncSession):
 
     # Cleanup: Delete test users first (FK constraint), then tenants
     await db_session.execute(
-        text('DELETE FROM "user" WHERE tenant_id IN (:t1, :t2)'),
+        text('DELETE FROM "users" WHERE tenant_id IN (:t1, :t2)'),
         {"t1": tenant1_id, "t2": tenant2_id},
     )
     await db_session.execute(
@@ -90,7 +91,7 @@ class TestPerTenantEmailUniqueness:
             text("""
                 SELECT COUNT(*)
                 FROM pg_indexes
-                WHERE tablename = 'user'
+                WHERE tablename = 'users'
                     AND indexdef LIKE '%email%'
                     AND indexdef LIKE '%tenant_id%'
             """)
@@ -125,8 +126,13 @@ class TestPerTenantEmailUniqueness:
         # Should not raise - same email in different tenants is allowed
         await db_session.commit()
 
-        # Verify both users exist
-        result = await db_session.execute(select(User).where(User.email == shared_email))
+        # Verify both users exist across our two test tenants
+        result = await db_session.execute(
+            select(User).where(
+                User.email == shared_email,
+                User.tenant_id.in_([test_tenants["tenant1"].id, test_tenants["tenant2"].id]),
+            )
+        )
         users = result.scalars().all()
 
         assert len(users) == 2, "Same email should be allowed in different tenants"
@@ -166,7 +172,7 @@ class TestPerTenantEmailUniqueness:
             text("""
                 SELECT COUNT(*)
                 FROM pg_indexes
-                WHERE tablename = 'user'
+                WHERE tablename = 'users'
                     AND indexname LIKE '%email%'
                     AND indexdef NOT LIKE '%tenant_id%'
                     AND indexdef LIKE '%UNIQUE%'

@@ -60,7 +60,7 @@ MICROBENCHMARK_FILES = (
     "tests/benchmarks/test_auth_perf.py",
     "tests/benchmarks/test_passkey_lookup.py",
     "tests/benchmarks/test_post_optimization.py",
-    "tests/benchmarks/test_nrgi3_scan_cost.py",
+    "tests/benchmarks/test_p2_micros.py",
     "tests/benchmarks/bench_r1_opus.py",
     "tests/benchmarks/bench_cache_invalidation.py",
     "src/benchmarks/x0or_s4_s5_numerators.py",

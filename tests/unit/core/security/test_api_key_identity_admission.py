@@ -217,7 +217,7 @@ async def _evaluate(
             AsyncMock(return_value=(MagicMock(is_banned=False), False, False, (False, 999, 3600, False), False, False)),
         ),
         patch("src.app.core.security.request_admission.check_and_auto_ban", auto_ban_check),
-        patch("src.app.core.security.request_admission.uses_gcra", MagicMock(return_value=True)),
+        patch("src.app.core.security.rate_policy.uses_gcra", MagicMock(return_value=True), create=True),
         patch(
             "src.app.core.security.rate_policy.get_tier_policy_limits",
             AsyncMock(return_value=(None, None)),

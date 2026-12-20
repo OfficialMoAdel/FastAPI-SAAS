@@ -13,8 +13,6 @@ Test Categories:
 Run: uv run pytest tests/unit/test_r2_hybrid_comprehensive.py -v
 """
 
-import re
-import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -26,7 +24,7 @@ class TestL1TenantCacheComprehensive:
     @pytest.fixture(autouse=True)
     def clear_cache(self):
         """Clear L1 cache before/after each test."""
-        from src.app.middleware.tenant import _L1_TENANT_CACHE, _L1_TENANT_PARSED
+        from src.app.core.tenancy.cache import _L1_TENANT_CACHE, _L1_TENANT_PARSED
 
         _L1_TENANT_CACHE.clear()
         _L1_TENANT_PARSED.clear()
@@ -36,7 +34,7 @@ class TestL1TenantCacheComprehensive:
 
     def test_l1_cache_configuration(self):
         """Verify L1 cache has correct configuration."""
-        from src.app.middleware.tenant import _L1_TENANT_CACHE
+        from src.app.core.tenancy.cache import _L1_TENANT_CACHE
 
         assert _L1_TENANT_CACHE.maxsize == 1000
         assert _L1_TENANT_CACHE.ttl == 60.0
@@ -44,7 +42,8 @@ class TestL1TenantCacheComprehensive:
     @pytest.mark.asyncio
     async def test_l1_cache_hit_skips_redis(self):
         """Verify L1 hit returns data without Redis call."""
-        from src.app.middleware.tenant import _L1_TENANT_CACHE, TenantMiddleware
+        from src.app.core.tenancy.cache import _L1_TENANT_CACHE
+        from src.app.middleware.tenant import TenantMiddleware
 
         _L1_TENANT_CACHE["test-tenant"] = {
             "id": "00000000-0000-0000-0000-000000000001",
@@ -65,7 +64,8 @@ class TestL1TenantCacheComprehensive:
     @pytest.mark.asyncio
     async def test_l1_negative_cache_prevents_redis_call(self):
         """Verify L1 negative cache prevents unnecessary Redis calls."""
-        from src.app.middleware.tenant import _L1_TENANT_CACHE, TenantMiddleware
+        from src.app.core.tenancy.cache import _L1_TENANT_CACHE
+        from src.app.middleware.tenant import TenantMiddleware
 
         _L1_TENANT_CACHE["nonexistent"] = None  # Negative cache
 
@@ -167,83 +167,6 @@ class TestTokenNegativeCacheTTL:
         # This provides 80-90% Redis call reduction while keeping
         # acceptable revocation delay for most SaaS applications
         assert NEGATIVE_CACHE_TTL == 60
-
-
-class TestPrecompiledRegex:
-    """Pre-compiled regex tests (LOW-3)."""
-
-    def test_bracket_pattern_is_precompiled(self):
-        """Verify _BRACKET_PATTERN is a compiled regex object."""
-        from src.app.core.utils.cache import _BRACKET_PATTERN
-
-        assert isinstance(_BRACKET_PATTERN, re.Pattern)
-
-    def test_precompiled_regex_matches_correctly(self):
-        """Verify pre-compiled regex matches expected patterns.
-
-        Note: The pattern matches {curly} braces, not [square] brackets.
-        This is used for extracting cache key parameters.
-        """
-        from src.app.core.utils.cache import _BRACKET_PATTERN
-
-        # Test pattern matching - matches {curly braces}
-        test_cases = [
-            ("key:tenant:{tenant_id}:data", True),
-            ("user:{user_id}", True),
-            ("no_braces_here", False),
-            ("empty{}braces", True),
-            ("square[brackets]only", False),
-        ]
-
-        for text, should_match in test_cases:
-            result = _BRACKET_PATTERN.search(text)
-            assert bool(result) == should_match, f"Failed for: {text}"
-
-    def test_precompiled_extracts_parameters(self):
-        """Verify regex correctly extracts parameters from cache keys."""
-        from src.app.core.utils.cache import _BRACKET_PATTERN
-
-        cache_key = "tenant:{tenant_id}:user:{user_id}:session:{session_id}"
-        matches = _BRACKET_PATTERN.findall(cache_key)
-
-        assert matches == ["tenant_id", "user_id", "session_id"]
-
-    def test_precompiled_faster_than_dynamic(self):
-        """Benchmark: pre-compiled regex should be faster than dynamic.
-
-        Note: Python internally caches compiled regex patterns, so the speed
-        difference may be small. We only assert that precompiled is not
-        significantly slower (3x threshold) to avoid CI flakiness.
-        """
-        from src.app.core.utils.cache import _BRACKET_PATTERN
-
-        test_string = "cache:tenant:{12345}:user:{67890}:session:{abcdef}"
-        pattern = r"{(.*?)}"
-        iterations = 50000
-
-        # Warm-up both paths so Python's internal regex cache is hot for both
-        for _ in range(100):
-            _BRACKET_PATTERN.findall(test_string)
-            re.findall(pattern, test_string)
-
-        # Pre-compiled timing
-        start = time.perf_counter()
-        for _ in range(iterations):
-            _BRACKET_PATTERN.findall(test_string)
-        precompiled_time = time.perf_counter() - start
-
-        # Dynamic compile timing (Python will use its internal cache)
-        start = time.perf_counter()
-        for _ in range(iterations):
-            re.findall(pattern, test_string)
-        dynamic_time = time.perf_counter() - start
-
-        # Pre-compiled should not be dramatically slower than dynamic.
-        # Using 3x threshold to account for OS scheduling jitter in CI.
-        assert precompiled_time <= dynamic_time * 3.0, (
-            f"Pre-compiled ({precompiled_time:.4f}s) should not be significantly "
-            f"slower than dynamic ({dynamic_time:.4f}s)"  # noqa: E501
-        )
 
 
 class TestFeatureFlagsEnabled:

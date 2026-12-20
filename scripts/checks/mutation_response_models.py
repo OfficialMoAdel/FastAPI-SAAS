@@ -78,8 +78,17 @@ ALLOWLIST: dict[str, str] = {
     "src/app/modules/auth/routers/passkey.py:delete_credential": (
         "DELETE /credentials/{id} is 204; step-up verification precedes the erasure"
     ),
+    "src/app/modules/auth/routers/sso.py:delete_enterprise_sso_provider": (
+        "DELETE /enterprise/providers/{provider_id} is 204 No Content (P4.4.1)"
+    ),
     "src/app/modules/billing/router.py:delete_subscription_plan": (
         "DELETE /plans/{id} is 204; the plan is deactivated, not echoed back"
+    ),
+    "src/app/modules/billing/router.py:delete_product": (
+        "DELETE /products/{product_id} is 204 No Content"
+    ),
+    "src/app/modules/billing/router.py:delete_price": (
+        "DELETE /prices/{price_id} is 204 No Content"
     ),
     "src/app/modules/feature_flags/router.py:delete_feature_flag": (
         "DELETE /{flag_name} is 204 and returns a bare 204 Response"
@@ -87,11 +96,8 @@ ALLOWLIST: dict[str, str] = {
     "src/app/modules/notifications/router.py:delete_template_override": (
         "DELETE /templates/overrides/{name} is 204; a missing row is already a 404"
     ),
-    "src/app/modules/posts/router.py:erase_post": (
-        "DELETE /by-user/{username}/{id} is 204 soft delete, returns bare Response"
-    ),
-    "src/app/modules/posts/router.py:erase_db_post": (
-        "DELETE /by-user/{username}/db/{id} is 204 hard delete, returns bare Response"
+    "src/app/modules/tenants/router.py:remove_tenant_membership": (
+        "DELETE /{tenant_id}/memberships/{user_id} is 204 No Content (P4.4.4)"
     ),
     "src/app/modules/rbac/router.py:delete_role": (
         "DELETE /{role_id} is 204; a system role is rejected by the service, not echoed"
@@ -136,13 +142,6 @@ ALLOWLIST: dict[str, str] = {
     "src/app/modules/auth/routers/sso.py:connect_provider": (
         "POST /{provider}/connect returns a RedirectResponse to the provider's authorization"
         " URL; there is no body to model"
-    ),
-    # --- Dynamic body: no faithful model exists, and a wrong one strips fields.
-    "src/app/modules/billing/routers/products.py:delete_product": (
-        "DELETE /{product_id} returns dict(deactivate_product()) -- a full Product row re-read"
-        " from the DB, or {} when that re-read returns None (billing/service.py). The {}"
-        " branch is a real, reachable second shape, so a ProductRead|dict union would advertise"
-        " a payload the endpoint does not reliably send"
     ),
 }
 

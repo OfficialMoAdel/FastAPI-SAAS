@@ -29,7 +29,7 @@ class StripeSettings(Base, kw_only=True):
 
     id: Mapped[int] = mapped_column(autoincrement=True, primary_key=True, init=False)
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("tenants.id"), index=True, unique=True, nullable=False
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, unique=True, nullable=False
     )
 
     stripe_customer_id: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None)
@@ -59,7 +59,7 @@ class SubscriptionPlan(Base, kw_only=True):
 
     id: Mapped[int] = mapped_column(autoincrement=True, primary_key=True, init=False)
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("tenants.id"), index=True, nullable=False
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
     )
 
     name: Mapped[str] = mapped_column(String(100), nullable=False)
@@ -104,7 +104,7 @@ class Product(Base, kw_only=True):
 
     id: Mapped[int] = mapped_column(autoincrement=True, primary_key=True, init=False)
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("tenants.id"), index=True, nullable=False
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
     )
 
     name: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -135,7 +135,7 @@ class Pricing(Base, kw_only=True):
 
     id: Mapped[int] = mapped_column(autoincrement=True, primary_key=True, init=False)
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("tenants.id"), index=True, nullable=False
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
     )
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), index=True, nullable=False)
 
@@ -196,13 +196,15 @@ class UserSubscription(Base, kw_only=True):
 
     id: Mapped[int] = mapped_column(autoincrement=True, primary_key=True, init=False)
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("tenants.id"), index=True, nullable=False
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
     )
     # P0.8: SET NULL preserves subscription history if a user row is hard-deleted.
     user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True
     )
-    subscription_plan_id: Mapped[int] = mapped_column(ForeignKey("subscription_plans.id"), index=True, nullable=False)
+    subscription_plan_id: Mapped[int] = mapped_column(
+        ForeignKey("subscription_plans.id", ondelete="RESTRICT"), index=True, nullable=False
+    )
 
     # Required fields (no defaults) must come first
     billing_interval: Mapped[str] = mapped_column(String(20), nullable=False)  # monthly, yearly
@@ -244,7 +246,7 @@ class BillingRecord(Base, kw_only=True):
 
     id: Mapped[int] = mapped_column(autoincrement=True, primary_key=True, init=False)
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("tenants.id"), index=True, nullable=False
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
     )
     # P0.8: SET NULL preserves immutable payment ledger if a user row is hard-deleted.
     user_id: Mapped[int | None] = mapped_column(
@@ -257,7 +259,7 @@ class BillingRecord(Base, kw_only=True):
 
     # Optional fields (with defaults) come after
     user_subscription_id: Mapped[int | None] = mapped_column(
-        ForeignKey("user_subscriptions.id"), index=True, nullable=True, default=None
+        ForeignKey("user_subscriptions.id", ondelete="SET NULL"), index=True, nullable=True, default=None
     )
     stripe_payment_intent_id: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None, index=True)
     stripe_invoice_id: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None, index=True)

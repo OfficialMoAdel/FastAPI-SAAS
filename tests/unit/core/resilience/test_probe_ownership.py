@@ -31,7 +31,7 @@ import pytest
 
 from src.app.core.utils.circuit_breaker import CircuitBreaker, CircuitState
 
-_METRIC = "src.app.core.monitoring.r1_unified_metrics.record_circuit_breaker_transition"
+_METRIC = "src.app.core.observability.metrics.record_circuit_breaker_transition"
 _LOGGER = "src.app.core.utils.circuit_breaker.logger"
 
 

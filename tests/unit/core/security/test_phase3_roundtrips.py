@@ -167,7 +167,7 @@ class TestF10AdmissionWiring:
         request = _request()
         with (
             patch("src.app.core.security.request_admission.check_ban_and_rate_limit", _fake_composite),
-            patch("src.app.core.security.request_admission.uses_gcra", return_value=True),
+            patch("src.app.core.security.rate_policy.uses_gcra", return_value=True, create=True),
             patch(
                 "src.app.core.security.request_admission.settings"
             ) as settings_mock,
@@ -200,7 +200,7 @@ class TestF10AdmissionWiring:
                 AsyncMock(side_effect=_fake_merged),
             ),
             patch("src.app.core.security.request_admission.check_ban_and_rate_limit") as legacy,
-            patch("src.app.core.security.request_admission.uses_gcra", return_value=True),
+            patch("src.app.core.security.rate_policy.uses_gcra", return_value=True, create=True),
             patch("src.app.core.security.request_admission.get_cached_jwt_payload", return_value=None),
             patch(
                 "src.app.core.security.request_admission.extract_jwt_claims_to_state",

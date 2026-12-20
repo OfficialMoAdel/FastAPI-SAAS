@@ -72,13 +72,13 @@ class AuditLog(Base):
         comment="Action type in format 'entity.verb' (e.g., 'user.created')",
     )
     entity_type: Mapped[str | None] = mapped_column(
-        String(50),
+        String(100),
         nullable=True,
         index=True,
         comment="Type of entity affected",
     )
     entity_id: Mapped[str | None] = mapped_column(
-        String(36),
+        String(255),
         nullable=True,
         comment="ID of affected entity (UUID or String)",
     )

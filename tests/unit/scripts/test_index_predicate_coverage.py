@@ -222,7 +222,7 @@ class TestRepositoryBaseline:
         expected = {
             "notifications.service.py:NotificationService.get_notifications",
             "webhooks.service.py:WebhookService.get_deliveries",
-            "ai.service.py:ChatSessionService.get_user_sessions",
+            "ai.sessions.py:ChatSessionService.get_user_sessions",
         }
         got = {pred.label for pred, _ in result.uncovered}
         assert got == expected
@@ -246,7 +246,6 @@ class TestRepositoryBaseline:
             ),
             "users.service.py:UserService.list_users": "idx_users_tenant_deleted",
             "storage.service.py:StorageService.list_files": "idx_files_tenant_created",
-            "posts.service.py:PostService.get_posts_keyset": "idx_posts_tenant_user_created_id",
         }
         for pred in checker.PREDICATES:
             if pred.label not in serving:

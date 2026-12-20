@@ -136,47 +136,6 @@ async def test_user(real_postgres, test_tenant):
     return await UserFactory.create_async(real_postgres, tenant_id=test_tenant.id)
 
 
-@pytest_asyncio.fixture
-async def test_post(real_postgres, test_user):
-    """Create a test post with associated user."""
-    from tests.factories import PostFactory
-
-    return await PostFactory.create_async(
-        real_postgres,
-        tenant_id=test_user.tenant_id,
-        user_id=test_user.id,
-        created_by_user_id=test_user.id,
-    )
-
-
-@pytest_asyncio.fixture
-async def test_posts(real_postgres, test_user):
-    """Create multiple test posts for RLS testing (2 posts in 2 tenants)."""
-    from tests.factories import PostFactory, TenantFactory, UserFactory
-
-    # Create second tenant and user
-    tenant_b = await TenantFactory.create_async(real_postgres, name="Tenant B", slug="tenant-b")
-    user_b = await UserFactory.create_async(real_postgres, tenant_id=tenant_b.id)
-
-    # Create posts in each tenant
-    post_a = await PostFactory.create_async(
-        real_postgres,
-        tenant_id=test_user.tenant_id,
-        user_id=test_user.id,
-        created_by_user_id=test_user.id,
-        title="Post in Tenant A",
-    )
-    post_b = await PostFactory.create_async(
-        real_postgres,
-        tenant_id=tenant_b.id,
-        user_id=user_b.id,
-        created_by_user_id=user_b.id,
-        title="Post in Tenant B",
-    )
-
-    return (post_a, post_b)
-
-
 # -----------------------------------------------------------------------------
 # Query Tracking Fixtures
 # -----------------------------------------------------------------------------

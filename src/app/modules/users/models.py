@@ -61,7 +61,7 @@ class User(Base, kw_only=True):
     id: Mapped[int] = mapped_column(autoincrement=True, primary_key=True, init=False)
 
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("tenants.id"), index=True, nullable=False
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
     )
 
     # P0.8: Aligned with 01_foundation.py (100 / 50 / 255) so ORM, create_all,
@@ -94,7 +94,9 @@ class User(Base, kw_only=True):
     is_active: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     token_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
-    tier_id: Mapped[int | None] = mapped_column(ForeignKey("tier.id"), index=True, default=None, init=False)
+    tier_id: Mapped[int | None] = mapped_column(
+        ForeignKey("tier.id", ondelete="SET NULL"), index=True, default=None, init=False
+    )
 
     # Relationships
     tenant: Mapped["Tenant"] = relationship(back_populates="users", init=False, lazy="noload")

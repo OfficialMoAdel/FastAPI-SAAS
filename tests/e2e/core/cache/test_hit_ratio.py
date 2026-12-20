@@ -30,19 +30,6 @@ class TestCacheOptimizations:
         assert count <= 3, f"U4: Found {count} jsonable_encoder calls, expected <=3 after optimization"
 
     @pytest.mark.asyncio
-    async def test_u5_precompiled_bracket_pattern(self):
-        """U5: Verify _BRACKET_PATTERN is pre-compiled at module level."""
-        import re
-
-        from src.app.core.utils import cache as cache_module
-
-        assert hasattr(cache_module, "_BRACKET_PATTERN"), "U5: _BRACKET_PATTERN should be defined at module level"
-
-        assert isinstance(cache_module._BRACKET_PATTERN, re.Pattern), (
-            "U5: _BRACKET_PATTERN should be a compiled regex Pattern"
-        )
-
-    @pytest.mark.asyncio
     async def test_p2_1_precompiled_password_regex(self):
         """P2-1: Verify password regex is pre-compiled."""
         from src.app.modules.users import schemas as user_schemas

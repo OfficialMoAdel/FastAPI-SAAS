@@ -119,17 +119,10 @@ SANCTIONED_SEAMS: dict[tuple[str, str], str] = {
     ("rbac/service.py", "src.app.modules.users.session_invalidation"): (
         "a credential/role change must revoke sessions inline; deferring it leaves a live credential"
     ),
-    # --- Tenant lookup on the SSO provisioning path.
-    ("auth/services/sso.py", "src.app.modules.tenants"): (
-        "SSO login resolves the target tenant to provision into; the redirect target is the return value"
-    ),
     # --- Read-only tier/entitlement POLICY values, not service calls.
     # A limit or default is a constant consulted in-line; there is nothing
     # to await and no state to change, so neither the bus nor a deep
     # service import is the right shape.
-    ("notifications/service.py", "src.app.modules.tiers.entitlement"): (
-        "reads DEFAULT_ENTITLEMENT, a policy constant; no call and no state change"
-    ),
     ("webhooks/service.py", "src.app.modules.tiers.entitlement"): (
         "resolve_path_limit is a request-scoped policy read bounding this delivery's rate budget"
     ),

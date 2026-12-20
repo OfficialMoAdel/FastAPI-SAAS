@@ -19,6 +19,42 @@ from tests.factories import TenantFactory, UserFactory
 
 @pytest.mark.e2e
 class TestQueryProfilerE2E:
+    @pytest.fixture
+    async def e2e_client(self, get_test_app):
+        """Wrap the test app with QueryProfilerMiddleware (P2.4.3 conditional mount)."""
+        from unittest.mock import AsyncMock
+
+        from httpx import ASGITransport
+
+        from src.app.core.db.database import async_get_db
+        from src.app.middleware.query_profiler import QueryProfilerMiddleware
+        from tests.conftest import (
+            TestingSessionLocal,
+            override_get_db,
+            test_async_engine,
+            test_get_db_context,
+        )
+
+        app = get_test_app
+        app.dependency_overrides[async_get_db] = override_get_db
+        profiled_app = QueryProfilerMiddleware(app)
+
+        with (
+            patch("src.app.middleware.tenant.local_session", new=TestingSessionLocal),
+            patch("src.app.core.db.database.async_engine", new=test_async_engine),
+            patch("src.app.core.db.database.get_db_context", test_get_db_context),
+            patch(
+                "src.app.core.utils.rate_limit.RateLimiter.check_rate_limit",
+                new_callable=AsyncMock,
+                return_value=(False, 0),
+            ),
+        ):
+            async with AsyncClient(
+                transport=ASGITransport(app=profiled_app),
+                base_url="http://testserver",
+            ) as client:
+                yield client
+
     @pytest.fixture(autouse=True)
     def enable_profiler(self):
         """Opt into the profiler for these tests (P2: flag defaults OFF)."""
@@ -61,7 +97,7 @@ class TestQueryProfilerE2E:
         await db_session.commit()
 
         # Clear tenant cache to ensure fresh lookups
-        from src.app.middleware.tenant import _L1_TENANT_CACHE, _L1_TENANT_PARSED
+        from src.app.core.tenancy.cache import _L1_TENANT_CACHE, _L1_TENANT_PARSED
 
         _L1_TENANT_CACHE.clear()
         _L1_TENANT_PARSED.clear()

@@ -50,10 +50,8 @@ APP_ROOT = REPO_ROOT / "src" / "app"
 # failed run is recognisable and cannot collide with a real client.
 PROBE_IP = "203.0.113.77"
 
-#: The physical prefix each engine prepends, keyed by the value the operator
-#: puts in ``RATE_LIMIT_ALGORITHM``. Derived from source in
-#: :func:`_engine_prefixes` — this literal is the cross-check, not the source.
-ENGINE_PREFIXES = {"gcra": "gcra:", "fixed_window": "ratelimit:"}
+#: The physical prefix the sole GCRA engine prepends (P3.1.2 retired fixed_window).
+ENGINE_PREFIXES = {"gcra": "gcra:"}
 
 
 # --------------------------------------------------------------------------

@@ -329,6 +329,7 @@ async def reset_singletons():
     """
     # Import reset functions - these are added for test isolation
     from src.app.core.events import reset_event_bus
+    from src.app.core.security.auto_ban import _ban_negative_cache
     from src.app.core.security.jwt_utils import clear_decode_failure_cache, clear_jwt_key_cache
     from src.app.core.security.token_blacklist_cache import reset_token_blacklist_cache
     from src.app.core.utils.gcra_rate_limit import reset_gcra_rate_limiter
@@ -336,7 +337,29 @@ async def reset_singletons():
     from src.app.modules.feature_flags.service import reset_feature_flag_locks
     from src.app.modules.webhooks.http_client import reset_webhook_http_client
 
+    async def _purge_test_redis_limit_keys() -> None:
+        """Best-effort cleanup of Redis rate-limit/budget keys between tests."""
+        from src.app.core.utils import cache as _cache_mod
+
+        client = getattr(_cache_mod, "client", None)
+        if client is None:
+            return
+        patterns = ("gcra:*", "sec_budget:*", "ratelimit:*", "rate_limit:*", "auto_ban:*")
+        for pattern in patterns:
+            try:
+                batch: list[Any] = []
+                async for key in client.scan_iter(match=pattern, count=500):
+                    batch.append(key)
+                    if len(batch) >= 500:
+                        await client.delete(*batch)
+                        batch.clear()
+                if batch:
+                    await client.delete(*batch)
+            except Exception:
+                break
+
     # Pre-test reset
+    _ban_negative_cache.clear()
     reset_rate_limiter()
     reset_gcra_rate_limiter()
     reset_token_blacklist_cache()
@@ -345,10 +368,23 @@ async def reset_singletons():
     await reset_webhook_http_client()
     clear_jwt_key_cache()
     clear_decode_failure_cache()
+    await _purge_test_redis_limit_keys()
+
+    # Sync autouse `mock_redis` (and `init_real_redis_async` for e2e) may run
+    # before `reset_global_state`, so `reset_gcra_rate_limiter()` above clears
+    # the limiter they just installed. Re-bind it whenever `cache.client` is
+    # present so GCRA-only rate limiting (P3.1.2) never fails closed with
+    # `gcra_limiter_uninitialized`.
+    from src.app.core.utils import cache as _cache_mod_init
+    from src.app.core.utils.gcra_rate_limit import init_gcra_rate_limiter
+
+    if getattr(_cache_mod_init, "client", None) is not None:
+        init_gcra_rate_limiter(_cache_mod_init.client)
 
     yield
 
     # Post-test cleanup
+    _ban_negative_cache.clear()
     reset_rate_limiter()
     reset_gcra_rate_limiter()
     reset_token_blacklist_cache()
@@ -357,6 +393,7 @@ async def reset_singletons():
     await reset_webhook_http_client()
     clear_jwt_key_cache()
     clear_decode_failure_cache()
+    await _purge_test_redis_limit_keys()
 
 
 @pytest.fixture(autouse=True)
@@ -1823,10 +1860,16 @@ def mock_redis(request):
     _is_ip_in_trusted_networks.cache_clear()
     _is_trusted_proxy_cached.cache_clear()
 
+    from src.app.core.utils.gcra_rate_limit import GCRARateLimiter
+
     with (
         # Single seam: every Redis consumer reads cache.client at call time via
         # redis_provider.get_redis(), so this one patch covers all of them.
         patch("src.app.core.utils.cache.client", new=fake_redis),
+        # P3.1.2: GCRA is the sole rate-limiting engine; bind a fresh per-test
+        # GCRARateLimiter backed by FakeRedis so unit/contract tests never hit
+        # gcra_limiter_uninitialized (fail-closed 429) or leak counters.
+        patch("src.app.core.utils.gcra_rate_limit.gcra_rate_limiter", new=GCRARateLimiter(fake_redis)),
         # NOT redundant with the line above: RateLimiter.get_client() needs a
         # client with evalsha/pipeline semantics (FakeRedis simulates Lua and
         # returns numeric counts). Test-local doubles of cache.client (bare

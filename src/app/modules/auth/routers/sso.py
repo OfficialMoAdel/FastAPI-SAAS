@@ -2,10 +2,11 @@
 
 import hmac
 from typing import Annotated, Any
+from uuid import UUID
 
 import httpx
 import orjson
-from fastapi import APIRouter, Depends, Form, Query, Request, Response
+from fastapi import APIRouter, Depends, Form, Query, Request, Response, status
 from fastapi.responses import ORJSONResponse, RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,10 +14,20 @@ from src.app.api.deps import RequestContextDep
 from src.app.core.config import settings
 from src.app.core.db.database import async_get_db
 from src.app.core.json_utils import json_loads
+from src.app.core.rbac.dependencies import requires_permission
+from src.app.core.rbac.permissions import Permission
 from src.app.modules.auth.crud import crud_user_sso_connections
+from src.app.modules.auth.enterprise_sso_schemas import (
+    EnterpriseSSODiscoveryResponse,
+    EnterpriseSSOProviderCreate,
+    EnterpriseSSOProviderList,
+    EnterpriseSSOProviderRead,
+    EnterpriseSSOProviderUpdate,
+)
 from src.app.modules.auth.errors import SSOGatewayError
 from src.app.modules.auth.rate_limit import check_auth_rate_limit
 from src.app.modules.auth.schemas import AuthTokenResponse, SSOProvider, SSOProviderRead, SSOProvidersResponse
+from src.app.modules.auth.services.enterprise_sso import EnterpriseSSOService, get_enterprise_sso_service
 from src.app.modules.auth.services.sso import SSOService, get_sso_service
 from src.app.schemas.responses import MessageResponse
 from src.app.shared.exceptions import AppException as _DomainAppException
@@ -422,3 +433,114 @@ async def disconnect_provider(
         tenant_id=tenant_id,
     )
     return MessageResponse(message=f"Provider {provider.value} disconnected successfully")
+
+
+# =============================================================================
+# PER-TENANT ENTERPRISE SSO (P4.4.1: OIDC + SAML 2.0 + email-domain discovery)
+# =============================================================================
+
+
+def get_enterprise_sso_service_dep(db: AsyncSession = Depends(async_get_db)) -> EnterpriseSSOService:
+    """Router-scoped DI factory for ``EnterpriseSSOService`` (keeps service Depends-free)."""
+    return get_enterprise_sso_service(db)
+
+
+def _resolve_enterprise_tenant_id(ctx: RequestContextDep) -> UUID:
+    """Resolve authenticated tenant_id without calling fail-closed tenant accessors on an exempt prefix."""
+    tenant_id = ctx.tenant_id
+    if not ctx.has_tenant or tenant_id is None:
+        raise _DomainValidationError("Tenant context not set")
+    return tenant_id
+
+
+@router.get("/discover", response_model=EnterpriseSSODiscoveryResponse)
+async def discover_enterprise_sso(
+    request: Request,
+    email: str = Query(..., min_length=3, max_length=255, description="User email for domain-based SSO discovery"),
+    service: EnterpriseSSOService = Depends(get_enterprise_sso_service_dep),
+    _rate_limit: None = Depends(check_auth_rate_limit),
+) -> dict[str, Any]:
+    """Discover whether an email domain has an active per-tenant enterprise SSO provider."""
+    return await service.discover_by_email(email)
+
+
+@router.post(
+    "/enterprise/providers",
+    response_model=EnterpriseSSOProviderRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(requires_permission(Permission.TENANT_UPDATE))],
+)
+async def create_enterprise_sso_provider(
+    data: EnterpriseSSOProviderCreate,
+    ctx: RequestContextDep,
+    service: EnterpriseSSOService = Depends(get_enterprise_sso_service_dep),
+) -> dict[str, Any]:
+    """Register a tenant-scoped OIDC or SAML 2.0 identity provider."""
+    tenant_id = _resolve_enterprise_tenant_id(ctx)
+    return await service.create_provider(tenant_id=tenant_id, data=data, actor_user_id=ctx.user_id)
+
+
+@router.get(
+    "/enterprise/providers",
+    response_model=EnterpriseSSOProviderList,
+    dependencies=[Depends(requires_permission(Permission.TENANT_UPDATE))],
+)
+async def list_enterprise_sso_providers(
+    ctx: RequestContextDep,
+    service: EnterpriseSSOService = Depends(get_enterprise_sso_service_dep),
+) -> dict[str, Any]:
+    """List enterprise SSO providers configured for the current tenant."""
+    tenant_id = _resolve_enterprise_tenant_id(ctx)
+    return await service.list_providers(tenant_id=tenant_id)
+
+
+@router.get(
+    "/enterprise/providers/{provider_id}",
+    response_model=EnterpriseSSOProviderRead,
+    dependencies=[Depends(requires_permission(Permission.TENANT_UPDATE))],
+)
+async def get_enterprise_sso_provider(
+    provider_id: UUID,
+    ctx: RequestContextDep,
+    service: EnterpriseSSOService = Depends(get_enterprise_sso_service_dep),
+) -> dict[str, Any]:
+    """Get a single tenant-scoped enterprise SSO provider (secrets omitted)."""
+    tenant_id = _resolve_enterprise_tenant_id(ctx)
+    return await service.get_provider(tenant_id=tenant_id, provider_id=provider_id)
+
+
+@router.patch(
+    "/enterprise/providers/{provider_id}",
+    response_model=EnterpriseSSOProviderRead,
+    dependencies=[Depends(requires_permission(Permission.TENANT_UPDATE))],
+)
+async def update_enterprise_sso_provider(
+    provider_id: UUID,
+    data: EnterpriseSSOProviderUpdate,
+    ctx: RequestContextDep,
+    service: EnterpriseSSOService = Depends(get_enterprise_sso_service_dep),
+) -> dict[str, Any]:
+    """Update a tenant-scoped enterprise SSO provider or rotate encrypted credentials."""
+    tenant_id = _resolve_enterprise_tenant_id(ctx)
+    return await service.update_provider(
+        tenant_id=tenant_id,
+        provider_id=provider_id,
+        data=data,
+        actor_user_id=ctx.user_id,
+    )
+
+
+@router.delete(
+    "/enterprise/providers/{provider_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(requires_permission(Permission.TENANT_UPDATE))],
+)
+async def delete_enterprise_sso_provider(
+    provider_id: UUID,
+    ctx: RequestContextDep,
+    service: EnterpriseSSOService = Depends(get_enterprise_sso_service_dep),
+) -> None:
+    """Delete a tenant-scoped enterprise SSO provider."""
+    tenant_id = _resolve_enterprise_tenant_id(ctx)
+    await service.delete_provider(tenant_id=tenant_id, provider_id=provider_id, actor_user_id=ctx.user_id)
+    return None

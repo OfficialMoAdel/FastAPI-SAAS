@@ -33,7 +33,7 @@ MODULES = REPO_ROOT / "src" / "app" / "modules"
 # Modules holding tenant-scoped data, where the base would provide real
 # safety. Named explicitly so DELETING a module from this list is a visible
 # edit rather than a silent gap.
-TENANT_SCOPED_MODULES = ("api_keys", "posts", "rate_limits", "tenants", "users", "user_preferences")
+TENANT_SCOPED_MODULES = ("api_keys", "rate_limits", "tenants", "users", "user_preferences")
 
 # Base CRUD methods, and the fact that must hold for each.
 CRUD_SURFACE = ("get", "create", "update", "delete")
@@ -152,9 +152,9 @@ class TestOptInGivesRealTypes:
         A default of `Any` is deliberate; the point is that opting in is a
         choice, and services that have not made it keep their old behaviour.
         """
-        from src.app.modules.posts.service import PostService
+        from src.app.modules.tenants.service import TenantService
 
-        hints = _return_hint(PostService.get)
+        hints = _return_hint(TenantService.get)
         assert hints is not None
         assert "APIKeyRead" not in hints, "leaked an unrelated schema type"
 

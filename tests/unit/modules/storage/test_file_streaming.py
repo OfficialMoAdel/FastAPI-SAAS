@@ -60,14 +60,9 @@ class TestFileStreaming:
 @pytest.fixture
 def mock_redis_lifespan():
     """Mock Redis lifespan events and cache client."""
-    mock_redis = AsyncMock()
-    mock_redis.exists.return_value = 0
-    mock_redis.get.return_value = None
+    from tests.conftest import FakeRedis
 
-    fake_pipeline = AsyncMock()
-    fake_pipeline.__aenter__.return_value = fake_pipeline
-    fake_pipeline.execute = AsyncMock(return_value=[False, False])
-    mock_redis.pipeline = MagicMock(return_value=fake_pipeline)
+    mock_redis = FakeRedis()
 
     # Mock encryption to avoid Fernet key issues
     with (

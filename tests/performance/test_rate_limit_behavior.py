@@ -368,7 +368,9 @@ class _OracleEnv:
         monkeypatch.setattr(rate_policy_mod, "resolve_rate_limits", _fixed_limits)
         monkeypatch.setattr(rate_limit_mod, "rate_limiter", self.limiter)
         self.fail_open_calls: Any = MagicMock()
-        monkeypatch.setattr(r1_metrics_mod, "record_fail_open", self.fail_open_calls)
+        from src.app.core.observability import metrics as obs_metrics_mod
+
+        monkeypatch.setattr(obs_metrics_mod, "record_fail_open", self.fail_open_calls)
 
     async def _is_blacklisted(self, token: str, jti: Any = None) -> bool:
         return self.blacklisted

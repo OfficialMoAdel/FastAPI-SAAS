@@ -67,7 +67,7 @@ ALLOWED_CROSS_MODULE_BREACHES: dict[str, str] = {
 #: A cell used only by ``TestGateBites`` to prove enforcement. Picked because
 #: ``posts`` is a real module whose service import is the canonical breach
 #: shape named in ARCHITECTURE.md:50.
-PROBE_CELL = "src.app.modules.posts.service"
+PROBE_CELL = "src.app.modules.webhooks.service"
 
 
 def _banned_api() -> dict[str, dict[str, str]]:
@@ -170,8 +170,8 @@ class TestBanCoversTheTree:
         a set difference.
         """
         expected = _service_router_cells()
-        assert len(expected) == 67, (
-            f"tree walk found {len(expected)} behaviour-layer cells, expected 67; "
+        assert len(expected) == 60, (
+            f"tree walk found {len(expected)} behaviour-layer cells, expected 60; "
             "if a module was added or split, update this number and the ban together"
         )
         banned = set(_banned_api())
@@ -212,7 +212,7 @@ class TestGateBites:
     def test_deep_import_from_a_non_exempt_file_is_rejected(self, tmp_path: Path) -> None:
         probe = tmp_path / "probe.py"
         probe.write_text(
-            f"from {PROBE_CELL} import PostService\n", encoding="utf-8"
+            f"from {PROBE_CELL} import WebhookService\n", encoding="utf-8"
         )
         cfg = _write_ban_config(tmp_path)
         result = _run_ruff("--config", str(cfg), "--select", "TID251", str(probe))
@@ -232,7 +232,7 @@ class TestGateBites:
         """
         probe = tmp_path / "probe_nested.py"
         probe.write_text(
-            "from src.app.modules.billing.routers.prices import router\n", encoding="utf-8"
+            "from src.app.modules.auth.routers.mfa import router\n", encoding="utf-8"
         )
         cfg = _write_ban_config(tmp_path)
         result = _run_ruff("--config", str(cfg), "--select", "TID251", str(probe))
@@ -248,7 +248,7 @@ class TestGateBites:
         """
         probe = tmp_path / "probe_ok.py"
         probe.write_text(
-            "from src.app.modules.posts import PostService\n", encoding="utf-8"
+            "from src.app.modules.webhooks import WebhookService\n", encoding="utf-8"
         )
         cfg = _write_ban_config(tmp_path)
         result = _run_ruff("--config", str(cfg), "--select", "TID251", str(probe))
@@ -304,9 +304,9 @@ class TestDetectorIsNotSilentlyEmpty:
 
     def test_module_tree_walk_finds_modules(self) -> None:
         mods = _module_dirs()
-        assert len(mods) == 21, f"module walk found {len(mods)} dirs, expected 21"
+        assert len(mods) == 19, f"module walk found {len(mods)} dirs, expected 19"
 
-    @pytest.mark.parametrize("module", ["auth", "users", "tenants", "posts"])
+    @pytest.mark.parametrize("module", ["auth", "users", "tenants"])
     def test_previously_named_modules_stay_banned(self, module: str) -> None:
         """The original 6 entries must survive the widening.
 

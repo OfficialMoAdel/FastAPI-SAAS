@@ -18,7 +18,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.db.database import local_session
-from src.app.modules.posts.models import Post
+from src.app.modules.ai.models import AIChatSession as Post
 from src.app.modules.tenants.models import Tenant
 from src.app.modules.users.models import User
 
@@ -107,7 +107,7 @@ class TestTenantIsolation:
             await db_session.execute(
                 text(
                     """
-                    INSERT INTO post (tenant_id, created_by_user_id, title, text)
+                    INSERT INTO ai_chat_sessions (tenant_id, user_id, title, model)
                     VALUES (:tenant_id, :user_id, :title, :text)
                     """
                 ),
@@ -137,7 +137,7 @@ class TestTenantIsolation:
 
         # Update all posts (should only affect tenant A)
         result = await db_session.execute(
-            text("UPDATE post SET title = :title WHERE TRUE RETURNING id"),
+            text("UPDATE ai_chat_sessions SET title = :title WHERE TRUE RETURNING id"),
             {"title": "Updated by Tenant A"},
         )
         await db_session.commit()
@@ -152,7 +152,7 @@ class TestTenantIsolation:
 
         result = await db_session.execute(select(Post.title).where(Post.id == post_b.id))
         title = result.scalar()
-        assert title == "Post by Tenant B", "Tenant B post should be unchanged"
+        assert title == "Session by Tenant B", "Tenant B session should be unchanged"
 
         await rls_context.clear()
 
@@ -166,17 +166,16 @@ class TestTenantIsolation:
         post_a, post_b = test_posts
         await rls_context.set(post_a.tenant_id)
 
-        # Soft delete all posts (should only affect tenant A)
-        await db_session.execute(text("UPDATE post SET is_deleted = true WHERE TRUE"))
+        # Delete all sessions (should only affect tenant A)
+        await db_session.execute(text("DELETE FROM ai_chat_sessions WHERE TRUE"))
         await db_session.commit()
 
-        # Verify tenant B post unaffected
+        # Verify tenant B session unaffected
         await rls_context.clear()
         await rls_context.set(post_b.tenant_id)
 
-        result = await db_session.execute(select(Post.is_deleted).where(Post.id == post_b.id))
-        is_deleted = result.scalar()
-        assert is_deleted is False, "Tenant B post should not be deleted"
+        result = await db_session.execute(select(Post.id).where(Post.id == post_b.id))
+        assert result.scalar() == post_b.id, "Tenant B session should not be deleted"
 
         await rls_context.clear()
 

@@ -18,6 +18,13 @@ from src.app.core.pagination import PaginationParams, get_pagination_params
 from src.app.core.rbac.dependencies import requires_permission
 from src.app.core.rbac.permissions import Permission
 from src.app.core.utils.user_utils import get_user_attr
+from src.app.modules.tenants import (
+    GDPRAnonymizeRequest,
+    GDPRAnonymizeResponse,
+    GDPRService,
+    GDPRUserExportResponse,
+    get_gdpr_service,
+)
 from src.app.modules.users import UserService
 from src.app.modules.users.directory import UserDirectory
 from src.app.modules.users.schemas import (
@@ -55,6 +62,11 @@ def get_user_service(db: AsyncSession = Depends(async_get_db)) -> UserService:
     (Absorbs the old pointless `_get_user_service` wrapper, M-4.)
     """
     return UserService(db)
+
+
+def get_gdpr_service_dep(db: AsyncSession = Depends(async_get_db)) -> GDPRService:
+    """Dependency injection factory for GDPRService (keeps service Depends-free)."""
+    return get_gdpr_service(db)
 
 
 @router.post(
@@ -104,6 +116,35 @@ async def read_users_me(
     if user is None:
         raise UnauthorizedError("Invalid user context")
     return user
+
+
+@router.get("/me/export", response_model=GDPRUserExportResponse)
+async def export_my_gdpr_data(
+    ctx: RequestContextDep,
+    gdpr: GDPRService = Depends(get_gdpr_service_dep),
+) -> dict[str, Any]:
+    """Export the authenticated user's portable GDPR data bundle (Art. 15 / Art. 20)."""
+    tenant_id = ctx.require_tenant().tenant_id
+    return await gdpr.export_user_data(user_id=ctx.user_id, tenant_id=tenant_id, actor_user_id=ctx.user_id)
+
+
+@router.post("/{user_id}/anonymize", response_model=GDPRAnonymizeResponse)
+async def anonymize_user_gdpr(
+    user_id: int,
+    ctx: RequestContextDep,
+    body: GDPRAnonymizeRequest | None = None,
+    gdpr: GDPRService = Depends(get_gdpr_service_dep),
+) -> dict[str, Any]:
+    """GDPR Art. 17 anonymization: scrub PII & credentials while preserving financial/audit ledgers."""
+    tenant_id = ctx.require_tenant().tenant_id
+    ctx.require_ownership(user_id)
+    reason = body.reason if body is not None else "gdpr_erasure"
+    return await gdpr.anonymize_user(
+        user_id=user_id,
+        tenant_id=tenant_id,
+        actor_user_id=ctx.user_id,
+        reason=reason,
+    )
 
 
 @router.get("/{user_id}", response_model=UserReadPublic)

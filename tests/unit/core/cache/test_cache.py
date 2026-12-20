@@ -7,11 +7,10 @@ This file consolidates tests from:
 - test_scan_bounds.py
 """
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager  # noqa: F401
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import Request
 from redis.asyncio import ConnectionPool
 
 from src.app.core import redis_provider as redis_factory
@@ -19,7 +18,6 @@ from src.app.core import setup
 from src.app.core.cache.read_through import read_through
 from src.app.core.config import settings
 from src.app.core.utils import cache as cache_module
-from src.app.core.utils.cache import cache
 
 # =============================================================================
 # Tests from test_cache_lock.py
@@ -78,72 +76,6 @@ async def test_read_through_backoff_logic():
             assert sleep_times[0] == 0.05
             assert sleep_times[1] == 0.1
             assert sleep_times[2] == 0.2
-
-
-# =============================================================================
-# Tests from test_core_cache.py
-# =============================================================================
-
-
-@pytest.mark.asyncio
-async def test_cache_decorator_uses_setex():
-    """Test that the cache decorator uses atomic setex instead of set + expire."""
-
-    # Mock Redis client and pipeline
-    mock_redis = AsyncMock()
-    mock_redis.get.return_value = None  # Cache miss
-    mock_pipeline = AsyncMock()
-
-    @asynccontextmanager
-    async def mock_pipeline_cm(**kwargs):
-        yield mock_pipeline
-
-    mock_redis.pipeline = mock_pipeline_cm
-
-    # Mock the module-level client and lua manager
-    with (
-        patch("src.app.core.utils.cache.client", mock_redis),
-        patch("src.app.core.utils.cache.get_lua_manager") as mock_get_lua,
-    ):
-        mock_lua = AsyncMock()
-        mock_lua.execute.return_value = [None, None]
-        mock_get_lua.return_value = mock_lua
-
-        # Define a dummy endpoint
-        @cache(key_prefix="test", expiration=60)
-        async def dummy_endpoint(request: Request, id: int):
-            return {"data": "value"}
-
-        # Create a dummy request
-        mock_request = MagicMock(spec=Request)
-        mock_request.method = "GET"
-
-        # Call the endpoint
-        result = await dummy_endpoint(mock_request, id=123)
-
-        # Verify result is a Response with JSON content
-        import json
-
-        assert json.loads(result.body.decode()) == {"data": "value"}
-
-        # Verify Redis pipeline calls
-        # Should call setex on pipeline once with correct args
-        mock_pipeline.setex.assert_called_once()
-        mock_pipeline.execute.assert_called_once()
-
-        # Should NOT call set or expire separately on client
-        mock_redis.set.assert_not_called()
-        mock_redis.expire.assert_not_called()
-
-        # Verify arguments
-        call_args = mock_pipeline.setex.call_args
-        assert call_args[0][0] == "public:v2:test:123"  # key (P-M1 versioned + P0 public: namespace for missing tenant)
-        assert call_args[0][1] == 60  # time
-
-        # Value is bytes because json_dumps returns bytes by default
-        val = call_args[0][2]
-        assert isinstance(val, bytes)
-        assert b'"data":"value"' in val.replace(b" ", b"")  # Remove spaces for robust JSON check
 
 
 # =============================================================================
@@ -269,35 +201,3 @@ async def test_migrate_tenant_cache_index_scan_bounds():
             "SCAN iteration limit reached in migrate_tenant_cache_index",
             extra={"pattern": "tenant:*", "iterations": 1000},
         )
-
-
-@pytest.mark.asyncio
-async def test_delete_keys_by_pattern_scan_bounds():
-    """Verify deletion stops at MAX_ITERATIONS and logs warning."""
-    mock_client = AsyncMock()
-    mock_client.scan.return_value = (1, ["key"])
-
-    with (
-        patch("src.app.core.utils.cache.client", mock_client),
-        patch("src.app.core.utils.cache.stampede_logger") as mock_logger,
-    ):
-        await cache_module._delete_keys_by_pattern("pattern")
-
-        assert mock_client.scan.call_count == 1000
-
-        mock_logger.warning.assert_called_with(
-            "SCAN iteration limit reached in _delete_keys_by_pattern",
-            extra={"pattern": "pattern", "iterations": 1000},
-        )
-
-
-@pytest.mark.asyncio
-async def test_scan_stops_on_zero_cursor():
-    """Verify scan stops when cursor is 0."""
-    mock_client = AsyncMock()
-    # Returns cursor 0 immediately
-    mock_client.scan.return_value = (0, ["key"])
-
-    with patch("src.app.core.utils.cache.client", mock_client):
-        await cache_module._delete_keys_by_pattern("pattern")
-        assert mock_client.scan.call_count == 1

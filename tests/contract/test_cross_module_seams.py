@@ -92,10 +92,10 @@ class TestGateBites:
     """Falsifiability: the gate must REJECT new unsanctioned coupling."""
 
     def test_new_cross_module_service_import_is_rejected(self, sandbox: Path) -> None:
-        probe = sandbox / "posts" / "service.py"
-        assert probe.exists(), "posts is a real module; the probe must be its own service layer"
+        probe = sandbox / "tiers" / "service.py"
+        assert probe.exists(), "tiers is a real module; the probe must be its own service layer"
         source = probe.read_text(encoding="utf-8")
-        assert "storage.service" not in source, "posts already imports it; pick another target"
+        assert "storage.service" not in source, "tiers already imports it; pick another target"
         probe.write_text(source + f"\nfrom {PROBE_TARGET} import StorageService\n", encoding="utf-8")
 
         violations = gate.check()
@@ -116,7 +116,7 @@ class TestGateBites:
         ``from X.service import Y`` through, which is the same coupling one
         segment deeper and the form TID251 already forbids outright.
         """
-        probe = sandbox / "posts" / "service.py"
+        probe = sandbox / "tiers" / "service.py"
         probe.write_text(
             probe.read_text(encoding="utf-8") + f"\nfrom {PROBE_TARGET} import StorageService\n",
             encoding="utf-8",
@@ -161,7 +161,7 @@ class TestGateBites:
         shutil.copytree(
             MODULES_DIR, world / "src" / "app" / "modules", ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
         )
-        offender = world / "src" / "app" / "modules" / "posts" / "service.py"
+        offender = world / "src" / "app" / "modules" / "tiers" / "service.py"
         offender.write_text(
             offender.read_text(encoding="utf-8") + f"\nfrom {PROBE_TARGET} import StorageService\n",
             encoding="utf-8",
@@ -334,7 +334,7 @@ class TestBusSurface:
 
         app_root = tmp_path / "app"
         shutil.copytree(REPO / "src" / "app", app_root, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        producer = app_root / "modules" / "posts" / "service.py"
+        producer = app_root / "modules" / "tiers" / "service.py"
         producer.write_text(
             producer.read_text(encoding="utf-8")
             + textwrap.dedent(
@@ -343,16 +343,16 @@ class TestBusSurface:
 
 
                 async def emit_something() -> None:
-                    await event_bus.publish("posts.nonexistent", {})
+                    await event_bus.publish("tiers.nonexistent", {})
                 """
             ),
             encoding="utf-8",
         )
 
         registered, published = gate.scan_bus(app_root)
-        assert "posts.nonexistent" in published, "the probe producer was not scanned; the detector is blind to it"
+        assert "tiers.nonexistent" in published, "the probe producer was not scanned; the detector is blind to it"
         orphans = sorted(published - registered)
-        assert orphans == ["posts.nonexistent"], (
+        assert orphans == ["tiers.nonexistent"], (
             f"an event published to no handler must be reported as dropped, got {orphans}"
         )
 

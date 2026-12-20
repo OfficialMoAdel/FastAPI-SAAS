@@ -23,7 +23,6 @@ class TenantFactory(AsyncFactory):
         "name": lambda: f"Tenant_{random_string(length=6)}",
         "slug": lambda: f"tenant-{random_string(length=8).lower()}",
         "is_active": True,
-        "feature_flags": lambda: {},
         "storage_usage_bytes": 0,
         "file_count": 0,
         "created_at": lambda: datetime.now(UTC),

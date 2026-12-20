@@ -156,20 +156,6 @@ class TestExpectedNamesAreReal:
         )
         assert entry == ("audit_logs", "idx_audit_logs_tenant_created_id", ("tenant_id", "created_at", "id"))
 
-    def test_the_posts_entry_is_the_keyset_composite_not_the_list_index(self) -> None:
-        """``get_posts_keyset`` filters (tenant, user, deleted) and orders (created_at, id).
-
-        ``idx_post_tenant_active`` is ``(tenant_id, created_at)`` — it cannot
-        serve that seek. Asserting it meant a green SUCCESS while the keyset
-        path was unindexed.
-        """
-        entry = next(item for item in EXPECTED_INDEXES if item[0] == "post")
-        assert entry == (
-            "post",
-            "idx_posts_tenant_user_created_id",
-            ("tenant_id", "created_by_user_id", "is_deleted", "created_at", "id"),
-        )
-
     def test_the_files_entry_is_the_unfiltered_list_index(self) -> None:
         """``list_files`` is ``WHERE tenant_id = ? ORDER BY created_at DESC``.
 

@@ -120,53 +120,7 @@ DRIFT_KINDS = ("family_mismatch", "narrower_in_migration")
 # allowlist, because it reads as a clean bill of health. A stale entry — one
 # that no longer corresponds to real drift — is itself a failure, so this
 # cannot quietly outlive the finding it excuses.
-TYPE_ALLOWLIST: dict[tuple[str, str], str] = {
-    # user_preferences.quiet_hours_start / .quiet_hours_end were here until
-    # FastAPI_saas-nqk6 (2026-10-18). They were the worst instance of this class
-    # ever measured: migration 05 declared sa.Time(timezone=True) against the
-    # ORM's String(5), so on a migrated database the ORM could not insert a
-    # user_preferences row AT ALL (DatatypeMismatchError, raised identically with
-    # both columns bound to NULL, which is what made it a bind-type failure), and
-    # a row written any other way read back as datetime.time so
-    # notifications/service.py:611's time.fromisoformat raised TypeError - not the
-    # ValueError its handler catches. Fixed in FastAPI_saas-nqk6 by correcting layer
-    # 05's declaration - and NOT by adding a revision to repair the existing
-    # databases, because the schema is not shipped yet and `src/migrations/AGENTS.md`
-    # says a schema change extends the relevant layer rather than stacking a new
-    # revision "unless the layer is already applied in production". The reversal
-    # condition is stated in that file.
-    #
-    # files.storage_path and audit_logs.user_agent were here until
-    # FastAPI_saas-auz2 (2026-10-19), and both were fixed the same way the quiet
-    # hours were: the COLUMN widened to what the ORM already declared, and the
-    # ORM was left alone. Layer 05 now declares storage_path String(1024) (it was
-    # 500, and the column refused the ORM's own width) and layer 07 declares
-    # user_agent sa.Text() (it was String(500) behind a model that maps Text, i.e.
-    # a model that says "no cap" outright). Narrowing the model to 500 instead was
-    # rejected rather than merely declined: a String(500) model still accepts a
-    # 501-character value and still gets refused by the database, which is the same
-    # untranslated DBAPIError - it silences this gate without fixing the failure.
-    # Measured evidence for both: perf-results/RESULT-20261018-9cmn/.
-    # Oracle: tests/unit/migrations/test_width_parity_storage_and_audit.py.
-    (
-        "files",
-        "mime_type",
-    ): (
-        "benign: asserted by FastAPI_saas-d201 and MEASURED by FastAPI_saas-9cmn - the "
-        "column enforces 100, rejects 101, and rejects the ORM's 128. An IANA media type is "
-        "a short token sequence and 100 characters is above the longest registered type, so "
-        "no legitimate value can reach the boundary the column enforces."
-    ),
-    (
-        "passkey_credentials",
-        "device_type",
-    ): (
-        "benign: asserted by FastAPI_saas-d201 and MEASURED by FastAPI_saas-9cmn - the "
-        "column enforces 50, rejects 51, and rejects the ORM's 100. WebAuthn device types "
-        "are the four single-token values in the specification, so 50 characters cannot "
-        "truncate one."
-    ),
-}
+TYPE_ALLOWLIST: dict[tuple[str, str], str] = {}
 
 
 def _normalise(declared: str) -> str:

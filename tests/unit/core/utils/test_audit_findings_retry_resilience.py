@@ -22,9 +22,9 @@ import structlog
 
 RETRY = Path("src/app/core/utils/retry.py")
 DELIVERY = Path("src/app/modules/webhooks/delivery.py")
-AI = Path("src/app/modules/ai/service.py")
+AI = Path("src/app/modules/ai/completion.py")
 STRIPE = Path("src/app/clients/billing/stripe.py")
-NOTIF = Path("src/app/modules/notifications/service.py")
+NOTIF = Path("src/app/modules/notifications/sender.py")
 SAMPLING = Path("src/app/core/observability/log_sampling.py")
 
 
@@ -215,7 +215,7 @@ class TestNotificationSendNoLongerRetriesBugs:
 
     def test_the_send_path_names_its_exceptions(self) -> None:
         src = NOTIF.read_text(encoding="utf-8")
-        block = src[src.index("await with_retry(") :]
+        block = src[src.index("await retry_fn(") :]
         block = block[: block.index(")") + 1]
         assert "exceptions=" in block, (
             "the email send path still inherits exceptions=(Exception,) and "

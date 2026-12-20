@@ -177,7 +177,7 @@ PREDICATES: tuple[Predicate, ...] = (
     Predicate(
         module="ai",
         model="AIChatSession",
-        entry="service.py:ChatSessionService.get_user_sessions",
+        entry="sessions.py:ChatSessionService.get_user_sessions",
         where=("tenant_id", "user_id"),
         required=("tenant_id", "user_id"),
         order_by=(),
@@ -216,16 +216,6 @@ PREDICATES: tuple[Predicate, ...] = (
         order_by=("created_at",),
         order_desc=True,
         note="GET /files. Two shapes: unfiltered (tenant only) and filtered (user/mime).",
-    ),
-    Predicate(
-        module="posts",
-        model="Post",
-        entry="service.py:PostService.get_posts_keyset",
-        where=("tenant_id", "created_by_user_id", "is_deleted"),
-        required=("tenant_id", "created_by_user_id", "is_deleted"),
-        order_by=("created_at", "id"),
-        order_desc=True,
-        note="GET /posts keyset. is_deleted is a literal is_(False), not a parameter.",
     ),
 )
 

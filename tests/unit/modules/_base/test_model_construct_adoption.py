@@ -21,21 +21,17 @@ from pathlib import Path
 from uuid import uuid4
 
 from src.app.modules.api_keys.schemas import APIKeyRead
-from src.app.modules.posts.schemas import PostRead
+from src.app.modules.tiers.schemas import TierRead
 
 _REPO = Path(__file__).resolve().parents[4]
 
 
-def _post_row() -> dict:
+def _tier_row() -> dict:
     return {
         "id": 7,
+        "name": "pro",
         "created_at": datetime(2026, 1, 1, tzinfo=UTC),
         "updated_at": None,
-        "title": "Hello world",
-        "text": "body",
-        "media_url": None,
-        "created_by_user_id": 3,
-        "tenant_id": uuid4(),
     }
 
 
@@ -70,12 +66,12 @@ class TestModelConstructIsRejectedOnMeasurement:
         ~2.4x; the assertion only requires "slower", with a margin, so a busy
         CI box cannot make it flaky in the other direction.
         """
-        row = _post_row()
-        validate_us = _best_of(lambda: PostRead.model_validate(row)) * 1e6
-        construct_us = _best_of(lambda: PostRead.model_construct(**row)) * 1e6
+        row = _tier_row()
+        validate_us = _best_of(lambda: TierRead.model_validate(row)) * 1e6
+        construct_us = _best_of(lambda: TierRead.model_construct(**row)) * 1e6
 
         assert construct_us > validate_us * 1.2, (
-            f"model_construct is no longer slower than model_validate for PostRead "
+            f"model_construct is no longer slower than model_validate for TierRead "
             f"(validate={validate_us:.2f}us construct={construct_us:.2f}us). "
             "If that flips, Phase 3.1 is worth re-opening — but re-run the "
             "serialized-output parity check below first."
@@ -87,8 +83,8 @@ class TestModelConstructIsRejectedOnMeasurement:
         Identical output means the only thing ``model_construct`` buys is
         (negative) speed, which is why nothing was adopted.
         """
-        row = _post_row()
-        assert PostRead.model_construct(**row).model_dump() == PostRead.model_validate(row).model_dump()
+        row = _tier_row()
+        assert TierRead.model_construct(**row).model_dump() == TierRead.model_validate(row).model_dump()
 
     def test_a_transforming_validator_makes_construct_observably_wrong(self) -> None:
         """The api_keys list is OUT, despite ADR-0012 pre-approving it.

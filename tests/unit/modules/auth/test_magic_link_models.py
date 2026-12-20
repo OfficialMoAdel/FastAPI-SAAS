@@ -54,7 +54,7 @@ class TestMagicLinkModel:
 
         # Token should be nullable=False and have unique index
         assert not token_col.nullable
-        assert token_col.type.length == 64  # 43 base64 chars + buffer
+        assert token_col.type.length == 255  # Aligned with 02_authentication.py schema parity
 
     def test_magic_link_user_relationship(self):
         """Verify relationship to User model exists."""

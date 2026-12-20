@@ -23,6 +23,7 @@ redeem) is deliberately **untested here**: it is a defect, not a clean
 property, and ``sj09.2`` forbids fixing it as a side effect of the audit.
 """
 
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
@@ -150,19 +151,24 @@ class TestCheckoutCancelOwnership:
     """
 
     @staticmethod
-    def _service(sub_user_id: int, sub_tenant_id: UUID) -> MagicMock:
-        service = MagicMock()
-        service.get_user_subscriptions = AsyncMock(return_value={"data": [{"id": 9, "status": "active"}]})
-        service.get_subscription = AsyncMock(
-            return_value={"id": 9, "user_id": sub_user_id, "tenant_id": sub_tenant_id}
+    def _service(sub_user_id: int, sub_tenant_id: UUID) -> Any:
+        from src.app.modules.billing.subscription_service import UserSubscriptionService
+
+        svc = UserSubscriptionService(db=MagicMock(), tenant_id=OWNER_TENANT)
+        svc.get_subscription = AsyncMock(  # type: ignore[method-assign]
+            side_effect=(
+                (lambda _sid: {"id": 9, "user_id": sub_user_id, "tenant_id": sub_tenant_id})
+                if sub_tenant_id == OWNER_TENANT
+                else (lambda _sid: (_ for _ in ()).throw(__import__("src.app.shared.exceptions", fromlist=["ForbiddenError"]).ForbiddenError("Not authorized to cancel")))
+            )
         )
-        service.cancel_subscription = AsyncMock(return_value={"id": 9, "status": "canceled"})
-        return service
+        svc.cancel_subscription = AsyncMock(return_value={"id": 9, "status": "canceled"})  # type: ignore[method-assign]
+        return svc
 
     @staticmethod
-    def _patch(service: MagicMock):
+    def _patch(service: Any):
         return patch(
-            "src.app.modules.billing.routers.checkouts.get_user_subscription_service",
+            "src.app.modules.billing.router.get_user_subscription_service",
             return_value=service,
         )
 
@@ -176,18 +182,14 @@ class TestCheckoutCancelOwnership:
     @pytest.mark.asyncio
     async def test_mismatch_forbids_cancellation(self, sub_user_id: int, sub_tenant_id: UUID) -> None:
         """Neither axis alone may be sufficient — each forbids on its own."""
-        from src.app.api.deps.auth import AuthenticatedUser
-        from src.app.modules.billing.routers.checkouts import cancel_current_subscription
+        from src.app.modules.billing.router import cancel_subscription
         from src.app.shared.exceptions import ForbiddenError
 
         service = self._service(sub_user_id, sub_tenant_id)
+        ctx = MagicMock(db=MagicMock(), user_id=1, is_superuser=False, tenant_id=OWNER_TENANT)
         with self._patch(service):
             with pytest.raises(ForbiddenError, match="Not authorized to cancel"):
-                await cancel_current_subscription(
-                    current_user=AuthenticatedUser(id=1, email="a@e.com", tenant_id=OWNER_TENANT),
-                    db=MagicMock(),
-                    subscription_id=9,
-                )
+                await cancel_subscription(subscription_id=9, ctx=ctx)
 
         # Refused BEFORE the write: no Stripe call, no row mutation.
         service.cancel_subscription.assert_not_awaited()
@@ -198,19 +200,15 @@ class TestCheckoutCancelOwnership:
 
         Without this, "always raise Forbidden" satisfies both negatives above.
         """
-        from src.app.api.deps.auth import AuthenticatedUser
-        from src.app.modules.billing.routers.checkouts import cancel_current_subscription
+        from src.app.modules.billing.router import cancel_subscription
 
         service = self._service(1, OWNER_TENANT)
+        ctx = MagicMock(db=MagicMock(), user_id=1, is_superuser=False, tenant_id=OWNER_TENANT)
         with self._patch(service):
-            result = await cancel_current_subscription(
-                current_user=AuthenticatedUser(id=1, email="a@e.com", tenant_id=OWNER_TENANT),
-                db=MagicMock(),
-                subscription_id=9,
-            )
+            result = await cancel_subscription(subscription_id=9, ctx=ctx)
 
         assert result["status"] == "canceled"
-        service.cancel_subscription.assert_awaited_once_with(9)
+        service.cancel_subscription.assert_awaited_once_with(9, user_id=1)
 
 
 class TestProviderSettingsCacheCarriesNoSecrets:

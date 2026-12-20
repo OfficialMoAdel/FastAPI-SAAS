@@ -20,12 +20,6 @@ from uuid import uuid4
 import pytest
 import structlog
 
-from src.app.core.utils.cache import (
-    _BRACKET_PATTERN,
-    _construct_data_dict,
-    _extract_data_inside_brackets,
-    _format_prefix,
-)
 from src.app.modules.users.schemas import (
     _PASSWORD_DIGIT_RE,
     _PASSWORD_LOWERCASE_RE,
@@ -210,121 +204,6 @@ class TestPasswordRegexPatterns:
         # The real benefit is avoiding repeated compilation overhead and thread safety.
         # We only verify the pre-compiled patterns work correctly (tested elsewhere).
         assert speedup >= 0.5, f"Pre-compiled patterns unexpectedly slow: {speedup:.2f}x"
-
-
-# =============================================================================
-# U5: Cache Decorator Regex Tests
-# =============================================================================
-
-
-class TestCacheDecoratorRegex:
-    """Tests for U5: Cache decorator regex pre-compilation."""
-
-    def test_bracket_pattern_exists(self) -> None:
-        """Verify _BRACKET_PATTERN is module-level compiled pattern."""
-        assert _BRACKET_PATTERN is not None
-        assert isinstance(_BRACKET_PATTERN, re.Pattern)
-        assert _BRACKET_PATTERN.pattern == r"{(.*?)}"
-
-    def test_extract_data_inside_brackets_simple(self) -> None:
-        """Test extracting single placeholder."""
-        result = _extract_data_inside_brackets("prefix:{id}")
-        assert result == ["id"]
-
-    def test_extract_data_inside_brackets_multiple(self) -> None:
-        """Test extracting multiple placeholders."""
-        result = _extract_data_inside_brackets("tenant:{tenant_id}:user:{user_id}")
-        assert result == ["tenant_id", "user_id"]
-
-    def test_extract_data_inside_brackets_complex(self) -> None:
-        """Test extracting from complex pattern."""
-        result = _extract_data_inside_brackets("a:{b}:c:{d}:e:{f}")
-        assert result == ["b", "d", "f"]
-
-    def test_extract_data_inside_brackets_empty(self) -> None:
-        """Test extracting from string with no placeholders."""
-        result = _extract_data_inside_brackets("no_placeholders_here")
-        assert result == []
-
-    def test_extract_data_inside_brackets_nested(self) -> None:
-        """Test that nested brackets work correctly (non-greedy)."""
-        result = _extract_data_inside_brackets("{outer{inner}}")
-        # Non-greedy should match 'outer{inner'
-        assert len(result) == 1
-
-    def test_format_prefix_single(self) -> None:
-        """Test formatting prefix with single placeholder."""
-        result = _format_prefix("user:{id}", {"id": 42})
-        assert result == "user:42"
-
-    def test_format_prefix_multiple(self) -> None:
-        """Test formatting prefix with multiple placeholders."""
-        result = _format_prefix("tenant:{tid}:user:{uid}", {"tid": 1, "uid": 99})
-        assert result == "tenant:1:user:99"
-
-    def test_format_prefix_string_values(self) -> None:
-        """Test formatting prefix with string values."""
-        result = _format_prefix("scope:{scope}:action:{action}", {"scope": "admin", "action": "read"})
-        assert result == "scope:admin:action:read"
-
-    def test_construct_data_dict(self) -> None:
-        """Test constructing data dict from bracket keys."""
-        keys = ["tenant_id", "user_id"]
-        kwargs = {"tenant_id": 1, "user_id": 42, "other": "ignored"}
-        result = _construct_data_dict(keys, kwargs)
-        assert result == {"tenant_id": 1, "user_id": 42}
-
-    def test_construct_data_dict_missing_key_maps_to_none(self) -> None:
-        """Test that missing key maps to None."""
-        keys = ["tenant_id", "missing"]
-        kwargs = {"tenant_id": 1}
-        result = _construct_data_dict(keys, kwargs)
-        assert result == {"tenant_id": 1, "missing": "_missing_missing_"}
-
-    def test_precompiled_regex_performance(self) -> None:
-        """Test pre-compiled bracket pattern is faster than re.findall.
-
-        U5 optimization: pre-compiled pattern should be 3x+ faster.
-        """
-        test_string = "tenant:{tenant_id}:user:{user_id}:action:{action}:scope:{scope}"
-        iterations = 10000
-
-        # Pre-compile for comparison
-        re.compile(r"{(.*?)}")
-
-        # Baseline: Using re.findall() with pattern string every time
-        start = time.perf_counter_ns()
-        for _ in range(iterations):
-            re.findall(r"{(.*?)}", test_string)
-        baseline_ns = time.perf_counter_ns() - start
-
-        # Optimized: Using pre-compiled pattern
-        start = time.perf_counter_ns()
-        for _ in range(iterations):
-            _BRACKET_PATTERN.findall(test_string)
-        optimized_ns = time.perf_counter_ns() - start
-
-        baseline_us = baseline_ns / 1000
-        optimized_us = optimized_ns / 1000
-        speedup = baseline_ns / optimized_ns if optimized_ns > 0 else 0
-
-        log_benchmark("cache_bracket_regex_precompiled", baseline_us, optimized_us)
-
-        # Pre-compiled should be roughly equal or faster (allow variance due to system noise)
-        # Note: This test can be flaky due to CPU state, JIT, and background processes
-        assert speedup >= 0.5, f"Expected at least 0.5x speedup, got {speedup:.2f}x"
-
-    def test_bracket_pattern_real_world_cache_keys(self) -> None:
-        """Test pattern with real-world cache key formats."""
-        patterns = [
-            ("user:{user_id}:profile", ["user_id"]),
-            ("tenant:{tenant_id}:api_key:{api_key_id}", ["tenant_id", "api_key_id"]),
-            ("auth:session:{session_id}:token", ["session_id"]),
-            ("rate_limit:{tier_id}:{endpoint}", ["tier_id", "endpoint"]),
-        ]
-        for pattern, expected in patterns:
-            result = _BRACKET_PATTERN.findall(pattern)
-            assert result == expected, f"Pattern {pattern} failed: got {result}, expected {expected}"
 
 
 # =============================================================================
@@ -544,7 +423,6 @@ class TestBenchmarkSummary:
         """Generate summary of all optimization improvements."""
         results: dict[str, dict[str, float]] = {}
         test_password = "Str1ngst!"
-        test_pattern = "tenant:{tid}:user:{uid}"
         iterations = 5000
 
         # P2-1: Password regex benchmark
@@ -559,23 +437,6 @@ class TestBenchmarkSummary:
         optimized_ns = time.perf_counter_ns() - start
 
         results["p2_1_password_regex"] = {
-            "baseline": baseline_ns / 1000,
-            "optimized": optimized_ns / 1000,
-            "improvement": ((baseline_ns - optimized_ns) / baseline_ns * 100) if baseline_ns > 0 else 0,
-        }
-
-        # U5: Cache regex benchmark
-        start = time.perf_counter_ns()
-        for _ in range(iterations):
-            re.findall(r"{(.*?)}", test_pattern)
-        baseline_ns = time.perf_counter_ns() - start
-
-        start = time.perf_counter_ns()
-        for _ in range(iterations):
-            _BRACKET_PATTERN.findall(test_pattern)
-        optimized_ns = time.perf_counter_ns() - start
-
-        results["u5_cache_regex"] = {
             "baseline": baseline_ns / 1000,
             "optimized": optimized_ns / 1000,
             "improvement": ((baseline_ns - optimized_ns) / baseline_ns * 100) if baseline_ns > 0 else 0,

@@ -16,7 +16,7 @@ from src.app.core.pagination import (
     keyset_pagination_clause,
     paginate_keyset,
 )
-from src.app.modules.posts.models import Post
+from src.app.modules.users.models import User
 
 
 def _ts(minutes: int) -> datetime:
@@ -68,7 +68,7 @@ class TestKeysetClause:
 
     def test_clause_renders_rowrange_seek(self) -> None:
         cursor = (_ts(0), 10)
-        clause = keyset_pagination_clause(Post.created_at, Post.id, cursor)
+        clause = keyset_pagination_clause(User.created_at, User.id, cursor)
         rendered = str(clause)
         assert "created_at <" in rendered
         assert "id <" in rendered
@@ -76,7 +76,7 @@ class TestKeysetClause:
     def test_clause_equality_tiebreak_on_id(self) -> None:
         """Equal timestamps must disambiguate via the id tie-breaker arm."""
         cursor = (_ts(0), 10)
-        clause = str(keyset_pagination_clause(Post.created_at, Post.id, cursor))
+        clause = str(keyset_pagination_clause(User.created_at, User.id, cursor))
         assert "created_at =" in clause
 
 
@@ -84,7 +84,7 @@ class TestPaginateKeyset:
     """Statement assembly: WHERE composition, ordering, limit."""
 
     def test_no_cursor_orders_desc_and_limits(self) -> None:
-        stmt, decoded = paginate_keyset(select(Post), Post.created_at, Post.id, None, 10)
+        stmt, decoded = paginate_keyset(select(User), User.created_at, User.id, None, 10)
         compiled = str(stmt)
         assert "ORDER BY" in compiled
         assert "DESC" in compiled
@@ -93,15 +93,15 @@ class TestPaginateKeyset:
 
     def test_cursor_adds_where_clause(self) -> None:
         cursor = encode_keyset_cursor(_ts(0), 10)
-        stmt, decoded = paginate_keyset(select(Post), Post.created_at, Post.id, cursor, 5)
+        stmt, decoded = paginate_keyset(select(User), User.created_at, User.id, cursor, 5)
         assert decoded is not None
         assert decoded[1] == 10
         assert "WHERE" in str(stmt)
 
     def test_cursor_composes_onto_existing_filters(self) -> None:
-        base = select(Post).where(Post.is_deleted.is_(False))
+        base = select(User).where(User.is_deleted.is_(False))
         cursor = encode_keyset_cursor(_ts(0), 10)
-        stmt, _ = paginate_keyset(base, Post.created_at, Post.id, cursor, 5)
+        stmt, _ = paginate_keyset(base, User.created_at, User.id, cursor, 5)
         assert "is_deleted" in str(stmt)
 
 

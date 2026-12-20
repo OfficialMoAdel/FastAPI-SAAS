@@ -35,6 +35,7 @@ TENANT_TABLES = [
     "roles",
     "user_roles",
     "tenant_invitations",
+    "tenant_memberships",
     "storage_settings",
     "webhook_endpoints",
     "webhook_deliveries",
@@ -49,6 +50,7 @@ TENANT_TABLES = [
     "password_reset_tokens",
     "email_verification_tokens",
     "user_sso_connections",
+    "tenant_sso_providers",
     "passkey_credentials",  # H1: credential tables carry tenant_id (02) — RLS enforced
     "magic_links",
     "mfa_methods",
@@ -204,14 +206,6 @@ def upgrade() -> None:
     # served by idx_audit_logs_tenant_created_id (tenant_id, created_at DESC,
     # id DESC) created in 07_observability; a separate 2-column index would
     # be redundant (former B5 finding).
-
-    op.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_files_tenant_active
-        ON files(tenant_id, created_at DESC)
-        WHERE is_deleted = false
-        """
-    )
 
     op.execute(
         """

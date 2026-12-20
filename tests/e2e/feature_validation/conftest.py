@@ -13,11 +13,7 @@ import os
 from collections.abc import AsyncGenerator
 from typing import Any
 
-# Disable bad bot filter for tests (httpx is used by test clients)
-# MUST be set before importing settings, which reads env vars at module load
-os.environ["BAD_BOT_FILTER_ENABLED"] = "false"
-# P0-1 fixed: attack detection no longer consumes request bodies, so the
-# middleware stays enabled in tests (see tests/conftest.py).
+# P0-1 fixed: attack detection removed in Phase 2 (see tests/conftest.py).
 
 import pytest
 from cryptography.fernet import Fernet
@@ -31,11 +27,6 @@ from src.app.core.config import settings
 from src.app.core.db.database import Base
 from src.app.core.security.encryption import get_encryption
 from src.app.core.utils import cache
-
-# Reset cached bad bot regex so it picks up the disabled setting
-from src.app.middleware.ip_filter import _reset_bad_bot_regex
-
-_reset_bad_bot_regex()
 
 # Configure detailed logging for E2E tests
 logging.basicConfig(
@@ -270,7 +261,7 @@ async def client(ensure_test_tenant) -> AsyncGenerator[AsyncClient]:
     # app under ASGITransport), so a stale slug->tenant_id mapping cannot survive
     # even when Redis was already clean.
     try:
-        from src.app.middleware.tenant import _L1_TENANT_CACHE, _L1_TENANT_PARSED
+        from src.app.core.tenancy.cache import _L1_TENANT_CACHE, _L1_TENANT_PARSED
 
         _L1_TENANT_CACHE.clear()
         _L1_TENANT_PARSED.clear()

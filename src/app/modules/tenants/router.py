@@ -11,7 +11,24 @@ from src.app.core.db.database import async_get_db
 from src.app.core.rbac.dependencies import requires_permission
 from src.app.core.rbac.permissions import Permission
 from src.app.core.tenancy.context import require_tenant_match
-from src.app.modules.tenants import TenantService
+from src.app.modules.tenants import (
+    GDPRService,
+    GDPRTenantExportResponse,
+    GDPRTenantOffboardRequest,
+    GDPRTenantOffboardResponse,
+    MembershipStatus,
+    TenantMembershipCreate,
+    TenantMembershipList,
+    TenantMembershipRead,
+    TenantMembershipService,
+    TenantMembershipUpdate,
+    TenantService,
+    UserWorkspaceList,
+    WorkspaceSwitchRequest,
+    WorkspaceSwitchResponse,
+    get_gdpr_service,
+    get_tenant_membership_service,
+)
 from src.app.modules.tenants.schemas import TenantCreate, TenantList, TenantResponse, TenantUpdate
 from src.app.shared.exceptions import ForbiddenError as ForbiddenException
 
@@ -25,6 +42,16 @@ def get_tenant_service(db: AsyncSession = Depends(async_get_db)) -> TenantServic
     (Absorbs the old `_get_tenant_service` ctx wrapper, M-4.)
     """
     return TenantService(db)
+
+
+def get_gdpr_service_dep(db: AsyncSession = Depends(async_get_db)) -> GDPRService:
+    """Dependency injection factory for GDPRService (keeps service Depends-free)."""
+    return get_gdpr_service(db)
+
+
+def get_membership_service_dep(db: AsyncSession = Depends(async_get_db)) -> TenantMembershipService:
+    """Dependency injection factory for TenantMembershipService (keeps service Depends-free)."""
+    return get_tenant_membership_service(db)
 
 
 TenantServiceDep = Annotated[TenantService, Depends(get_tenant_service)]
@@ -76,6 +103,25 @@ async def create_tenant(
     Returns 409 if slug already exists.
     """
     return await service.create_tenant(tenant)
+
+
+@router.get("/me/workspaces", response_model=UserWorkspaceList)
+async def list_my_workspaces(
+    ctx: RequestContextDep,
+    memberships: TenantMembershipService = Depends(get_membership_service_dep),
+) -> dict[str, Any]:
+    """List all active tenant workspaces the authenticated user belongs to (P4.4.4)."""
+    return await memberships.list_user_workspaces(user_id=ctx.user_id)
+
+
+@router.post("/me/switch", response_model=WorkspaceSwitchResponse)
+async def switch_my_workspace(
+    body: WorkspaceSwitchRequest,
+    ctx: RequestContextDep,
+    memberships: TenantMembershipService = Depends(get_membership_service_dep),
+) -> dict[str, Any]:
+    """Switch active workspace and mint a freshly scoped access token (P4.4.4)."""
+    return await memberships.switch_workspace(user_id=ctx.user_id, target_tenant_id=body.tenant_id)
 
 
 @router.get("/{tenant_id}", response_model=TenantResponse)
@@ -158,3 +204,113 @@ async def reactivate_tenant(
     Requires superuser. Returns 404 if not found.
     """
     return await service.reactivate_tenant(tenant_id)
+
+
+@router.get(
+    "/{tenant_id}/export",
+    response_model=GDPRTenantExportResponse,
+    dependencies=[Depends(requires_permission(Permission.TENANT_UPDATE))],
+)
+async def export_tenant_data(
+    tenant_id: UUID,
+    ctx: RequestContextDep,
+    gdpr: GDPRService = Depends(get_gdpr_service_dep),
+) -> dict[str, Any]:
+    """Export a tenant's workspace data bundle for GDPR portability (P4.4.3)."""
+    if not ctx.is_superuser:
+        require_tenant_match(tenant_id, resource="Tenant", key=tenant_id)
+        if str(ctx.user.tenant_id) != str(tenant_id):
+            raise ForbiddenException("You do not have permission to export this tenant.")
+    return await gdpr.export_tenant_data(tenant_id=tenant_id, actor_user_id=ctx.user_id)
+
+
+@router.post(
+    "/{tenant_id}/offboard",
+    response_model=GDPRTenantOffboardResponse,
+    dependencies=[Depends(get_current_superuser)],
+)
+async def offboard_tenant(
+    tenant_id: UUID,
+    ctx: RequestContextDep,
+    body: GDPRTenantOffboardRequest | None = None,
+    gdpr: GDPRService = Depends(get_gdpr_service_dep),
+) -> dict[str, Any]:
+    """GDPR tenant offboarding: deactivate tenant, anonymize all users, retain ledgers (P4.4.3)."""
+    reason = body.reason if body is not None else "gdpr_tenant_offboarding"
+    return await gdpr.offboard_tenant(tenant_id=tenant_id, actor_user_id=ctx.user_id, reason=reason)
+
+
+@router.get(
+    "/{tenant_id}/memberships",
+    response_model=TenantMembershipList,
+    dependencies=[Depends(requires_permission(Permission.TENANT_UPDATE))],
+)
+async def list_tenant_memberships(
+    tenant_id: UUID,
+    ctx: RequestContextDep,
+    status_filter: MembershipStatus | None = Query(default=None, alias="status"),
+    memberships: TenantMembershipService = Depends(get_membership_service_dep),
+) -> dict[str, Any]:
+    """List multi-org memberships inside ``tenant_id`` (P4.4.4)."""
+    if not ctx.is_superuser:
+        require_tenant_match(tenant_id, resource="Tenant", key=tenant_id)
+    return await memberships.list_members(tenant_id=tenant_id, status=status_filter)
+
+
+@router.post(
+    "/{tenant_id}/memberships",
+    response_model=TenantMembershipRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(requires_permission(Permission.TENANT_UPDATE))],
+)
+async def add_tenant_membership(
+    tenant_id: UUID,
+    body: TenantMembershipCreate,
+    ctx: RequestContextDep,
+    memberships: TenantMembershipService = Depends(get_membership_service_dep),
+) -> dict[str, Any]:
+    """Grant an existing user membership in ``tenant_id`` with an optional role (P4.4.4)."""
+    if not ctx.is_superuser:
+        require_tenant_match(tenant_id, resource="Tenant", key=tenant_id)
+    return await memberships.add_member(tenant_id=tenant_id, data=body, actor_user_id=ctx.user_id)
+
+
+@router.patch(
+    "/{tenant_id}/memberships/{user_id}",
+    response_model=TenantMembershipRead,
+    dependencies=[Depends(requires_permission(Permission.TENANT_UPDATE))],
+)
+async def update_tenant_membership(
+    tenant_id: UUID,
+    user_id: int,
+    body: TenantMembershipUpdate,
+    ctx: RequestContextDep,
+    memberships: TenantMembershipService = Depends(get_membership_service_dep),
+) -> dict[str, Any]:
+    """Update a user's membership role, status, or default workspace flag (P4.4.4)."""
+    if not ctx.is_superuser:
+        require_tenant_match(tenant_id, resource="Tenant", key=tenant_id)
+    return await memberships.update_member(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        data=body,
+        actor_user_id=ctx.user_id,
+    )
+
+
+@router.delete(
+    "/{tenant_id}/memberships/{user_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(requires_permission(Permission.TENANT_UPDATE))],
+)
+async def remove_tenant_membership(
+    tenant_id: UUID,
+    user_id: int,
+    ctx: RequestContextDep,
+    memberships: TenantMembershipService = Depends(get_membership_service_dep),
+) -> None:
+    """Revoke a user's membership and per-tenant role grants in ``tenant_id`` (P4.4.4)."""
+    if not ctx.is_superuser:
+        require_tenant_match(tenant_id, resource="Tenant", key=tenant_id)
+    await memberships.remove_member(tenant_id=tenant_id, user_id=user_id, actor_user_id=ctx.user_id)
+    return None

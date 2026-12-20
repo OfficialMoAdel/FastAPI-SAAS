@@ -23,7 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 EXEMPT_PATH_MODULES = (
     ("src/app/modules/health", "health probes (/health, /api/v1/health)"),
     ("src/app/modules/app_configuration", "public app config (/api/v1/app_configuration)"),
-    ("src/app/modules/tenants", "tenant bootstrap (/api/v1/tenants prefix)"),
+    ("src/app/modules/tenants/router.py", "tenant bootstrap (/api/v1/tenants prefix)"),
     (
         "src/app/modules/billing/webhook",
         "the Stripe receiver's handler path (/api/v1/billing/webhook)",

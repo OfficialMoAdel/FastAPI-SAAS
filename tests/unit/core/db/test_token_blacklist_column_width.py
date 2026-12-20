@@ -235,8 +235,8 @@ class TestProductionShapedPairRoundTrips:
         await real_postgres.execute(
             text(
                 """
-                insert into tenants (id, name, slug, is_active, feature_flags, created_at, updated_at)
-                values (:id, :name, :slug, true, '{}'::jsonb, now(), now())
+                insert into tenants (id, name, slug, is_active, created_at, updated_at)
+                values (:id, :name, :slug, true, now(), now())
                 on conflict (id) do nothing
                 """
             ),
@@ -437,8 +437,8 @@ class TestANonDuplicateConstraintFailureIsNotSwallowed:
         await real_postgres.execute(
             text(
                 """
-                insert into tenants (id, name, slug, is_active, feature_flags, created_at, updated_at)
-                values (:id, :name, :slug, true, '{}'::jsonb, now(), now())
+                insert into tenants (id, name, slug, is_active, created_at, updated_at)
+                values (:id, :name, :slug, true, now(), now())
                 on conflict (id) do nothing
                 """
             ),

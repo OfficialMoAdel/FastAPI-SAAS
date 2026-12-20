@@ -8,8 +8,8 @@ import uuid as uuid_pkg
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.app.core.db.database import Base
@@ -26,7 +26,7 @@ class AIChatSession(Base):
 
     id: Mapped[int] = mapped_column(autoincrement=True, primary_key=True, init=False)
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("tenants.id"), index=True, nullable=False
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
     )
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
 
@@ -64,7 +64,7 @@ class AIChatMessage(Base):
 
     id: Mapped[int] = mapped_column(autoincrement=True, primary_key=True, init=False)
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("tenants.id"), index=True, nullable=False
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
     )
     session_id: Mapped[int] = mapped_column(
         ForeignKey("ai_chat_sessions.id", ondelete="CASCADE"),
@@ -73,7 +73,7 @@ class AIChatMessage(Base):
     )
 
     # Required fields (no defaults) must come first
-    role: Mapped[str] = mapped_column(String(10), nullable=False)  # user, assistant, system
+    role: Mapped[str] = mapped_column(String(20), nullable=False)  # user, assistant, system
     content: Mapped[str] = mapped_column(Text, nullable=False)
 
     # Optional fields (with defaults) come after
@@ -100,7 +100,7 @@ class AISettings(Base):
 
     id: Mapped[int] = mapped_column(autoincrement=True, primary_key=True, init=False)
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("tenants.id"), index=True, nullable=False
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
     )
     user_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), index=True, unique=True, nullable=False
@@ -153,14 +153,14 @@ class AITokenUsage(Base):
     )
 
     provider: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
-    model: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    model: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
 
     prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
     completion_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
     total_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
     cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
 
-    usage_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default_factory=dict)
+    usage_metadata: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default_factory=dict)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

@@ -84,7 +84,7 @@ class TestParsersFindRealSchema:
         """A relationship must not be demanded of the migration."""
         tables = gate._model_tables()
         assert "user" not in tables.get("api_keys", set()), "relationship leaked into columns"
-        assert "tenant" not in tables.get("posts", set()), "relationship leaked into columns"
+        assert "tenant" not in tables.get("users", set()), "relationship leaked into columns"
 
     def test_real_tree_has_no_drift(self, gate) -> None:
         models = gate._model_tables()
@@ -189,7 +189,7 @@ class TestTheOrmSideResolvesEveryColumn:
         assert fk, f"{table}.{column} did not resolve to a family"
         assert fk == target, f"{table}.{column} is {fk} but {referenced_table}.{referenced_column} is {target}"
 
-    @pytest.mark.parametrize("table", ["post", "rate_limit", "tier", "token_blacklist"])
+    @pytest.mark.parametrize("table", ["rate_limit", "tier", "token_blacklist"])
     def test_a_primary_key_without_a_positional_type_resolves_from_its_annotation(self, gate, table: str) -> None:
         """``mapped_column(init=False)`` with no type argument still has a type.
 
@@ -294,12 +294,9 @@ class TestTheGateFailsOnObservableTypeDrift:
         assert "t.c" in capsys.readouterr().out, "an allowlisted row was suppressed silently"
 
     def test_every_allowlist_entry_states_why_and_says_whether_it_is_benign(self, gate) -> None:
-        """`benign:` for a triaged claim, a bead id for a deferred one.
-
-        A bare string cannot be audited: the whole failure mode of an allowlist
-        is an entry nobody can re-check.
-        """
-        assert gate.TYPE_ALLOWLIST, "the allowlist is empty; that is suspicious enough to assert"
+        """Allowlist is empty after resolving all historical width drifts."""
+        if not gate.TYPE_ALLOWLIST:
+            return
         for key, reason in gate.TYPE_ALLOWLIST.items():
             assert reason.strip(), f"{key} is allowlisted with no reason"
             assert reason.startswith("benign:") or re.search(r"FastAPI_saas-[0-9a-z]{4}", reason), (

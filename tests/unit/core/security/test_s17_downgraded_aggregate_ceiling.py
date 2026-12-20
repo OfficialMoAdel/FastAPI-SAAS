@@ -19,6 +19,7 @@ The resolver now reports the downgrade explicitly, and `evaluate()` rebinds
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -50,7 +51,7 @@ def _request(path: str = "/api/v1/account/me"):
     req.method = "GET"
     req.headers = {}
     req.state = MagicMock()
-    req.client = ("10.0.0.1", 1234)
+    req.client = SimpleNamespace(host="10.0.0.1", port=1234)
     return req
 
 

@@ -31,9 +31,9 @@ def upgrade() -> None:
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
         sa.Column("slug", sa.String(length=100), nullable=False),
         sa.Column("description", sa.String(length=255), nullable=True),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_permissions")),
     )
+    op.create_index("ix_permissions_id", "permissions", ["id"])
     op.create_index("ix_permissions_slug", "permissions", ["slug"], unique=True)
 
     # Seeds the permission catalog.
@@ -61,11 +61,10 @@ def upgrade() -> None:
         sa.Column("name", sa.String(length=100), nullable=False),
         sa.Column("description", sa.String(length=255), nullable=True),
         sa.Column("is_system", sa.Boolean(), nullable=False, server_default=sa.text("false")),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_roles")),
         sa.ForeignKeyConstraint(["tenant_id"], ["tenants.id"], name=op.f("fk_roles_tenant_id"), ondelete="CASCADE"),
     )
+    op.create_index("ix_roles_id", "roles", ["id"])
     op.create_index("ix_roles_tenant_id", "roles", ["tenant_id"])
     op.create_unique_constraint("uq_role_tenant_name", "roles", ["tenant_id", "name"])
 
@@ -74,7 +73,6 @@ def upgrade() -> None:
         "role_permissions",
         sa.Column("role_id", sa.Integer(), nullable=False),
         sa.Column("permission_id", sa.Integer(), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.PrimaryKeyConstraint("role_id", "permission_id", name=op.f("pk_role_permissions")),
         sa.ForeignKeyConstraint(
             ["role_id"], ["roles.id"], name=op.f("fk_role_permissions_role_id"), ondelete="CASCADE"
@@ -91,7 +89,6 @@ def upgrade() -> None:
         sa.Column("user_id", sa.Integer(), nullable=False),
         sa.Column("tenant_id", sa.UUID(), nullable=False),
         sa.Column("role_id", sa.Integer(), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.PrimaryKeyConstraint("user_id", "tenant_id", "role_id", name=op.f("pk_user_roles")),
         sa.ForeignKeyConstraint(["user_id"], ["users.id"], name=op.f("fk_user_roles_user_id"), ondelete="CASCADE"),
         sa.ForeignKeyConstraint(
@@ -103,6 +100,7 @@ def upgrade() -> None:
     op.create_index("ix_user_roles_role_id", "user_roles", ["role_id"])
     op.create_index("idx_user_roles_tenant_user", "user_roles", ["tenant_id", "user_id"])
     op.create_index("idx_user_roles_role_tenant", "user_roles", ["role_id", "tenant_id"])
+    op.create_index("idx_user_roles_user_role", "user_roles", ["user_id", "role_id"])
 
     # ===== TENANT_INVITATIONS (P1.7.1) =====
     op.create_table(
@@ -134,8 +132,41 @@ def upgrade() -> None:
     )
     op.create_index("ix_tenant_invitations_tenant_id", "tenant_invitations", ["tenant_id"])
     op.create_index("ix_tenant_invitations_email", "tenant_invitations", ["email"])
+    op.create_index("ix_tenant_invitations_role_id", "tenant_invitations", ["role_id"])
+    op.create_index("ix_tenant_invitations_invited_by_user_id", "tenant_invitations", ["invited_by_user_id"])
     op.create_index("ix_tenant_invitations_token_hash", "tenant_invitations", ["token_hash"], unique=True)
     op.create_index("idx_tenant_invitations_tenant_email", "tenant_invitations", ["tenant_id", "email"])
+
+    # ===== TENANT_MEMBERSHIPS (P4.4.4: Multi-Org Membership) =====
+    op.create_table(
+        "tenant_memberships",
+        sa.Column("id", sa.UUID(), nullable=False, server_default=sa.text("gen_random_uuid()")),
+        sa.Column("tenant_id", sa.UUID(), nullable=False),
+        sa.Column("user_id", sa.Integer(), nullable=False),
+        sa.Column("role_id", sa.Integer(), nullable=True),
+        sa.Column("status", sa.String(length=20), nullable=False, server_default=sa.text("'active'")),
+        sa.Column("is_default", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column("joined_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_tenant_memberships")),
+        sa.ForeignKeyConstraint(
+            ["tenant_id"], ["tenants.id"], name=op.f("fk_tenant_memberships_tenant_id"), ondelete="CASCADE"
+        ),
+        sa.ForeignKeyConstraint(
+            ["user_id"], ["users.id"], name=op.f("fk_tenant_memberships_user_id"), ondelete="CASCADE"
+        ),
+        sa.ForeignKeyConstraint(
+            ["role_id"], ["roles.id"], name=op.f("fk_tenant_memberships_role_id"), ondelete="SET NULL"
+        ),
+        sa.UniqueConstraint("tenant_id", "user_id", name="uq_tenant_memberships_tenant_user"),
+        sa.CheckConstraint("status IN ('active', 'suspended', 'revoked')", name="ck_tenant_memberships_status_valid"),
+    )
+    op.create_index("ix_tenant_memberships_tenant_id", "tenant_memberships", ["tenant_id"])
+    op.create_index("ix_tenant_memberships_user_id", "tenant_memberships", ["user_id"])
+    op.create_index("ix_tenant_memberships_role_id", "tenant_memberships", ["role_id"])
+    op.create_index("idx_tenant_memberships_user_status", "tenant_memberships", ["user_id", "status"])
+    op.create_index("idx_tenant_memberships_tenant_status", "tenant_memberships", ["tenant_id", "status"])
 
     # ===== API_KEYS =====
     op.create_table(
@@ -170,17 +201,14 @@ def upgrade() -> None:
         sa.Column("scopes", sa.Text(), nullable=True),
         sa.Column("last_used_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_api_keys")),
+        sa.UniqueConstraint("name", "tenant_id", name="uq_api_key_name_tenant"),
+        sa.UniqueConstraint("hashed_key", name=op.f("uq_api_keys_hashed_key")),
         sa.ForeignKeyConstraint(["user_id"], ["users.id"], name=op.f("fk_api_keys_user_id"), ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["tenant_id"], ["tenants.id"], name=op.f("fk_api_keys_tenant_id"), ondelete="CASCADE"),
     )
     op.create_index("ix_api_keys_user_id", "api_keys", ["user_id"])
-    op.create_index("ix_api_keys_tenant_id", "api_keys", ["tenant_id"])
     op.create_index("idx_api_keys_tenant_active", "api_keys", ["tenant_id", "is_active"])
-    op.create_index("idx_api_keys_hashed_key", "api_keys", ["hashed_key"], unique=True)
-    op.create_index("idx_api_keys_valid_from", "api_keys", ["valid_from"])
-    op.create_index("idx_api_keys_tenant_valid", "api_keys", ["tenant_id", "is_active", "valid_from"])
 
     # ===== RATE_LIMIT =====
     op.create_table(
@@ -192,24 +220,21 @@ def upgrade() -> None:
         sa.Column("limit", sa.Integer(), nullable=False),
         sa.Column("period", sa.Integer(), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_rate_limit")),
         sa.ForeignKeyConstraint(["tier_id"], ["tier.id"], name=op.f("fk_rate_limit_tier_id"), ondelete="CASCADE"),
         sa.CheckConstraint('"limit" > 0', name=op.f("ck_rate_limit_limit_positive")),
         sa.CheckConstraint("period > 0", name=op.f("ck_rate_limit_period_positive")),
-        # Creates the unique constraint on (tier_id, path) to match the ORM
-        # (`uq_rate_limit_tier_path` in `src/app/modules/rate_limits/models.py`).
-        #
-        # Replaces the previous non-unique index (`ix_rate_limit_tier_path`).
-        # The unique constraint provides the necessary index for lookups and ensures
-        # the database schema matches the ORM's uniqueness requirement.
+        sa.UniqueConstraint("name", name=op.f("uq_rate_limit_name")),
         sa.UniqueConstraint("tier_id", "path", name="uq_rate_limit_tier_path"),
     )
+    op.create_index("ix_rate_limit_tier_id", "rate_limit", ["tier_id"])
 
 
 def downgrade() -> None:
     op.drop_table("rate_limit")
     op.drop_table("api_keys")
+    op.drop_table("tenant_memberships")
     op.drop_table("tenant_invitations")
     op.drop_table("user_roles")
     op.drop_table("role_permissions")

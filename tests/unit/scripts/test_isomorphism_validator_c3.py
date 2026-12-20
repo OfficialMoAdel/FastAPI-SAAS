@@ -93,7 +93,8 @@ SESSION_CHAIN: tuple[tuple[str, str, str], ...] = (
     ("src/app/api/deps/auth.py", "get_current_user", "get_auth_context"),
     ("src/app/api/deps/auth.py", "get_optional_user", "get_optional_auth_context"),
     ("src/app/api/deps/auth.py", "get_optional_auth_context", "resolve_principal"),
-    ("src/app/core/principal.py", "get_auth_context", "_principal_provider"),
+    ("src/app/core/principal.py", "get_auth_context", "_resolve_principal_provider"),
+    ("src/app/core/principal.py", "_resolve_principal_provider", "_principal_provider"),
     ("src/app/api/deps/auth.py", "_principal_provider", "resolve_principal"),
     ("src/app/api/deps/auth.py", "resolve_principal", "get_db_context"),
 )
@@ -174,7 +175,7 @@ class TestTheTwoClosedWorldsArePinned:
         session, and a new holder fails the enumeration gate until it is
         classified. It never moves up without a new classification.
         """
-        assert len(validator.C3_DB_CALLERS) == 59
+        assert len(validator.C3_DB_CALLERS) == 55
 
     def test_the_opener_set_is_a_frozenset_of_eight(self, validator: Any) -> None:
         assert isinstance(validator.C3_SESSION_OPENERS, frozenset)

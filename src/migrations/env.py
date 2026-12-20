@@ -1,7 +1,9 @@
 import asyncio
 from logging.config import fileConfig
+from typing import Any
 
 from alembic import context
+from alembic.operations import ops
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
@@ -32,6 +34,81 @@ if config.config_file_name is not None:
 
 target_metadata = Base.metadata
 
+# PostgreSQL-specific indexes (functional lower(), GIN, partial WHERE, and
+# DESC-ordered keyset composites) whose authoritative DDL lives in the
+# migrations (01–08) and cannot be round-tripped identically by Alembic's
+# default reflection comparator.
+_PG_MANAGED_INDEXES: frozenset[str] = frozenset(
+    {
+        "idx_audit_logs_tenant_created_id",
+        "idx_delivery_tenant_status_created",
+        "idx_files_tenant_created",
+        "idx_notifications_tenant_created_id",
+        "idx_tenants_slug_lower",
+        "idx_user_preferences_preferences_gin",
+        "idx_user_preferences_quiet_hours",
+        "idx_user_tenant_active",
+        "idx_users_lower_username",
+        "idx_users_tenant_lower_email",
+        "idx_webhook_deliveries_tenant_recent",
+        "idx_webhook_delivery_created",
+        "ix_rls_audit_log_timestamp",
+        "ix_rls_audit_log_user_id",
+        "ix_webhook_events_abandoned",
+        "uq_billing_records_stripe_invoice",
+        "uq_billing_records_stripe_refund",
+    }
+)
+
+
+def _include_object(
+    obj: Any,
+    name: str | None,
+    type_: str,
+    reflected: bool,
+    compare_to: Any,
+) -> bool:
+    if type_ == "index" and name in _PG_MANAGED_INDEXES:
+        return False
+    return True
+
+
+def _is_comment_only_op(op_item: Any) -> bool:
+    if isinstance(op_item, (ops.CreateTableCommentOp, ops.DropTableCommentOp)):
+        return True
+    if isinstance(op_item, ops.AlterColumnOp):
+        has_structural_change = (
+            op_item.modify_type is not None
+            or op_item.modify_nullable is not None
+            or op_item.modify_name is not None
+            or op_item.modify_server_default is not False
+        )
+        return not has_structural_change and op_item.modify_comment is not False
+    return False
+
+
+def _filter_ops(op_list: list[Any]) -> list[Any]:
+    filtered: list[Any] = []
+    for item in op_list:
+        if _is_comment_only_op(item):
+            continue
+        if isinstance(item, ops.ModifyTableOps):
+            sub_ops = _filter_ops(list(item.ops))
+            if sub_ops:
+                item.ops = sub_ops
+                filtered.append(item)
+            continue
+        filtered.append(item)
+    return filtered
+
+
+def _process_revision_directives(ctx: Any, revision: Any, directives: list[Any]) -> None:
+    """Ignore non-structural table/column comments (e.g. RLS table comments from 08)."""
+    for script in directives:
+        upgrade_ops = getattr(script, "upgrade_ops", None)
+        if upgrade_ops is not None:
+            upgrade_ops.ops = _filter_ops(list(upgrade_ops.ops))
+
 
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode.
@@ -45,6 +122,8 @@ def run_migrations_offline() -> None:
     context.configure(
         url=url,
         target_metadata=target_metadata,
+        include_object=_include_object,
+        process_revision_directives=_process_revision_directives,
     )
 
     with context.begin_transaction():
@@ -52,7 +131,12 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        include_object=_include_object,
+        process_revision_directives=_process_revision_directives,
+    )
 
     with context.begin_transaction():
         context.run_migrations()

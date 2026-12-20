@@ -29,7 +29,7 @@ def upgrade() -> None:
         sa.Column("storage_usage_bytes", sa.BigInteger(), nullable=False, server_default=sa.text("0")),
         sa.Column("file_count", sa.Integer(), nullable=False, server_default=sa.text("0")),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_tenants")),
     )
     op.create_index("ix_tenants_slug", "tenants", ["slug"], unique=True)
@@ -58,7 +58,7 @@ def upgrade() -> None:
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
         sa.Column("name", sa.String(length=100), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_tier")),
         sa.UniqueConstraint("name", name=op.f("uq_tier_name")),
     )
@@ -81,9 +81,10 @@ def upgrade() -> None:
         sa.Column("is_superuser", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("is_email_verified", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
         sa.Column("deleted_at", sa.DateTime(timezone=True), nullable=True),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_users")),
+        sa.UniqueConstraint("uuid", name=op.f("uq_users_uuid")),
         sa.ForeignKeyConstraint(["tenant_id"], ["tenants.id"], name=op.f("fk_user_tenant_id"), ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["tier_id"], ["tier.id"], name=op.f("fk_user_tier_id"), ondelete="SET NULL"),
     )
@@ -105,15 +106,17 @@ def upgrade() -> None:
         unique=True,
         postgresql_where=sa.text("is_deleted = false"),
     )
-    op.create_index("ix_user_uuid", "users", ["uuid"], unique=True)
+    op.create_index("ix_users_tenant_id", "users", ["tenant_id"])
+    op.create_index("ix_users_tier_id", "users", ["tier_id"])
+    op.create_index("ix_users_email", "users", ["email"])
+    op.create_index("ix_users_username", "users", ["username"])
+    op.create_index("ix_users_is_deleted", "users", ["is_deleted"])
     op.create_index("idx_users_tenant_email", "users", ["tenant_id", "email"])
     op.create_index("idx_users_tenant_username", "users", ["tenant_id", "username"])
     op.create_index("idx_users_tenant_deleted", "users", ["tenant_id", "is_deleted"])
     # Functional indexes for case-insensitive lookups (auth queries use lower(col) = param)
     op.create_index("idx_users_tenant_lower_email", "users", ["tenant_id", sa.text("lower(email)")])
     op.create_index("idx_users_lower_username", "users", [sa.text("lower(username)")])
-    op.create_index("ix_user_is_active", "users", ["is_active"])
-    op.create_index("ix_user_token_version", "users", ["token_version"])
 
 
 def downgrade() -> None:

@@ -29,13 +29,12 @@ def upgrade() -> None:
         sa.Column("credentials_encrypted", sa.LargeBinary(), nullable=True),
         sa.Column("bucket_name", sa.String(length=255), nullable=True),
         sa.Column("region", sa.String(length=50), nullable=True),
-        sa.Column("endpoint_url", sa.String(length=500), nullable=True),
         sa.Column("max_file_size_mb", sa.Integer(), nullable=False, server_default=sa.text("50")),
         sa.Column("allowed_file_types", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.Column("storage_quota_bytes", sa.BigInteger(), nullable=False),
         sa.Column("max_file_count", sa.Integer(), nullable=False, server_default=sa.text("10000")),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_storage_settings")),
         sa.ForeignKeyConstraint(
             ["tenant_id"], ["tenants.id"], name=op.f("fk_storage_settings_tenant_id"), ondelete="CASCADE"
@@ -43,46 +42,33 @@ def upgrade() -> None:
         sa.CheckConstraint("provider IN ('s3', 'azure', 'local')", name=op.f("ck_storage_settings_provider_valid")),
         sa.CheckConstraint("max_file_size_mb > 0", name=op.f("ck_storage_settings_max_file_size_positive")),
     )
-    op.create_index("idx_storage_settings_tenant", "storage_settings", ["tenant_id"], unique=True)
+    op.create_index("ix_storage_settings_tenant_id", "storage_settings", ["tenant_id"], unique=True)
 
     # ===== FILES =====
     op.create_table(
         "files",
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
-        sa.Column("uuid", sa.UUID(), nullable=False, server_default=sa.text("gen_random_uuid()")),
         sa.Column("tenant_id", sa.UUID(), nullable=False),
         sa.Column("user_id", sa.Integer(), nullable=True),
         sa.Column("original_name", sa.String(length=255), nullable=False),
-        # FastAPI_saas-auz2: was sa.String(length=500) against the ORM's
-        # String(1024). The narrower column refused the width the ORM itself
-        # declares, as an untranslated StringDataRightTruncationError, so a key
-        # the model accepted became a 500 rather than a validation message.
-        # MEASURED on an alembic-built database (perf-results/RESULT-20261018-9cmn/).
-        # 1024 is also Azure Blob's maximum blob name, so it is the portable
-        # maximum rather than an invented width.
         sa.Column("storage_path", sa.String(length=1024), nullable=False),
-        sa.Column("mime_type", sa.String(length=100), nullable=False),
+        sa.Column("mime_type", sa.String(length=128), nullable=False),
         sa.Column("size_bytes", sa.BigInteger(), nullable=False),
-        sa.Column("checksum", sa.String(length=64), nullable=True),
         sa.Column("is_public", sa.Boolean(), nullable=False, server_default=sa.text("false")),
-        sa.Column("is_deleted", sa.Boolean(), nullable=False, server_default=sa.text("false")),
-        sa.Column("metadata", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.Column("description", sa.Text(), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
-        sa.Column("deleted_at", sa.DateTime(timezone=True), nullable=True),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_files")),
         sa.ForeignKeyConstraint(["tenant_id"], ["tenants.id"], name=op.f("fk_files_tenant_id"), ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["user_id"], ["users.id"], name=op.f("fk_files_user_id"), ondelete="SET NULL"),
         sa.CheckConstraint("size_bytes >= 0", name=op.f("ck_files_size_non_negative")),
     )
-    op.create_index("ix_files_uuid", "files", ["uuid"], unique=True)
-    op.create_index("idx_files_tenant", "files", ["tenant_id"])
-    op.create_index("idx_files_user", "files", ["user_id"])
+    op.create_index("ix_files_tenant_id", "files", ["tenant_id"])
+    op.create_index("ix_files_user_id", "files", ["user_id"])
+    op.create_index("ix_files_storage_path", "files", ["storage_path"], unique=True)
+    op.create_index("ix_files_mime_type", "files", ["mime_type"])
     op.create_index("idx_files_tenant_user_created", "files", ["tenant_id", "user_id", "created_at"])
     op.create_index("ix_files_tenant_mime", "files", ["tenant_id", "mime_type"])
-    # N5: unfiltered file list is WHERE tenant_id = ? ORDER BY created_at DESC;
-    # the 3-column idx_files_tenant_user_created cannot serve it (user_id gap).
     op.create_index(
         "idx_files_tenant_created",
         "files",
@@ -128,7 +114,7 @@ def upgrade() -> None:
             ["user_id"], ["users.id"], name=op.f("fk_user_preferences_user_id"), ondelete="CASCADE"
         ),
     )
-    op.create_index("idx_user_preferences_user_id", "user_preferences", ["user_id"], unique=True)
+    op.create_index("ix_user_preferences_user_id", "user_preferences", ["user_id"], unique=True)
     op.create_index("idx_user_preferences_quiet_hours", "user_preferences", ["quiet_hours_enabled"])
     op.execute(
         "CREATE INDEX idx_user_preferences_preferences_gin ON user_preferences USING GIN (preferences jsonb_path_ops)"
@@ -171,14 +157,18 @@ def upgrade() -> None:
         sa.Column("description", sa.Text(), nullable=True),
         sa.Column("default_value", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("value_type", sa.String(length=20), nullable=False, server_default=sa.text("'boolean'")),
-        sa.Column("flag_metadata", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column(
+            "flag_metadata", postgresql.JSONB(astext_type=sa.Text()), nullable=False, server_default=sa.text("'{}'")
+        ),
         sa.Column("is_system", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_feature_flags")),
+        sa.UniqueConstraint("uuid", name=op.f("uq_feature_flags_uuid")),
+        sa.UniqueConstraint("key", name=op.f("uq_feature_flags_key")),
     )
+    op.create_index("ix_feature_flags_id", "feature_flags", ["id"])
     op.create_index("idx_feature_flag_key", "feature_flags", ["key"], unique=True)
-    op.create_index("idx_feature_flag_uuid", "feature_flags", ["uuid"], unique=True)
     op.create_index("idx_feature_flag_system", "feature_flags", ["is_system"])
 
     # ===== FEATURE_FLAG_OVERRIDES =====
@@ -191,8 +181,9 @@ def upgrade() -> None:
         sa.Column("custom_value", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
         sa.Column("reason", sa.Text(), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_feature_flag_overrides")),
+        sa.UniqueConstraint("uuid", name=op.f("uq_feature_flag_overrides_uuid")),
         sa.ForeignKeyConstraint(
             ["tenant_id"], ["tenants.id"], name=op.f("fk_feature_flag_overrides_tenant_id"), ondelete="CASCADE"
         ),
@@ -203,7 +194,11 @@ def upgrade() -> None:
             ondelete="CASCADE",
         ),
     )
+    op.create_index("ix_feature_flag_overrides_id", "feature_flag_overrides", ["id"])
+    op.create_index("ix_feature_flag_overrides_tenant_id", "feature_flag_overrides", ["tenant_id"])
+    op.create_index("ix_feature_flag_overrides_feature_flag_id", "feature_flag_overrides", ["feature_flag_id"])
     op.create_index("idx_feature_flag_override_tenant", "feature_flag_overrides", ["tenant_id"])
+    op.create_index("idx_feature_flag_override_flag", "feature_flag_overrides", ["feature_flag_id"])
     op.create_unique_constraint(
         "uq_tenant_feature_flag_override", "feature_flag_overrides", ["tenant_id", "feature_flag_id"]
     )

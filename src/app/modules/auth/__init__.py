@@ -26,6 +26,8 @@ __all__ = [
     "get_auth_service",
     "SSOService",
     "get_sso_service",
+    "EnterpriseSSOService",
+    "get_enterprise_sso_service",
     "SSOSettingsService",
     "sso_settings_service",
     "PasskeyService",
@@ -39,6 +41,7 @@ __all__ = [
     "PasswordResetToken",
     "EmailVerificationToken",
     "SSOSettings",
+    "TenantSSOProvider",
     "UserSSOConnection",
     "PasskeyCredential",
     "MagicLink",
@@ -53,6 +56,12 @@ if TYPE_CHECKING:
     from src.app.modules.auth import models as _models
     from src.app.modules.auth import service as _service
     from src.app.modules.auth.routers.magic_link import get_magic_link_service as get_magic_link_service
+    from src.app.modules.auth.services.enterprise_sso import (
+        EnterpriseSSOService as EnterpriseSSOService,
+    )
+    from src.app.modules.auth.services.enterprise_sso import (
+        get_enterprise_sso_service as get_enterprise_sso_service,
+    )
     from src.app.modules.auth.services.magic_link import MagicLinkService as MagicLinkService
     from src.app.modules.auth.services.mfa import MFAService as MFAService
     from src.app.modules.auth.services.mfa import get_mfa_service as get_mfa_service
@@ -78,6 +87,7 @@ if TYPE_CHECKING:
     PasswordResetToken = _models.PasswordResetToken
     EmailVerificationToken = _models.EmailVerificationToken
     SSOSettings = _models.SSOSettings
+    TenantSSOProvider = _models.TenantSSOProvider
     UserSSOConnection = _models.UserSSOConnection
     PasskeyCredential = _models.PasskeyCredential
     MagicLink = _models.MagicLink
@@ -139,10 +149,19 @@ def __getattr__(name: str) -> Any:
 
         return MFAService if name == "MFAService" else get_mfa_service
 
+    if name in ("EnterpriseSSOService", "get_enterprise_sso_service"):
+        from src.app.modules.auth.services.enterprise_sso import (
+            EnterpriseSSOService,
+            get_enterprise_sso_service,
+        )
+
+        return EnterpriseSSOService if name == "EnterpriseSSOService" else get_enterprise_sso_service
+
     if name in (
         "PasswordResetToken",
         "EmailVerificationToken",
         "SSOSettings",
+        "TenantSSOProvider",
         "UserSSOConnection",
         "PasskeyCredential",
         "MagicLink",

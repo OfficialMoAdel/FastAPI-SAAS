@@ -25,7 +25,6 @@ from __future__ import annotations
 import pytest
 
 from src.app.core.tenancy.context import NO_TENANT, TenantContext
-from src.app.core.utils.cache.decorator import _build_cache_key
 from src.app.modules.users.cache_keys import _require_tenant_id, build_user_invalidation_delete_keys
 
 ZERO = "00000000-0000-0000-0000-000000000000"
@@ -105,23 +104,3 @@ class TestAuthKeyUsesGlobalNamespace:
             user_id=7, username="alice", email="alice@example.com", tenant_id=None
         )
         assert not any(ZERO in k for k in keys), keys
-
-
-class TestEndpointCacheKey:
-    def test_sentinel_routes_to_public_namespace(self) -> None:
-        from src.app.core.tenancy.context import set_current_tenant
-
-        set_current_tenant(NO_TENANT)
-        key = _build_cache_key("user_post_cache:{username}", 7, {"username": "bob"}, False)
-
-        assert key.startswith("public:"), f"exempt-path entries must be public, got {key}"
-        assert ZERO not in key
-
-    def test_real_tenant_still_scopes(self) -> None:
-        _bind_real_tenant()
-        key = _build_cache_key("user_post_cache:{username}", 7, {"username": "bob"}, False)
-        assert key.startswith("tenant:11111111-1111-1111-1111-111111111111:")
-
-    def test_no_context_still_public(self) -> None:
-        key = _build_cache_key("user_post_cache:{username}", 7, {"username": "bob"}, False)
-        assert key.startswith("public:")

@@ -17,8 +17,8 @@ from sqlalchemy.orm import sessionmaker
 
 from src.app.core.config import settings
 
-# Skip entire module if using SQLite (conftest uses SQLite for tests by default)
-_use_sqlite = settings.SQLITE_ASYNC_PREFIX is not None and "sqlite" in str(settings.SQLITE_ASYNC_PREFIX).lower()
+# P3.4.3 removed SQLiteSettings from Settings; PostgreSQL is the sole backend.
+_use_sqlite = False
 if _use_sqlite:
     pytest.skip("These tests require PostgreSQL and cannot run on SQLite", allow_module_level=True)
 
@@ -32,8 +32,9 @@ async def db_session():
     if _use_sqlite:
         pytest.skip("This fixture requires PostgreSQL")
 
+    _pw = settings.POSTGRES_PASSWORD.get_secret_value() if hasattr(settings.POSTGRES_PASSWORD, "get_secret_value") else settings.POSTGRES_PASSWORD
     engine = create_async_engine(
-        f"{settings.POSTGRES_ASYNC_PREFIX}{settings.POSTGRES_USER}:{settings.POSTGRES_PASSWORD}"
+        f"{settings.POSTGRES_ASYNC_PREFIX}{settings.POSTGRES_USER}:{_pw}"
         f"@{settings.POSTGRES_SERVER}:{settings.POSTGRES_PORT}/{settings.POSTGRES_DB}",
         echo=False,
     )
@@ -59,7 +60,6 @@ async def seed_default_tenant(db_session: AsyncSession):
         name="System",
         slug="host",
         is_active=True,
-        feature_flags={},
     )
     db_session.add(default_tenant)
     await db_session.commit()
@@ -94,17 +94,26 @@ class TestTenantMigration:
         assert users_without_tenant == 0, "No users should have NULL tenant_id after migration"
 
     async def test_all_users_assigned_to_default_tenant(self, db_session: AsyncSession) -> None:
-        """Test that all existing users are assigned to the default 'host' tenant."""
+        """Test that every existing user is assigned to a valid existing tenant."""
         default_tenant = await db_session.execute(select(Tenant).where(Tenant.slug == "host"))
         tenant = default_tenant.scalar_one_or_none()
 
         if tenant is None:
             pytest.skip("Default tenant not found - migration may not have run")
 
-        result = await db_session.execute(select(func.count()).select_from(User).where(User.tenant_id != tenant.id))
-        users_other_tenant = result.scalar()
+        result = await db_session.execute(
+            text(
+                """
+                SELECT COUNT(*)
+                FROM users u
+                LEFT JOIN tenants t ON u.tenant_id = t.id
+                WHERE t.id IS NULL
+                """
+            )
+        )
+        orphan_users = result.scalar()
 
-        assert users_other_tenant == 0, "All existing users should be assigned to default tenant"
+        assert orphan_users == 0, "All existing users should belong to a valid tenant"
 
     async def test_tenant_id_column_not_nullable(self, db_session: AsyncSession) -> None:
         """Test that tenant_id column is NOT NULL after migration."""
@@ -112,7 +121,7 @@ class TestTenantMigration:
             text("""
                 SELECT is_nullable
                 FROM information_schema.columns
-                WHERE table_name = 'user' AND column_name = 'tenant_id'
+                WHERE table_name = 'users' AND column_name = 'tenant_id'
             """)
         )
         is_nullable = result.scalar()
@@ -127,7 +136,7 @@ class TestTenantMigration:
                 FROM information_schema.table_constraints tc
                 JOIN information_schema.key_column_usage kcu
                     ON tc.constraint_name = kcu.constraint_name
-                WHERE tc.table_name = 'user'
+                WHERE tc.table_name = 'users'
                     AND tc.constraint_type = 'FOREIGN KEY'
                     AND kcu.column_name = 'tenant_id'
             """)
