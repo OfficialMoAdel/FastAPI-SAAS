@@ -66,10 +66,8 @@ def _meter_untouched() -> Iterator[None]:
     """
     from src.app.core.db import database
     from src.app.core.observability import tracing
-    from src.app.middleware.attack_detection import AttackDetectionMiddleware
 
     saved: tuple[tuple[Any, str, Any], ...] = (
-        (AttackDetectionMiddleware, "_check_for_patterns", AttackDetectionMiddleware._check_for_patterns),
         (tracing, "trace_span", tracing.trace_span),
         (database, "trace_span", database.trace_span),
         (database, "logger", database.logger),
@@ -102,14 +100,6 @@ class TestAMeteredSiteRefusesToReportAPerCallCost:
             l8.measure_otel_span()
 
         assert "otel_span" in str(excinfo.value)
-
-    def test_the_header_scan_figure_refuses_a_metered_seam(self, _meter_untouched: None) -> None:
-        l8.install_instruments()
-
-        with pytest.raises(ProtocolViolation) as excinfo:
-            l8.measure_header_scan()
-
-        assert "header_scan" in str(excinfo.value)
 
     def test_the_exc_info_figure_is_unaffected_because_it_uses_its_own_logger(self, _meter_untouched: None) -> None:
         """The non-regression arm.

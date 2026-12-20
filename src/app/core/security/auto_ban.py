@@ -360,7 +360,7 @@ async def check_ban_and_rate_limit(
             # P2-B: this fail-open was previously silent — a dead Redis
             # means bans AND rate limits are unenforced, so log loudly and
             # emit the fail-open metric for alerting.
-            from src.app.core.monitoring.r1_unified_metrics import record_fail_open
+            from src.app.core.observability.metrics import record_fail_open
 
             logger.warning(
                 "ban_and_rate_limit_fail_open_no_redis",
@@ -616,7 +616,7 @@ async def check_ban_blacklist_and_rate_limit(
         # premium per-path policy via the numeric tier cache.
         sel_limit, sel_period = await resolve_rate_limits(path, tier_id=None, tier_name=None, user_id=None)
         if settings.rate_limit.RATE_LIMIT_FAIL_OPEN:
-            from src.app.core.monitoring.r1_unified_metrics import record_fail_open
+            from src.app.core.observability.metrics import record_fail_open
 
             logger.warning(
                 "ban_blacklist_and_rate_limit_fail_open_no_redis",

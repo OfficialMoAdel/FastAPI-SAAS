@@ -54,7 +54,7 @@ class RateLimiter:
     ) -> tuple[bool, int, int, bool]:
         """Check rate limit exclusively via GCRA (P3.1.2: no fixed-window fallback)."""
         from src.app.core.config import settings
-        from src.app.core.monitoring.r1_unified_metrics import record_fail_open
+        from src.app.core.observability.metrics import record_fail_open
         from src.app.core.utils.gcra_rate_limit import get_gcra_rate_limiter
 
         gcra = get_gcra_rate_limiter()

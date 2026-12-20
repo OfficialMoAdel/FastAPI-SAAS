@@ -38,7 +38,7 @@ async def test_bounded_dlq_uses_pipeline(mock_redis_client, mock_settings):
     mock_redis_client.pipeline = MagicMock(return_value=mock_pipeline)
 
     with patch("src.app.core.config.settings", mock_settings):
-        with patch("src.app.core.monitoring.update_dlq_size") as mock_update:
+        with patch("src.app.core.observability.metrics.update_dlq_size") as mock_update:
             await event_bus.add_to_dlq(
                 event_name="test.event",
                 handler_name="test_handler",
@@ -77,7 +77,7 @@ async def test_unbounded_dlq_uses_separate_calls(mock_redis_client, mock_setting
     mock_redis_client.llen = AsyncMock(return_value=50)
 
     with patch("src.app.core.config.settings", mock_settings):
-        with patch("src.app.core.monitoring.update_dlq_size") as mock_update:
+        with patch("src.app.core.observability.metrics.update_dlq_size") as mock_update:
             await event_bus.add_to_dlq(
                 event_name="test.event",
                 handler_name="test_handler",
@@ -114,7 +114,7 @@ async def test_dlq_max_size_enforced(mock_redis_client, mock_settings):
     mock_redis_client.pipeline = MagicMock(return_value=mock_pipeline)
 
     with patch("src.app.core.config.settings", mock_settings):
-        with patch("src.app.core.monitoring.update_dlq_size"):
+        with patch("src.app.core.observability.metrics.update_dlq_size"):
             await event_bus.add_to_dlq(
                 event_name="test.event",
                 handler_name="test_handler",
@@ -148,7 +148,7 @@ async def test_dlq_alert_threshold_warning(mock_redis_client, mock_settings):
     mock_redis_client.pipeline = MagicMock(return_value=mock_pipeline)
 
     with patch("src.app.core.config.settings", mock_settings):
-        with patch("src.app.core.monitoring.update_dlq_size"):
+        with patch("src.app.core.observability.metrics.update_dlq_size"):
             with patch("src.app.core.dead_letter.logger") as mock_logger:
                 await event_bus.add_to_dlq(
                     event_name="test.event",
@@ -194,7 +194,7 @@ async def test_dlq_no_alert_below_threshold(mock_redis_client, mock_settings):
     mock_redis_client.pipeline = MagicMock(return_value=mock_pipeline)
 
     with patch("src.app.core.config.settings", mock_settings):
-        with patch("src.app.core.monitoring.update_dlq_size"):
+        with patch("src.app.core.observability.metrics.update_dlq_size"):
             with patch("src.app.core.dead_letter.logger") as mock_logger:
                 await event_bus.add_to_dlq(
                     event_name="test.event",
@@ -228,7 +228,7 @@ async def test_dlq_entry_format(mock_redis_client, mock_settings):
     test_error = "Connection timeout"
 
     with patch("src.app.core.config.settings", mock_settings):
-        with patch("src.app.core.monitoring.update_dlq_size"):
+        with patch("src.app.core.observability.metrics.update_dlq_size"):
             await event_bus.add_to_dlq(
                 event_name="user.created",
                 handler_name="send_welcome_email",
@@ -281,7 +281,7 @@ async def test_dlq_oldest_entries_discarded(mock_redis_client, mock_settings):
     mock_redis_client.pipeline = MagicMock(return_value=mock_pipeline)
 
     with patch("src.app.core.config.settings", mock_settings):
-        with patch("src.app.core.monitoring.update_dlq_size"):
+        with patch("src.app.core.observability.metrics.update_dlq_size"):
             await event_bus.add_to_dlq(
                 event_name="test.event",
                 handler_name="test_handler",
@@ -314,7 +314,7 @@ async def test_feature_flag_controls_optimization(mock_redis_client, mock_settin
     mock_redis_client.pipeline = MagicMock(return_value=mock_pipeline)
 
     with patch("src.app.core.config.settings", mock_settings):
-        with patch("src.app.core.monitoring.update_dlq_size"):
+        with patch("src.app.core.observability.metrics.update_dlq_size"):
             await event_bus.add_to_dlq(
                 event_name="test.event",
                 handler_name="test_handler",
@@ -335,7 +335,7 @@ async def test_feature_flag_controls_optimization(mock_redis_client, mock_settin
     mock_settings.DLQ_USE_BOUNDED_SIZE = False
 
     with patch("src.app.core.config.settings", mock_settings):
-        with patch("src.app.core.monitoring.update_dlq_size"):
+        with patch("src.app.core.observability.metrics.update_dlq_size"):
             await event_bus.add_to_dlq(
                 event_name="test.event",
                 handler_name="test_handler",

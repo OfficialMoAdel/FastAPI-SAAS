@@ -48,8 +48,8 @@ SDK_MODULE = "opentelemetry.sdk"
 #: AST scan so a new call site cannot appear without the oracle noticing.
 EXPECTED_CALL_SITES: frozenset[tuple[str, int]] = frozenset(
     {
-        ("core/db/database.py", 203),
-        ("core/db/database.py", 250),
+        ("core/db/database.py", 247),
+        ("core/db/database.py", 294),
         ("core/events/worker.py", 35),
         ("core/events/bus.py", 407),
     }

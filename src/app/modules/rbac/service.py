@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.cache.l1 import L1Cache, RawKeyCodec
 from src.app.core.db.scoped import execute_scoped
-from src.app.core.monitoring.r1_unified_metrics import record_rbac_cache_hit, record_rbac_cache_miss
+from src.app.core.observability.metrics import record_rbac_cache_hit, record_rbac_cache_miss
 from src.app.core.rbac.dependencies import get_user_permissions
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.modules.rbac.crud import crud_associations, crud_permissions, crud_roles

@@ -364,7 +364,7 @@ async def _is_token_blacklisted_fallback(token: str, jti: str | None = None) -> 
     fail_closed = settings.auth.TOKEN_CACHE_FAILURE_MODE == "fail_closed"
     redis_client = _get_redis_client()
     if redis_client is None:
-        from src.app.core.monitoring.r1_unified_metrics import record_fail_open
+        from src.app.core.observability.metrics import record_fail_open
 
         if not fail_closed:
             record_fail_open("token_blacklist_fallback")

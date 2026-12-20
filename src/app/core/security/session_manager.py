@@ -22,7 +22,7 @@ from structlog import get_logger
 
 from src.app.core.config import settings
 from src.app.core.json_utils import json_dumps, json_loads
-from src.app.core.monitoring.r1_unified_metrics import record_session_eviction
+from src.app.core.observability.metrics import record_session_eviction
 from src.app.core.utils.lua_manager import get_lua_manager
 
 logger = get_logger(__name__)
@@ -245,7 +245,7 @@ class SessionManager:
 
         # --- Redis unavailable: no client configured, or the lookup raised. ---
         from src.app.core.config import settings
-        from src.app.core.monitoring.r1_unified_metrics import record_fail_open
+        from src.app.core.observability.metrics import record_fail_open
 
         # SECURITY FIX: Fail closed if configured for high-security environments
         if settings.auth.TOKEN_CACHE_FAILURE_MODE == "fail_closed":

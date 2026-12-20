@@ -26,7 +26,7 @@ from src.app.core.health import (
 )
 from src.app.core.logger import get_logger
 from src.app.core.middleware_state import get_request_id
-from src.app.core.monitoring.r1_unified_metrics import get_r1_metrics
+from src.app.core.observability.metrics import get_r1_metrics
 
 logger = get_logger(__name__)
 

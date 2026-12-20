@@ -226,14 +226,14 @@ class TestTransportFailureIsNotAProgrammingError:
 class TestMetricsSurviveTheSeam:
     async def test_a_hit_records_a_hit(self) -> None:
         cache = _cache(gets=[{"cached": 1}])
-        with patch("src.app.core.monitoring.r1_unified_metrics.record_xfetch_latency") as rec:
+        with patch("src.app.core.observability.metrics.record_xfetch_latency") as rec:
             await read_through(cache, "k", AsyncMock(), ttl=60)
 
         assert rec.call_args.kwargs["is_hit"] is True
 
     async def test_a_miss_records_a_miss(self) -> None:
         cache = _cache()
-        with patch("src.app.core.monitoring.r1_unified_metrics.record_xfetch_latency") as rec:
+        with patch("src.app.core.observability.metrics.record_xfetch_latency") as rec:
             await read_through(cache, "k", AsyncMock(return_value=1), ttl=60)
 
         assert rec.call_args.kwargs["is_hit"] is False

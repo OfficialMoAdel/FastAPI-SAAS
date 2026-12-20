@@ -20,7 +20,7 @@ from src.app.core.exceptions.cache_exceptions import (
 )
 from src.app.core.json_utils import json_dumps, json_loads
 from src.app.core.logger import get_logger
-from src.app.core.monitoring.r1_unified_metrics import record_xfetch_latency
+from src.app.core.observability.metrics import record_xfetch_latency
 from src.app.core.utils.lua_manager import get_lua_manager
 
 # Global set to hold strong references to background tasks (prevents GC of running tasks)

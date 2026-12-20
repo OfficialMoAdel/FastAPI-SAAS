@@ -56,6 +56,17 @@ def get_pool_metrics() -> PoolMetrics:
     return _metrics
 
 
+def _sync_pool_gauges() -> None:
+    from src.app.core.observability.metrics import update_db_pool_gauges
+
+    update_db_pool_gauges(
+        pool_size=_metrics.pool_size,
+        checked_out=_metrics.checked_out,
+        overflow=_metrics.overflow,
+        invalidated=_metrics.invalidated,
+    )
+
+
 def setup_pool_metrics(engine: Any) -> None:
     """Setup event listeners to track pool metrics.
 
@@ -66,6 +77,7 @@ def setup_pool_metrics(engine: Any) -> None:
 
     # Get initial pool configuration
     _metrics.pool_size = pool.size()
+    _sync_pool_gauges()
 
     @event.listens_for(pool, "checkout")
     def on_checkout(dbapi_conn: Any, connection_record: Any, connection_proxy: Any) -> None:
@@ -73,6 +85,7 @@ def setup_pool_metrics(engine: Any) -> None:
         _metrics.total_checkouts += 1
         _metrics.checked_out = pool.checkedout()
         _metrics.overflow = pool.overflow()
+        _sync_pool_gauges()
 
         logger.debug(
             "db_connection_checkout",
@@ -85,6 +98,8 @@ def setup_pool_metrics(engine: Any) -> None:
         """Track connection checkin to pool."""
         _metrics.total_checkins += 1
         _metrics.checked_in = pool.checkedin()
+        _metrics.checked_out = pool.checkedout()
+        _sync_pool_gauges()
 
         logger.debug(
             "db_connection_checkin",
@@ -105,6 +120,7 @@ def setup_pool_metrics(engine: Any) -> None:
         """Track connection invalidation."""
         _metrics.total_invalidations += 1
         _metrics.invalidated += 1
+        _sync_pool_gauges()
         logger.warning(
             "db_connection_invalidated",
             reason=str(exception) if exception else "manual",

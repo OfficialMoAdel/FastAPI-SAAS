@@ -24,16 +24,14 @@ from src.app.core.utils.rate_limit import RateLimiter
 
 class TestEngineReportsDegradation:
     async def test_a_failed_gcra_call_is_counted_and_reported(self) -> None:
-        """The swap to the fixed window is counted and returned."""
+        """P3.1.2: GCRA failure is counted and degrades via fail-open/fail-closed policy."""
         gcra = AsyncMock()
         gcra.check_rate_limit = AsyncMock(side_effect=RuntimeError("gcra down"))
-        fallback = AsyncMock()
-        fallback.check_rate_limit = AsyncMock(return_value=(False, 0))
 
         with (
+            patch("src.app.core.config.settings.rate_limit.RATE_LIMIT_FAIL_OPEN", True),
             patch("src.app.core.utils.gcra_rate_limit.get_gcra_rate_limiter", return_value=gcra),
-            patch("src.app.core.security.rate_policy.default_rate_limiter", fallback),
-            patch("src.app.core.monitoring.r1_unified_metrics.record_fail_open") as mock_record,
+            patch("src.app.core.observability.metrics.record_fail_open") as mock_record,
         ):
             is_limited, _remaining, _retry, degraded = await rate_policy.consume("k", 5, 60)
 
@@ -43,13 +41,9 @@ class TestEngineReportsDegradation:
 
     async def test_an_uninitialised_gcra_limiter_is_counted_and_reported(self) -> None:
         """GCRA configured, limiter never initialised — the same degradation."""
-        fallback = AsyncMock()
-        fallback.check_rate_limit = AsyncMock(return_value=(False, 0))
-
         with (
             patch("src.app.core.utils.gcra_rate_limit.get_gcra_rate_limiter", return_value=None),
-            patch("src.app.core.security.rate_policy.default_rate_limiter", fallback),
-            patch("src.app.core.monitoring.r1_unified_metrics.record_fail_open") as mock_record,
+            patch("src.app.core.observability.metrics.record_fail_open") as mock_record,
         ):
             _is_limited, _remaining, _retry, degraded = await rate_policy.consume("k", 5, 60)
 
@@ -67,8 +61,7 @@ class TestEngineReportsDegradation:
 
         with (
             patch("src.app.core.utils.gcra_rate_limit.get_gcra_rate_limiter", return_value=gcra),
-            patch("src.app.core.security.rate_policy.default_rate_limiter", AsyncMock()),
-            patch("src.app.core.monitoring.r1_unified_metrics.record_fail_open") as mock_record,
+            patch("src.app.core.observability.metrics.record_fail_open") as mock_record,
         ):
             _is_limited, _remaining, _retry, degraded = await rate_policy.consume("k", 5, 60)
 
@@ -104,7 +97,7 @@ class TestEngineReportsDegradation:
         with (
             patch("src.app.core.utils.gcra_rate_limit.get_gcra_rate_limiter", return_value=gcra),
             patch("src.app.core.utils.rate_limit.RateLimiter.check_rate_limit", AsyncMock(return_value=(False, 0))),
-            patch("src.app.core.monitoring.r1_unified_metrics.record_fail_open"),
+            patch("src.app.core.observability.metrics.record_fail_open"),
         ):
             _is_limited, _remaining, _retry, degraded = await RateLimiter().check_rate_limit_algorithm_with_status(
                 "k", 5, 60

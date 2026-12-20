@@ -485,7 +485,7 @@ class PasskeyService:
         Returns:
             List of decrypted PublicKeyCredentialDescriptor objects.
         """
-        from src.app.core.monitoring.r1_unified_metrics import record_passkey_query
+        from src.app.core.observability.metrics import record_passkey_query
         from src.app.core.security.encryption import get_encryption
 
         if not credentials_data:

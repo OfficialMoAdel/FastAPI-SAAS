@@ -463,22 +463,27 @@ METER: Final[Meter] = Meter()
 
 
 def install_instruments() -> list[str]:
-    """Monkeypatch the three seams. Returns the names installed."""
+    """Monkeypatch the active telemetry seams. Returns the names installed."""
     from src.app.core.db import database
     from src.app.core.observability import tracing
-    from src.app.middleware.attack_detection import AttackDetectionMiddleware
 
     installed: list[str] = []
 
-    original_scan = AttackDetectionMiddleware._check_for_patterns
+    try:
+        from src.app.middleware.attack_detection import AttackDetectionMiddleware
+    except ImportError:
+        AttackDetectionMiddleware = None  # type: ignore[assignment,misc]
 
-    @functools.wraps(original_scan)
-    def metered_scan(self: AttackDetectionMiddleware, *a: Any, **kw: Any) -> Any:
-        with METER.charge("header_scan"):
-            return original_scan(self, *a, **kw)
+    if AttackDetectionMiddleware is not None:
+        original_scan = AttackDetectionMiddleware._check_for_patterns
 
-    AttackDetectionMiddleware._check_for_patterns = metered_scan  # type: ignore[method-assign]
-    installed.append("header_scan")
+        @functools.wraps(original_scan)
+        def metered_scan(self: Any, *a: Any, **kw: Any) -> Any:
+            with METER.charge("header_scan"):
+                return original_scan(self, *a, **kw)
+
+        AttackDetectionMiddleware._check_for_patterns = metered_scan  # type: ignore[method-assign]
+        installed.append("header_scan")
 
     original_trace_span = tracing.trace_span
 
@@ -566,8 +571,11 @@ async def occupancy_run(request_count: int, concurrency: int, tenant: str = PROB
 async def _occupancy_run_within_lifespan(
     request_count: int, concurrency: int, tenant: str = PROBE_TENANT
 ) -> dict[str, Any]:
-    from src.app.core.monitoring import LoopLagSampler, assert_validated_on_production_loop
-    from src.app.core.monitoring.loop_lag import MINIMUM_RATE_HZ
+    from src.app.core.monitoring.loop_lag import (
+        MINIMUM_RATE_HZ,
+        LoopLagSampler,
+        assert_validated_on_production_loop,
+    )
 
     # Imported here, not at module scope, on purpose. src.app.core.monitoring's
     # __init__ pulls in the config package, so a module-level import builds the

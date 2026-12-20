@@ -27,13 +27,13 @@ DEFAULT_ALERT_THRESHOLD_PCT = 80.0
 
 
 def update_dlq_size(size: int, max_size: int | None = None) -> None:
-    """Delegate metric updates through the monitoring module for patchability."""
-    from src.app.core import monitoring
+    """Delegate metric updates through canonical observability.metrics for patchability."""
+    from src.app.core.observability import metrics as obs_metrics
 
     if max_size is None:
-        monitoring.update_dlq_size(size)
+        obs_metrics.update_dlq_size(size)
     else:
-        monitoring.update_dlq_size(size, max_size)
+        obs_metrics.update_dlq_size(size, max_size)
 
 
 class DeadLetterQueue:

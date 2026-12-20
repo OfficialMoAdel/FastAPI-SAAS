@@ -450,7 +450,7 @@ async def _commandstats_total(client: Any) -> int:
     Awaited: on an async client ``info`` returns a coroutine, and reading it as a
     dict is how this probe produced an ``AttributeError`` on its first run.
     """
-    return commandstats_total(await client.info("commandstats"))
+    return int(commandstats_total(await client.info("commandstats")))
 
 
 async def _main(args: argparse.Namespace) -> int:

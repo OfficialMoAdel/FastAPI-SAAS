@@ -221,6 +221,23 @@ async def _start_pool_metrics() -> None:
     _init_pool_metrics()
 
 
+async def _start_observability(app: FastAPI) -> None:
+    """Bootstrap opt-in OpenTelemetry SDK & auto-instrumentors (P4.3.1)."""
+    from src.app.core.db.database import get_async_engine
+    from src.app.core.observability import setup_opentelemetry
+
+    try:
+        setup_opentelemetry(settings, app=app, sqlalchemy_engine=get_async_engine())
+    except (ImportError, RuntimeError, OSError, ValueError, TypeError) as exc:
+        logger.warning("observability_setup_failed", error=str(exc))
+
+
+async def _stop_observability() -> None:
+    from src.app.core.observability import shutdown_opentelemetry
+
+    shutdown_opentelemetry()
+
+
 async def _start_event_bus_and_queue(redis_client: Any) -> None:
     _init_event_bus_and_queue(redis_client)
 
@@ -429,6 +446,7 @@ __all__ = [
     "_start_event_bus_and_queue",
     "_start_jwt_lookup_gate",
     "_start_mfa_fernet_warm",
+    "_start_observability",
     "_start_permission_catalog_reconcile",
     "_start_permission_graph_gate",
     "_start_pool_metrics",
@@ -439,6 +457,7 @@ __all__ = [
     "_start_security_budget_gate",
     "_start_tenant_model_gate",
     "_start_users_security_lookups",
+    "_stop_observability",
     "_stop_redis_cache_pool",
     "_stop_redis_queue_pool",
     "_teardown_logging",

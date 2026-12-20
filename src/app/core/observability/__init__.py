@@ -1,12 +1,10 @@
-"""
-Observability module for logging, tracing, and metrics.
+"""Canonical observability package — OpenTelemetry tracing, Prometheus metrics, log sanitization (P4.3)."""
 
-This module provides:
-- LogSanitizer: Removes sensitive data from log messages
-- SanitizingProcessor: structlog processor for automatic sanitization
-- SecureFormatter: stdlib logging formatter with sanitization
-"""
-
+from src.app.core.observability.instrumentation import (
+    ObservabilityReport,
+    setup_opentelemetry,
+    shutdown_opentelemetry,
+)
 from src.app.core.observability.log_sanitizer import (
     LogSanitizer,
     SanitizingProcessor,
@@ -16,13 +14,59 @@ from src.app.core.observability.log_sanitizer import (
     sanitize_log_data,
     sanitize_sensitive_data,
 )
+from src.app.core.observability.metrics import (
+    ApplicationMetrics,
+    HistogramBuckets,
+    R1UnifiedMetrics,
+    get_metrics,
+    get_r1_metrics,
+    record_circuit_breaker_transition,
+    record_event_idempotency,
+    record_fail_open,
+    record_passkey_query,
+    record_rbac_cache_hit,
+    record_rbac_cache_miss,
+    record_session_eviction,
+    record_tenant_l1_publish_failed,
+    record_xfetch_latency,
+    reset_metrics,
+    reset_r1_metrics,
+    update_circuit_breaker_state,
+    update_db_pool_gauges,
+    update_dlq_size,
+)
+from src.app.core.observability.tracing import trace_span, tracer
 
 __all__ = [
+    "ApplicationMetrics",
+    "HistogramBuckets",
     "LogSanitizer",
+    "ObservabilityReport",
+    "R1UnifiedMetrics",
     "SanitizingProcessor",
     "SecureFormatter",
-    "sanitize_log_data",
-    "sanitize_dict",
-    "sanitize_sensitive_data",
     "get_log_sanitizer",
+    "get_metrics",
+    "get_r1_metrics",
+    "record_circuit_breaker_transition",
+    "record_event_idempotency",
+    "record_fail_open",
+    "record_passkey_query",
+    "record_rbac_cache_hit",
+    "record_rbac_cache_miss",
+    "record_session_eviction",
+    "record_tenant_l1_publish_failed",
+    "record_xfetch_latency",
+    "reset_metrics",
+    "reset_r1_metrics",
+    "sanitize_dict",
+    "sanitize_log_data",
+    "sanitize_sensitive_data",
+    "setup_opentelemetry",
+    "shutdown_opentelemetry",
+    "trace_span",
+    "tracer",
+    "update_circuit_breaker_state",
+    "update_db_pool_gauges",
+    "update_dlq_size",
 ]

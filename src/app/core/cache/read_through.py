@@ -247,7 +247,7 @@ def _record(started: float, *, is_hit: bool) -> None:
     effective or entirely idle.
     """
     try:
-        from src.app.core.monitoring.r1_unified_metrics import record_xfetch_latency
+        from src.app.core.observability.metrics import record_xfetch_latency
 
         record_xfetch_latency(time.perf_counter() - started, is_hit=is_hit)
     except Exception as e:  # noqa: BLE001 - metrics must never break a cache read

@@ -251,7 +251,7 @@ async def test_monitoring_metrics_recorded(mock_db, override_settings):
         mock_enc.return_value = mock_encryption
 
         with override_settings(PASSKEY_USE_COLUMN_SELECT=True):
-            with patch("src.app.core.monitoring.r1_unified_metrics.record_passkey_query") as mock_record:
+            with patch("src.app.core.observability.metrics.record_passkey_query") as mock_record:
                 await service._get_existing_credentials(mock_db, user_id=1)
 
                 # Verify monitoring was called

@@ -146,7 +146,7 @@ async def consume(
 
     gcra = get_gcra_rate_limiter()
     if gcra is None:
-        from src.app.core.monitoring.r1_unified_metrics import record_fail_open
+        from src.app.core.observability.metrics import record_fail_open
 
         record_fail_open("rate_limit:gcra_uninitialized")
         logger.error("gcra_limiter_uninitialized", key=key)
@@ -157,7 +157,7 @@ async def consume(
         retry_after = int(math.ceil(result.retry_after)) if result.is_limited else 0
         return result.is_limited, result.remaining, retry_after, False
     except Exception as exc:
-        from src.app.core.monitoring.r1_unified_metrics import record_fail_open
+        from src.app.core.observability.metrics import record_fail_open
 
         record_fail_open("rate_limit:gcra_degraded")
         logger.error("gcra_check_failed", key=key, error=str(exc))

@@ -43,7 +43,7 @@ from arq.utils import timestamp_ms
 from src.app.core.config import settings
 from src.app.core.json_utils import json_dumps, json_loads
 from src.app.core.logger import get_logger
-from src.app.core.monitoring.r1_unified_metrics import record_event_idempotency
+from src.app.core.observability.metrics import record_event_idempotency
 from src.app.core.observability.tracing import trace_span
 from src.app.core.utils.circuit_breaker import arq_circuit
 from src.app.core.utils.lua_manager import get_lua_manager

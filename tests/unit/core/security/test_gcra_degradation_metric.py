@@ -27,7 +27,7 @@ class TestGcraDegradationIsCounted:
 
         with (
             patch("src.app.core.utils.gcra_rate_limit.get_gcra_rate_limiter", return_value=gcra),
-            patch("src.app.core.monitoring.r1_unified_metrics.record_fail_open") as mock_record,
+            patch("src.app.core.observability.metrics.record_fail_open") as mock_record,
         ):
             is_limited, remaining, retry_after, degraded = await rate_policy.consume(
                 "rate_limit:user:42:budget:auth", 5, 60
@@ -43,7 +43,7 @@ class TestGcraDegradationIsCounted:
 
         with (
             patch("src.app.core.utils.gcra_rate_limit.get_gcra_rate_limiter", return_value=gcra),
-            patch("src.app.core.monitoring.r1_unified_metrics.record_fail_open"),
+            patch("src.app.core.observability.metrics.record_fail_open"),
         ):
             _, _, _, degraded = await rate_policy.consume("k", 5, 60)
 
@@ -61,7 +61,7 @@ class TestGcraDegradationIsCounted:
 
         with (
             patch("src.app.core.utils.gcra_rate_limit.get_gcra_rate_limiter", return_value=gcra),
-            patch("src.app.core.monitoring.r1_unified_metrics.record_fail_open") as mock_record,
+            patch("src.app.core.observability.metrics.record_fail_open") as mock_record,
         ):
             _, _, _, degraded = await rate_policy.consume("k", 5, 60)
 
@@ -73,7 +73,7 @@ class TestGcraDegradationIsCounted:
         """GCRA uninitialised IS a degradation and respects fail_closed."""
         with (
             patch("src.app.core.utils.gcra_rate_limit.get_gcra_rate_limiter", return_value=None),
-            patch("src.app.core.monitoring.r1_unified_metrics.record_fail_open") as mock_record,
+            patch("src.app.core.observability.metrics.record_fail_open") as mock_record,
         ):
             is_limited, remaining, _, degraded = await rate_policy.consume("k", 5, 60, fail_closed=True)
 

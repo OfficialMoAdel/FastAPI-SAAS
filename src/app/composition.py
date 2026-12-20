@@ -226,6 +226,7 @@ async def lifespan_with_admin(app: FastAPI) -> AsyncGenerator[None]:
         redis_client = get_redis()
         admin_phases = [
             StartupPhase("pool_metrics", _lc._start_pool_metrics, None),
+            StartupPhase("observability", partial(_lc._start_observability, app), _lc._stop_observability),
             StartupPhase("event_bus_queue", partial(_lc._start_event_bus_and_queue, redis_client), None),
             StartupPhase("rate_limiting_security", partial(_lc._init_rate_limiting_and_security, redis_client), None),
             StartupPhase("runtime_config", _lc._load_security_runtime_config, None),

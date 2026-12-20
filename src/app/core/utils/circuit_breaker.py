@@ -111,7 +111,7 @@ class CircuitBreaker:
         if self._state is CircuitState.CLOSED and self._failure_count == 0 and not self._probe_in_progress:
             return
         from src.app.core.config import settings
-        from src.app.core.monitoring.r1_unified_metrics import record_circuit_breaker_transition
+        from src.app.core.observability.metrics import record_circuit_breaker_transition
 
         async with self._get_lock():
             # Capture ownership before the release invalidates the lease.
@@ -154,7 +154,7 @@ class CircuitBreaker:
         ``_last_failure_time`` would make the HALF_OPEN arm unreachable.
         """
         from src.app.core.config import settings
-        from src.app.core.monitoring.r1_unified_metrics import record_circuit_breaker_transition
+        from src.app.core.observability.metrics import record_circuit_breaker_transition
 
         async with self._get_lock():
             # Capture ownership before the release invalidates the lease.

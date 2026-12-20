@@ -146,7 +146,7 @@ async def publish_tenant_l1_invalidation(slug: str | None) -> None:
         await redis_client.publish(_L1_INVALIDATION_CHANNEL, slug or "*")
     except Exception as e:  # noqa: BLE001 - invalidation must never break requests
         logger.warning("tenant_l1_invalidation_publish_failed", error=str(e))
-        from src.app.core.monitoring.r1_unified_metrics import record_tenant_l1_publish_failed
+        from src.app.core.observability.metrics import record_tenant_l1_publish_failed
 
         record_tenant_l1_publish_failed()
 
