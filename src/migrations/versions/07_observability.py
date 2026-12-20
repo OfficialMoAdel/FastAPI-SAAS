@@ -280,8 +280,50 @@ def upgrade() -> None:
         postgresql_ops={"created_at": "DESC"},
     )
 
+    # ===== OUTBOX_EVENTS (P4.4.2: PostgreSQL Transactional Outbox) =====
+    op.create_table(
+        "outbox_events",
+        sa.Column("id", sa.UUID(), nullable=False, server_default=sa.text("gen_random_uuid()")),
+        sa.Column("tenant_id", sa.UUID(), nullable=False),
+        sa.Column("event_name", sa.String(length=128), nullable=False),
+        sa.Column("payload", postgresql.JSONB(astext_type=sa.Text()), nullable=False, server_default=sa.text("'{}'")),
+        sa.Column("priority", sa.String(length=16), nullable=False, server_default=sa.text("'normal'")),
+        sa.Column("idempotency_key", sa.String(length=128), nullable=True),
+        sa.Column("status", sa.String(length=24), nullable=False, server_default=sa.text("'pending'")),
+        sa.Column("attempts", sa.Integer(), nullable=False, server_default=sa.text("0")),
+        sa.Column("max_attempts", sa.Integer(), nullable=False, server_default=sa.text("5")),
+        sa.Column("next_attempt_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.Column("published_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("last_error", sa.Text(), nullable=True),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_outbox_events")),
+        sa.ForeignKeyConstraint(
+            ["tenant_id"], ["tenants.id"], name=op.f("fk_outbox_events_tenant_id"), ondelete="CASCADE"
+        ),
+        sa.CheckConstraint(
+            "status IN ('pending', 'published', 'dead_lettered')",
+            name=op.f("ck_outbox_events_status_valid"),
+        ),
+    )
+    op.create_index("ix_outbox_events_tenant_id", "outbox_events", ["tenant_id"])
+    op.create_index(
+        "idx_outbox_events_pending_due",
+        "outbox_events",
+        ["next_attempt_at", "created_at"],
+        postgresql_where=sa.text("status = 'pending'"),
+    )
+    op.create_index(
+        "uq_outbox_events_idempotency_key",
+        "outbox_events",
+        ["idempotency_key"],
+        unique=True,
+        postgresql_where=sa.text("idempotency_key IS NOT NULL"),
+    )
+    op.create_index("idx_outbox_events_tenant_created", "outbox_events", ["tenant_id", "created_at"])
+
 
 def downgrade() -> None:
+    op.drop_table("outbox_events")
     op.drop_table("webhook_deliveries")
     op.drop_table("webhook_endpoints")
     op.drop_table("email_template_overrides")

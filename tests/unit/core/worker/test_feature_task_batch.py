@@ -79,6 +79,7 @@ def test_the_worker_registry_is_unchanged_in_size_and_names():
             "cleanup_expired_tokens_task",
             "cleanup_leaked_webhook_lock",
             "deliver_webhook_task",
+            "drain_outbox_events_task",
             "flush_audit_logs_task",
             "migrate_sessions_task",
             "process_event_handler",
@@ -87,7 +88,7 @@ def test_the_worker_registry_is_unchanged_in_size_and_names():
             "send_email_task",
         ]
     )
-    assert len(WorkerSettings.cron_jobs) == 4
+    assert len(WorkerSettings.cron_jobs) == 5
 
 
 def test_reset_is_blocked_in_production(monkeypatch):

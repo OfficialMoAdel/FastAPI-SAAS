@@ -54,5 +54,12 @@ logger = get_logger(__name__)
 # enqueue paths resolve them identically to the original monolith globals.
 
 from .bus import EventBus, event_bus, reset_event_bus  # noqa: E402,F401
+from .outbox import (  # noqa: E402,F401
+    OutboxDrainResult,
+    OutboxEvent,
+    OutboxStatus,
+    drain_outbox_batch,
+    enqueue_outbox_event,
+)
 from .priority import EventPriority  # noqa: E402,F401
 from .worker import process_event_handler  # noqa: E402,F401

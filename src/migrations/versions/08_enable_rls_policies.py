@@ -40,6 +40,7 @@ TENANT_TABLES = [
     "webhook_deliveries",
     "notifications",
     "email_template_overrides",
+    "outbox_events",
     "ai_chat_sessions",
     "ai_chat_messages",
     "ai_settings",
@@ -199,14 +200,6 @@ def upgrade() -> None:
     # 6. Create indexes for RLS performance
     # Changed to standard index creation to allow running inside transaction block.
     # CONCURRENTLY is removed as it's not supported in transactions.
-    op.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_post_tenant_active
-        ON post(tenant_id, created_at DESC)
-        WHERE is_deleted = false
-        """
-    )
-
     # NOTE: no idx_audit_logs_tenant_recent here — audit_logs' hot list is
     # served by idx_audit_logs_tenant_created_id (tenant_id, created_at DESC,
     # id DESC) created in 07_observability; a separate 2-column index would

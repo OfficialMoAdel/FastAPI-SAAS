@@ -117,6 +117,27 @@ async def flush_audit_logs_task(ctx: dict) -> str:
 
 
 # -------- base functions --------
+@monitor_job("drain_outbox_events_task")
+async def drain_outbox_events_task(ctx: dict) -> str:
+    """Periodic ARQ relay draining PostgreSQL transactional outbox rows (P4.4.2)."""
+    from src.app.core.events.outbox import drain_outbox_batch
+
+    async with job_bypass_context("Draining transactional outbox") as db:
+        result = await drain_outbox_batch(db)
+    if result.claimed > 0:
+        logger.info(
+            "outbox_batch_drained",
+            claimed=result.claimed,
+            published=result.published,
+            retried=result.retried,
+            dead_lettered=result.dead_lettered,
+        )
+    return (
+        f"Drained outbox: claimed={result.claimed}, published={result.published}, "
+        f"retried={result.retried}, dead_lettered={result.dead_lettered}"
+    )
+
+
 @monitor_job("cleanup_expired_tokens_task")
 async def cleanup_expired_tokens_task(ctx: dict) -> str:
     """Periodic task to remove expired tokens from Redis blacklist ZSET.

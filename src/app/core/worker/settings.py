@@ -37,6 +37,7 @@ from src.app.core.worker.functions import (
     cleanup_expired_tokens_task,
     cleanup_leaked_webhook_lock,
     deliver_webhook_task,
+    drain_outbox_events_task,
     flush_audit_logs_task,
     migrate_sessions_task,
     shutdown,
@@ -56,6 +57,7 @@ from src.app.worker import *  # noqa: F401,F403 -- worker composition root (A-M3
 # registered batch instead; see src/app/worker.py and core/worker/registry.py.
 CORE_TASKS: tuple[Any, ...] = (
     deliver_webhook_task,
+    drain_outbox_events_task,
     migrate_sessions_task,
     flush_audit_logs_task,
     process_event_handler,  # FIXED: Was missing - handles async event bus events
@@ -132,6 +134,8 @@ class WorkerSettings:
         # A failed DB insert re-pushes the batch to the head of the list, so an
         # overlapping or failed flush loses no audit records.
         cron(flush_audit_logs_task, second={0, 30}, run_at_startup=True, timeout=60),
+        # P4.4.2: Drain PostgreSQL transactional outbox every 10s for durable event delivery
+        cron(drain_outbox_events_task, second={0, 10, 20, 30, 40, 50}, run_at_startup=True, timeout=60),
         # Cleanup expired tokens from blacklist ZSET every hour
         cron(cleanup_expired_tokens_task, minute=0, timeout=30),
         # The feature batch carries its own schedules, so no feature task is

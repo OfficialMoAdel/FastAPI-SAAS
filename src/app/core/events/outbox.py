@@ -1,0 +1,289 @@
+"""PostgreSQL Transactional Outbox for business-critical events (P4.4.2).
+
+Guarantees ACID atomicity between business-state mutations and event dispatch:
+callers call :func:`enqueue_outbox_event` on the SAME ``AsyncSession`` as their
+domain writes (without committing). If the business transaction rolls back, the
+outbox row rolls back with it; if it commits, the periodic ARQ relay
+(:func:`drain_outbox_batch` via ``drain_outbox_events_task``) delivers the event
+even if Redis was unreachable at commit time.
+"""
+
+from __future__ import annotations
+
+import uuid as uuid_pkg
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import Any
+from uuid import UUID
+
+from redis.exceptions import RedisError
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, select, text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Mapped, mapped_column
+from uuid6 import uuid7
+
+from src.app.core.db.database import Base
+from src.app.core.events.priority import EventPriority
+from src.app.core.logger import get_logger
+from src.app.core.tenancy.context import get_current_tenant
+from src.app.shared.exceptions import AppException
+
+logger = get_logger(__name__)
+
+# Sentinel tenant UUID for system-level events (matches 01_foundation.py seed row).
+SYSTEM_TENANT_UUID = UUID("00000000-0000-0000-0000-000000000000")
+
+OUTBOX_DEFAULT_MAX_ATTEMPTS = 5
+OUTBOX_DEFAULT_BATCH_SIZE = 100
+OUTBOX_BASE_RETRY_DELAY_SECONDS = 30
+OUTBOX_MAX_RETRY_DELAY_SECONDS = 3600
+
+
+class OutboxStatus(StrEnum):
+    """Lifecycle states of a transactional outbox row."""
+
+    PENDING = "pending"
+    PUBLISHED = "published"
+    DEAD_LETTERED = "dead_lettered"
+
+
+class OutboxEvent(Base, kw_only=True):
+    """ACID transactional outbox row drained by the ARQ relay worker."""
+
+    __tablename__ = "outbox_events"
+
+    id: Mapped[uuid_pkg.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        insert_default=uuid7,
+        server_default=text("gen_random_uuid()"),
+        init=False,
+    )
+    tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    event_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default_factory=dict)
+    priority: Mapped[str] = mapped_column(String(16), nullable=False, default=EventPriority.NORMAL.value)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default=OutboxStatus.PENDING.value)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=OUTBOX_DEFAULT_MAX_ATTEMPTS)
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default_factory=lambda: datetime.now(UTC),
+    )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default_factory=lambda: datetime.now(UTC),
+        init=False,
+    )
+
+    __table_args__ = (
+        Index(
+            "idx_outbox_events_pending_due",
+            "next_attempt_at",
+            "created_at",
+            postgresql_where=text("status = 'pending'"),
+        ),
+        Index(
+            "uq_outbox_events_idempotency_key",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+        Index("idx_outbox_events_tenant_created", "tenant_id", "created_at"),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class OutboxDrainResult:
+    """Summary counters for one outbox relay batch."""
+
+    claimed: int = 0
+    published: int = 0
+    retried: int = 0
+    dead_lettered: int = 0
+
+
+def _resolve_outbox_tenant_id(tenant_id: UUID | str | None) -> UUID:
+    if isinstance(tenant_id, UUID):
+        return tenant_id
+    if isinstance(tenant_id, str) and tenant_id.strip():
+        return UUID(tenant_id)
+    active = get_current_tenant()
+    if active is not None and getattr(active, "id", None) is not None:
+        return UUID(str(active.id))
+    return SYSTEM_TENANT_UUID
+
+
+def _backoff_delay_seconds(attempts: int) -> int:
+    """Bounded exponential backoff in seconds (30s, 60s, 120s, 240s, ... capped at 1h)."""
+    exponent = max(0, attempts - 1)
+    return int(min(OUTBOX_BASE_RETRY_DELAY_SECONDS * (2**exponent), OUTBOX_MAX_RETRY_DELAY_SECONDS))
+
+
+async def enqueue_outbox_event(
+    db: AsyncSession,
+    *,
+    event_name: str,
+    payload: dict[str, Any],
+    tenant_id: UUID | str | None = None,
+    priority: EventPriority | str = EventPriority.NORMAL,
+    idempotency_key: str | None = None,
+    max_attempts: int = OUTBOX_DEFAULT_MAX_ATTEMPTS,
+) -> OutboxEvent:
+    """Stage an ``OutboxEvent`` inside the caller's open transaction (does NOT commit).
+
+    If ``idempotency_key`` already exists in ``outbox_events``, returns the
+    existing row without inserting a duplicate.
+    """
+    if idempotency_key:
+        existing = (
+            await db.execute(select(OutboxEvent).where(OutboxEvent.idempotency_key == idempotency_key))
+        ).scalar_one_or_none()
+        if existing is not None:
+            return existing
+
+    resolved_tenant = _resolve_outbox_tenant_id(tenant_id)
+    priority_val = priority.value if isinstance(priority, EventPriority) else str(priority)
+    row = OutboxEvent(
+        tenant_id=resolved_tenant,
+        event_name=event_name,
+        payload=dict(payload),
+        priority=priority_val,
+        idempotency_key=idempotency_key,
+        max_attempts=max(1, max_attempts),
+    )
+    db.add(row)
+    return row
+
+
+OutboxPublisher = Callable[[str, dict[str, Any], EventPriority], Awaitable[None]]
+
+
+async def _default_publish(event_name: str, payload: dict[str, Any], priority: EventPriority) -> None:
+    from src.app.core.events import event_bus
+
+    await event_bus.publish(event_name, payload, priority=priority)
+
+
+async def drain_outbox_batch(
+    db: AsyncSession,
+    *,
+    batch_size: int = OUTBOX_DEFAULT_BATCH_SIZE,
+    publisher: OutboxPublisher | None = None,
+    now: datetime | None = None,
+) -> OutboxDrainResult:
+    """Claim due ``pending`` outbox rows with ``FOR UPDATE SKIP LOCKED`` and relay them.
+
+    Intended to run inside an audited RLS bypass context (ARQ relay cron).
+    Commits once per batch after updating row statuses and retry schedules.
+    """
+    current_time = now or datetime.now(UTC)
+    publish_fn = publisher or _default_publish
+
+    stmt = (
+        select(OutboxEvent)
+        .where(
+            OutboxEvent.status == OutboxStatus.PENDING.value,
+            OutboxEvent.next_attempt_at <= current_time,
+        )
+        .order_by(OutboxEvent.next_attempt_at.asc(), OutboxEvent.created_at.asc())
+        .limit(batch_size)
+        .with_for_update(skip_locked=True)
+    )
+    rows = list((await db.execute(stmt)).scalars().all())
+    if not rows:
+        return OutboxDrainResult()
+
+    published = 0
+    retried = 0
+    dead_lettered = 0
+
+    for row in rows:
+        row.attempts += 1
+        try:
+            priority_enum = EventPriority(row.priority)
+        except ValueError:
+            priority_enum = EventPriority.NORMAL
+
+        envelope_payload = dict(row.payload or {})
+        envelope_payload.setdefault("_outbox_id", str(row.id))
+        if row.tenant_id != SYSTEM_TENANT_UUID:
+            envelope_payload.setdefault("tenant_id", str(row.tenant_id))
+
+        try:
+            await publish_fn(row.event_name, envelope_payload, priority_enum)
+            row.status = OutboxStatus.PUBLISHED.value
+            row.published_at = current_time
+            row.last_error = None
+            published += 1
+        except (
+            RedisError,
+            SQLAlchemyError,
+            AppException,
+            RuntimeError,
+            OSError,
+            TimeoutError,
+            ValueError,
+            TypeError,
+        ) as exc:
+            row.last_error = str(exc)[:1000]
+            if row.attempts >= row.max_attempts:
+                row.status = OutboxStatus.DEAD_LETTERED.value
+                dead_lettered += 1
+                logger.error(
+                    "outbox_event_dead_lettered",
+                    outbox_id=str(row.id),
+                    event_name=row.event_name,
+                    attempts=row.attempts,
+                    error=row.last_error,
+                )
+            else:
+                delay = _backoff_delay_seconds(row.attempts)
+                row.next_attempt_at = current_time + timedelta(seconds=delay)
+                retried += 1
+                logger.warning(
+                    "outbox_event_retry_scheduled",
+                    outbox_id=str(row.id),
+                    event_name=row.event_name,
+                    attempts=row.attempts,
+                    retry_in_seconds=delay,
+                    error=row.last_error,
+                )
+
+    await db.commit()
+    return OutboxDrainResult(
+        claimed=len(rows),
+        published=published,
+        retried=retried,
+        dead_lettered=dead_lettered,
+    )
+
+
+__all__ = [
+    "OUTBOX_BASE_RETRY_DELAY_SECONDS",
+    "OUTBOX_DEFAULT_BATCH_SIZE",
+    "OUTBOX_DEFAULT_MAX_ATTEMPTS",
+    "OUTBOX_MAX_RETRY_DELAY_SECONDS",
+    "OutboxDrainResult",
+    "OutboxEvent",
+    "OutboxPublisher",
+    "OutboxStatus",
+    "SYSTEM_TENANT_UUID",
+    "drain_outbox_batch",
+    "enqueue_outbox_event",
+]
