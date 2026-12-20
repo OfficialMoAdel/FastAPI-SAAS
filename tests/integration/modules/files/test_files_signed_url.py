@@ -31,7 +31,7 @@ class TestSignedURLGeneration:
         # 401 = auth required, 422 = validation error
         assert response.status_code in [
             status.HTTP_401_UNAUTHORIZED,
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
         ]
 
     def test_get_signed_url_custom_expiry(self, client):
@@ -63,7 +63,7 @@ class TestSignedURLGeneration:
             status.HTTP_401_UNAUTHORIZED,
             status.HTTP_404_NOT_FOUND,
             status.HTTP_400_BAD_REQUEST,
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
         ]
 
 

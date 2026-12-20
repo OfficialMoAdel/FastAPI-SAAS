@@ -72,7 +72,7 @@ class TestSSOSettingsCreateContract:
             json={"provider": "google"},  # Missing client_id and client_secret
         )
 
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
     async def test_create_returns_201_on_success(
         self, async_client: AsyncClient, superuser_token_headers: dict, db_session

@@ -143,7 +143,7 @@ class TestTenantAPIValidation:
         )
 
         # Either 401 (auth required) or 422 (validation) is acceptable
-        assert response.status_code in [status.HTTP_401_UNAUTHORIZED, status.HTTP_422_UNPROCESSABLE_ENTITY]
+        assert response.status_code in [status.HTTP_401_UNAUTHORIZED, status.HTTP_422_UNPROCESSABLE_CONTENT]
 
     async def test_create_tenant_reserved_slug(self, async_client: AsyncClient) -> None:
         """Test that reserved slugs are rejected."""
@@ -153,7 +153,7 @@ class TestTenantAPIValidation:
         )
 
         # Either 401 (auth required) or 422 (validation) is acceptable
-        assert response.status_code in [status.HTTP_401_UNAUTHORIZED, status.HTTP_422_UNPROCESSABLE_ENTITY]
+        assert response.status_code in [status.HTTP_401_UNAUTHORIZED, status.HTTP_422_UNPROCESSABLE_CONTENT]
 
     async def test_create_tenant_slug_too_short(self, async_client: AsyncClient) -> None:
         """Test that slug under 3 characters is rejected."""
@@ -162,7 +162,7 @@ class TestTenantAPIValidation:
             json={"name": "Test", "slug": "ab"},
         )
 
-        assert response.status_code in [status.HTTP_401_UNAUTHORIZED, status.HTTP_422_UNPROCESSABLE_ENTITY]
+        assert response.status_code in [status.HTTP_401_UNAUTHORIZED, status.HTTP_422_UNPROCESSABLE_CONTENT]
 
 
 @pytest.mark.asyncio

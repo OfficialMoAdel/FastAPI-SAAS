@@ -160,7 +160,7 @@ class TestAppleProvider:
             "aud": "com.example.app",
             "exp": int((datetime.now(UTC) + timedelta(hours=1)).timestamp()),
         }
-        mock_id_token = jwt.encode(id_token_payload, "secret", algorithm="HS256")
+        mock_id_token = jwt.encode(id_token_payload, "apple-test-secret-key-32-bytes-long", algorithm="HS256")
 
         mock_response = {
             "access_token": "test-access-token",
@@ -202,7 +202,7 @@ class TestAppleProvider:
             "aud": "com.example.app",
             "exp": int((datetime.now(UTC) + timedelta(hours=1)).timestamp()),
         }
-        mock_id_token = jwt.encode(id_token_payload, "secret", algorithm="HS256")
+        mock_id_token = jwt.encode(id_token_payload, "apple-test-secret-key-32-bytes-long", algorithm="HS256")
 
         with patch.object(provider, "_verify_id_token", return_value=id_token_payload):
             user_info = await provider.get_user_info(mock_id_token)
@@ -235,7 +235,7 @@ class TestAppleProvider:
             "aud": "com.example.app",
             "exp": int((datetime.now(UTC) + timedelta(hours=1)).timestamp()),
         }
-        mock_id_token = jwt.encode(id_token_payload, "secret", algorithm="HS256")
+        mock_id_token = jwt.encode(id_token_payload, "apple-test-secret-key-32-bytes-long", algorithm="HS256")
 
         with patch.object(provider, "_verify_id_token", return_value=id_token_payload):
             user_info = await provider.get_user_info(mock_id_token)
@@ -266,7 +266,7 @@ class TestAppleProvider:
             "aud": "com.example.app",
             "exp": int((datetime.now(UTC) + timedelta(hours=1)).timestamp()),
         }
-        mock_id_token = jwt.encode(id_token_payload, "secret", algorithm="HS256")
+        mock_id_token = jwt.encode(id_token_payload, "apple-test-secret-key-32-bytes-long", algorithm="HS256")
 
         # Apple sends name in POST body on first auth only
         user_data = {"name": {"firstName": "John", "lastName": "Doe"}}

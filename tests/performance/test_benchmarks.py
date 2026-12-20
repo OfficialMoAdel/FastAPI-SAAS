@@ -546,7 +546,7 @@ def test_bench_users_me_simulation(benchmark: BenchmarkFixture) -> None:
         is_active: bool
         tenant_id: int
 
-    secret = "test-secret"
+    secret = "test-secret-key-for-benchmarking-32b"
     payload = _get_token_payload()
     token = jwt.encode(payload, secret, algorithm="HS256")
     cached_user = orjson.dumps(SAMPLE_USER)
@@ -589,7 +589,7 @@ def test_bench_auth_refresh_simulation(benchmark: BenchmarkFixture) -> None:
     """
     import jwt
 
-    secret = "test-secret"
+    secret = "test-secret-key-for-benchmarking-32b"
     base_payload = _get_token_payload()
     refresh_payload = {**base_payload, "type": "refresh"}
     refresh_token = jwt.encode(refresh_payload, secret, algorithm="HS256")

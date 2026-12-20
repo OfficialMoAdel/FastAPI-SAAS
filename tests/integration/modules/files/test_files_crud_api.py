@@ -61,7 +61,7 @@ class TestFileInfoOperations:
         """GET /files/{id}/info returns 422 for invalid ID."""
         headers = {**TENANT_HEADERS, **superuser_token_headers}
         response = client.get("/api/v1/files/not-an-int/info", headers=headers)
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 class TestFileUpdateOperations:
@@ -79,7 +79,7 @@ class TestFileUpdateOperations:
         payload = {"description": "Test"}
         headers = {**TENANT_HEADERS, **superuser_token_headers}
         response = client.patch("/api/v1/files/invalid", json=payload, headers=headers)
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 class TestFileDeleteOperations:
@@ -95,7 +95,7 @@ class TestFileDeleteOperations:
         """DELETE /files/{id} returns 422 for invalid ID format."""
         headers = {**TENANT_HEADERS, **superuser_token_headers}
         response = client.delete("/api/v1/files/invalid", headers=headers)
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 class TestTenantIsolation:

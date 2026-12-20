@@ -87,7 +87,7 @@ class TestSSOAuthorizeEndpoint:
             "/api/v1/account/sso/unknown_provider/authorize",
             headers=auth_headers,
         )
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
     def test_authorize_redirect_includes_state(self, client, auth_headers):
         """Verify authorize returns redirect URL with state parameter."""
@@ -125,7 +125,7 @@ class TestSSOCallbackEndpoint:
             headers=auth_headers,
         )
         # FastAPI returns 422 for missing required query parameters
-        assert response.status_code in [status.HTTP_400_BAD_REQUEST, status.HTTP_422_UNPROCESSABLE_ENTITY]
+        assert response.status_code in [status.HTTP_400_BAD_REQUEST, status.HTTP_422_UNPROCESSABLE_CONTENT]
 
     def test_callback_requires_state(self, client, auth_headers):
         """Verify callback requires state parameter."""
@@ -134,7 +134,7 @@ class TestSSOCallbackEndpoint:
             headers=auth_headers,
         )
         # FastAPI returns 422 for missing required query parameters
-        assert response.status_code in [status.HTTP_400_BAD_REQUEST, status.HTTP_422_UNPROCESSABLE_ENTITY]
+        assert response.status_code in [status.HTTP_400_BAD_REQUEST, status.HTTP_422_UNPROCESSABLE_CONTENT]
 
     def test_callback_invalid_state_returns_400(self, client, auth_headers):
         """Verify invalid state returns 400."""
@@ -200,7 +200,7 @@ class TestSSOConnectEndpoint:
             "/api/v1/account/sso/unknown_provider/connect",
             headers=auth_headers,
         )
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
     def test_connect_returns_authorization_url(self, client, auth_headers):
         """Verify connect returns authorization URL in Location header."""
@@ -236,7 +236,7 @@ class TestSSODisconnectEndpoint:
             "/api/v1/account/sso/unknown_provider",
             headers=auth_headers,
         )
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
     def test_disconnect_returns_success_message(self, client, auth_headers):
         """Verify disconnect returns success message."""

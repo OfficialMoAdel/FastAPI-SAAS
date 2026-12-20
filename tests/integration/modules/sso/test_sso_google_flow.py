@@ -176,7 +176,7 @@ class TestGoogleSSOE2EFlow:
                 cookies={"sso_state": "test_state"},
             )
 
-            assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+            assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
     def test_google_oauth_unknown_provider(self, client, mock_user, auth_headers):
         """Test that unknown provider returns 422."""
@@ -196,7 +196,7 @@ class TestGoogleSSOE2EFlow:
                 cookies={"sso_state": "test_state"},
             )
 
-            assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+            assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
     def test_google_oauth_provider_availability(self, client, auth_headers):
         """Test that Google provider is listed in available providers."""

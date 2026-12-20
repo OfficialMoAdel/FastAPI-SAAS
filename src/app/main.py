@@ -10,8 +10,6 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi.responses import ORJSONResponse
-
 from src.app.api import get_router
 from src.app.composition import create_application, lifespan_with_admin
 from src.app.core.config import settings
@@ -21,7 +19,6 @@ app = create_application(
     router=get_router(),
     settings=settings,
     lifespan=lifespan_with_admin,
-    default_response_class=ORJSONResponse,
 )
 
 

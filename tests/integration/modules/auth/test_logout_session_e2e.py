@@ -29,7 +29,7 @@ def _token(sid: str, token_type: str = "access") -> str:
             "type": token_type,
             "exp": int(time.time()) + 3600,
         },
-        "test-signing-key",
+        "test-signing-key-at-least-32-bytes-long",
         algorithm="HS256",
     )
 

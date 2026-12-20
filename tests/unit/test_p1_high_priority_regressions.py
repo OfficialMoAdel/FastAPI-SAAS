@@ -61,7 +61,7 @@ class TestP1HighPriorityRegressions:
              patch("src.app.modules.users.UserDirectory.member", new_callable=AsyncMock) as mock_member:
             mock_member.return_value = MagicMock(tenant_id=uuid.uuid4())
             mock_redis = AsyncMock()
-            mock_redis.get.return_value = b"JBSWY3DPEHPK3PXP"
+            mock_redis.get.return_value = b"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
             mock_get_redis.return_value = mock_redis
 
             # Run-3: step-up password is required on the model; the router

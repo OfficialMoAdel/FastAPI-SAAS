@@ -73,5 +73,5 @@ class TestFileInfoAPI:
         # 401 = auth required, 422 = validation error
         assert response.status_code in [
             status.HTTP_401_UNAUTHORIZED,
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
         ]

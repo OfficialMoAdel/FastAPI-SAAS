@@ -51,16 +51,16 @@ class TestStorageSettingsValidation:
         """POST /storage-settings rejects invalid max_file_size_mb."""
         payload = {"provider": "local", "max_file_size_mb": 10000}  # > 5120 limit
         response = client.post("/api/v1/storage", json=payload, headers=superuser_token_headers)
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
     async def test_create_negative_quota(self, client, superuser_token_headers):
         """POST /storage-settings rejects negative storage quota."""
         payload = {"provider": "local", "storage_quota_bytes": -1}
         response = client.post("/api/v1/storage", json=payload, headers=superuser_token_headers)
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
     async def test_create_invalid_file_types(self, client, superuser_token_headers):
         """POST /storage-settings validates allowed_file_types format."""
         payload = {"provider": "local", "allowed_file_types": "not-a-list"}
         response = client.post("/api/v1/storage", json=payload, headers=superuser_token_headers)
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT

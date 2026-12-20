@@ -44,7 +44,11 @@ def _token_with_jti(jti: str) -> str:
     """A structurally real JWT so extract_jti_unverified reads a real jti."""
     import jwt
 
-    return jwt.encode({"sub": "u", "jti": jti, "type": "refresh"}, "k", algorithm="HS256")
+    return jwt.encode(
+        {"sub": "u", "jti": jti, "type": "refresh"},
+        "refresh-test-secret-key-32-bytes-min",
+        algorithm="HS256",
+    )
 
 
 class TestMarkerLookupFailureIsAlertable:

@@ -60,7 +60,7 @@ class TestAuditExportAPI:
         assert response.status_code in [
             status.HTTP_200_OK,
             status.HTTP_403_FORBIDDEN,
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
         ]
 
     def test_export_json_format(self, client, superuser_token_headers):
@@ -70,7 +70,7 @@ class TestAuditExportAPI:
         assert response.status_code in [
             status.HTTP_200_OK,
             status.HTTP_403_FORBIDDEN,
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
         ]
 
     @pytest.mark.asyncio
@@ -129,4 +129,4 @@ class TestAuditExportAPI:
         """GET /audit-logs/export rejects invalid format."""
         headers = {**TENANT_HEADERS, **superuser_token_headers}
         response = client.get("/api/v1/audit-logs/export?format=xml", headers=headers)
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT

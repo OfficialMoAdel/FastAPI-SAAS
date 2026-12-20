@@ -153,7 +153,10 @@ class TestDecodeJwtToken:
     @pytest.mark.asyncio
     async def test_invalid_signature_returns_none(self, valid_token: str) -> None:
         """Should return None for wrong secret."""
-        with patch("src.app.core.security.jwt_utils._get_parsed_verification_key", return_value="wrong-secret"):
+        with patch(
+            "src.app.core.security.jwt_utils._get_parsed_verification_key",
+            return_value="wrong-secret-key-at-least-32-bytes",
+        ):
             with patch("src.app.core.security.jwt_utils._get_algorithm", return_value="HS256"):
                 payload = await decode_jwt_token(valid_token)
 
@@ -353,7 +356,11 @@ class TestDecodeFailureSentinel:
     @pytest.mark.asyncio
     async def test_invalid_signature_cached(self, test_secret: str) -> None:
         """Second presentation of a bad-signature token skips jwt.decode."""
-        bad_token = jwt.encode({"sub": "x", "aud": JWT_AUDIENCE}, "other-secret", algorithm="HS256")
+        bad_token = jwt.encode(
+            {"sub": "x", "aud": JWT_AUDIENCE},
+            "other-secret-key-at-least-32-bytes",
+            algorithm="HS256",
+        )
         counting_decode, calls = self._counting_decode(jwt.decode)
         with (
             patch("src.app.core.security.jwt_utils._get_parsed_verification_key", return_value=test_secret),

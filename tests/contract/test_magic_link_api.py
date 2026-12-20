@@ -30,7 +30,7 @@ class TestMagicLinkSendEndpoint:
             "/api/v1/auth/magic-link/send",
             json={},
         )
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
     async def test_send_magic_link_validates_email_format(self, async_client):
         """Verify email format is validated."""
@@ -38,7 +38,7 @@ class TestMagicLinkSendEndpoint:
             "/api/v1/auth/magic-link/send",
             json={"email": "not-an-email"},
         )
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
     async def test_send_magic_link_returns_200_on_success(self, async_client):
         """Verify successful request returns 200."""
@@ -104,7 +104,7 @@ class TestMagicLinkVerifyEndpoint:
             "/api/v1/auth/magic-link/verify",
             json={},
         )
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
     async def test_verify_magic_link_returns_auth_tokens(self, async_client):
         """Verify successful verification returns AuthTokenResponse."""

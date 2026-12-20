@@ -64,9 +64,9 @@ class TestWireContractUnchanged:
         from src.app.core.errors import status_to_error_code
 
         old = create_error_response(
-            code=status_to_error_code(status.HTTP_422_UNPROCESSABLE_ENTITY),
+            code=status_to_error_code(status.HTTP_422_UNPROCESSABLE_CONTENT),
             message=message,
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         )
 
         # The NEW rendering path: the domain exception through the central handler.

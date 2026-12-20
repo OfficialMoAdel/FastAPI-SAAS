@@ -7,7 +7,7 @@ from uuid import UUID
 import httpx
 import orjson
 from fastapi import APIRouter, Depends, Form, Query, Request, Response, status
-from fastapi.responses import ORJSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep
@@ -123,7 +123,7 @@ def _access_only_response(
         }
     else:
         body = {key: value for key, value in tokens.items() if key != "refresh_token"}
-    json_response = ORJSONResponse(content=body)
+    json_response = JSONResponse(content=body)
 
     # TokenIssuer owns the refresh-cookie write. This adapter only transports
     # Set-Cookie headers onto the raw response required by the SSO callback.
