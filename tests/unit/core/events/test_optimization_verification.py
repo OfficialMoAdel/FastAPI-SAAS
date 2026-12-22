@@ -182,6 +182,90 @@ class TestEventPipeline:
         assert handler_called, "Handler should have been executed synchronously as fallback"
 
 
+# =============================================================================
+# Phase 3 Advanced Features (consolidated from test_p3_adv_features.py)
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_batch_enqueue_pipeline():
+    """Verify batch enqueue uses single pipeline."""
+    from unittest.mock import MagicMock, patch
+
+    bus = EventBus()
+    mock_queue = MagicMock()
+    mock_pipeline = MagicMock()
+    _acm(mock_pipeline)
+    mock_pipeline.execute = AsyncMock(return_value=[True, True])
+    mock_queue.pipeline.return_value = mock_pipeline
+    mock_queue.enqueue_job = AsyncMock(return_value=True)
+    bus._arq_queue = mock_queue
+
+    with patch.object(settings.r1_unified, "EVENT_BUS_USE_BATCH_ENQUEUE", True):
+        h1 = AsyncMock()
+        h2 = AsyncMock()
+        bus.subscribe("TestEvent")(h1)
+        bus.subscribe("TestEvent")(h2)
+
+        await bus.publish("TestEvent", {"data": 1})
+
+        mock_queue.pipeline.assert_called_once()
+        mock_pipeline.execute.assert_called_once()
+        assert mock_pipeline.psetex.call_count >= 2
+
+
+@pytest.mark.asyncio
+async def test_event_semaphore_concurrency():
+    """Verify max concurrent handlers and semaphore release on exception."""
+    from unittest.mock import MagicMock, patch
+
+    with patch.object(settings.events, "EVENT_BUS_CONCURRENCY", 10):
+        bus = EventBus()
+        assert bus._concurrency_semaphore._value == 10
+
+    bus = EventBus()
+    bus._arq_queue = None
+
+    mock_sem = MagicMock()
+    mock_enter = AsyncMock()
+    mock_exit = AsyncMock()
+    mock_sem.__aenter__ = mock_enter
+    mock_sem.__aexit__ = mock_exit
+    bus._concurrency_semaphore = mock_sem
+
+    handler = AsyncMock(side_effect=ValueError("Boom"))
+    bus.subscribe("TestEvent")(handler)
+
+    try:
+        await bus.publish("TestEvent", {"data": 1})
+        await asyncio.sleep(0.1)
+    except ValueError:
+        pass
+
+    mock_enter.assert_called()
+    mock_exit.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_event_semaphore_no_deadlock():
+    """Verify semaphore releases even if handler fails."""
+    bus = EventBus()
+    bus._concurrency_semaphore = asyncio.Semaphore(1)
+
+    async def failing_handler(event):
+        raise ValueError("Fail")
+
+    bus.subscribe("TestEvent")(failing_handler)
+
+    try:
+        await bus.publish("TestEvent", {"data": 1})
+        await asyncio.sleep(0.1)
+    except ValueError:
+        pass
+
+    assert not bus._concurrency_semaphore.locked()
+
+
 if __name__ == "__main__":
     asyncio.run(test_batch_enqueue())
     asyncio.run(test_concurrency_semaphore())

@@ -88,6 +88,9 @@ ALLOWLIST: dict[str, str] = {
     "tests/test_audit.py": "Consolidated into tests/unit/modules/audit_logs/.",
     "tests/test_audit_decorator.py": "Consolidated into tests/unit/modules/audit_logs/.",
     "tests/test_webhook_delivery.py": "Consolidated into tests/unit/modules/webhooks/.",
+    "tests/unit/test_p2_medium_priority_regressions.py": (
+        "Consolidated into tests/unit/test_priority_regressions.py."
+    ),
     "tests/modules/test_users.py": (
         "There is no tests/modules/ tree; suites live under tests/unit, tests/integration or tests/contract."
     ),

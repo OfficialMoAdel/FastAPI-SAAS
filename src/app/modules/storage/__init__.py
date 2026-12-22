@@ -14,6 +14,7 @@ package imports nothing from here.
 
 from __future__ import annotations
 
+import importlib
 from typing import Any
 
 from src.app.clients.storage.interfaces import StorageProvider, StorageResult
@@ -72,7 +73,7 @@ def __getattr__(name: str) -> Any:
         return AzureBlobStorage
 
     if name in ("router", "files_router", "settings_router", "storage_settings_router"):
-        from src.app.modules.storage import router as r
+        r = importlib.import_module("src.app.modules.storage.router")
 
         return getattr(r, name)
 

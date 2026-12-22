@@ -114,3 +114,24 @@ class TestGuardReachabilityUnchanged:
         page = (_MAX_OFFSET // per_page) + 5
         with pytest.raises(Exception):
             PaginationParams(page=page, per_page=per_page)
+
+
+# =============================================================================
+# R3-02 API Surface Pagination Guard (consolidated from test_api_pagination_guard.py)
+# =============================================================================
+
+
+def test_no_raw_page_query_params_in_routers() -> None:
+    """List endpoints must use shared get_pagination_params rather than raw Query."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[3]
+    offenders: list[str] = []
+    for router in (root / "src/app/modules").rglob("router.py"):
+        text = router.read_text(encoding="utf-8")
+        if re.search(r"\bpage\s*:\s*int\s*=\s*Query\(.*\bge=.*le=", text):
+            offenders.append(str(router.relative_to(root)))
+        if re.search(r"\bper_page\s*:\s*int\s*=\s*Query\(.*le=1000", text):
+            offenders.append(str(router.relative_to(root)) + " (per_page le=1000)")
+    assert not offenders, "Routers must use get_pagination_params, not raw Query:\n" + "\n".join(offenders)

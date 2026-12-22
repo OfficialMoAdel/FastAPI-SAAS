@@ -267,3 +267,55 @@ async def test_restore_rls_context_exception_handling():
         with pytest.raises(Exception, match="DB error"):
             await async_func(mock_conn)
         mock_logger.assert_called_once()
+
+
+# =============================================================================
+# R0-03 / R0-06 Model Relationships & Shared Metadata (from test_model_relationships.py)
+# =============================================================================
+
+
+def _import_all_models() -> None:
+    """Import every module's models so all mappers register."""
+    import importlib
+    import pkgutil
+
+    import src.app.modules as modules_pkg
+
+    for mod_info in pkgutil.iter_modules(modules_pkg.__path__):
+        try:
+            importlib.import_module(f"src.app.modules.{mod_info.name}.models")
+        except ModuleNotFoundError:
+            continue
+
+
+class TestRelationshipLazyStrategies:
+    def test_no_relationship_defaults_to_select(self) -> None:
+        """Every relationship declares an explicit lazy= strategy."""
+        _import_all_models()
+
+        from sqlalchemy.orm import configure_mappers
+
+        from src.app.core.db.database import Base
+
+        configure_mappers()
+
+        offenders = [
+            f"{mapper.class_.__name__}.{rel.key}"
+            for mapper in Base.registry.mappers
+            for rel in mapper.relationships
+            if rel.lazy == "select"
+        ]
+        assert not offenders, (
+            "Relationships defaulting to lazy='select' (async MissingGreenlet trap). "
+            f"Set an explicit lazy= strategy on: {', '.join(sorted(offenders))}"
+        )
+
+    def test_all_models_register_on_shared_metadata(self) -> None:
+        """R0-06 companion: model import must not require extend_existing."""
+        _import_all_models()
+
+        from src.app.core.db.database import Base
+
+        assert len(Base.metadata.tables) >= 30
+        names = [t.name for t in Base.metadata.tables.values()]
+        assert len(names) == len(set(names))

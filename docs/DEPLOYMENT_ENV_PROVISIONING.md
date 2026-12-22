@@ -69,7 +69,7 @@ The repository includes a smoke test that proves the contract without opening a
 database or Redis connection:
 
 ```bash
-uv run pytest tests/unit/test_deployment_env_provisioning.py -q
+uv run pytest tests/unit/core/test_env_validator.py -k provisioned -q
 ```
 
 It asserts that importing the application fails closed with no environment file

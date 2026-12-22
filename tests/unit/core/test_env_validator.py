@@ -223,3 +223,68 @@ class TestEnvironmentValidator:
 
             results = EnvironmentValidator._check_ai_providers()
             assert len(results) == 0
+
+
+# =============================================================================
+# Provisioning Smoke Tests (consolidated from test_deployment_env_provisioning.py)
+# =============================================================================
+
+_PROVISIONING_REPO_ROOT = __import__("pathlib").Path(__file__).resolve().parents[3]
+_PROVISIONED_ENV = """\
+ENVIRONMENT=local
+SECRET_KEY=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ADMIN_PASSWORD=LocalDevAdminPass123!
+POSTGRES_USER=postgres
+POSTGRES_PASSWORD=localdevpassword123
+POSTGRES_DB=test_db
+POSTGRES_SERVER=localhost
+POSTGRES_PORT=5432
+REDIS_CACHE_HOST=localhost
+REDIS_CACHE_PORT=6379
+REDIS_QUEUE_HOST=localhost
+REDIS_QUEUE_PORT=6379
+"""
+_PROVISIONING_STRIPPED_EXACT = {"ADMIN_PASSWORD", "ENVIRONMENT", "SECRET_KEY", "PYTHONPATH"}
+_PROVISIONING_STRIPPED_PREFIXES = ("POSTGRES_", "REDIS_")
+
+
+def _clean_provisioning_env() -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() not in _PROVISIONING_STRIPPED_EXACT
+        and not key.upper().startswith(_PROVISIONING_STRIPPED_PREFIXES)
+    }
+    env["PYTHONPATH"] = str(_PROVISIONING_REPO_ROOT)
+    return env
+
+
+def _import_app_in_dir(cwd):
+    import subprocess
+    import sys
+
+    return subprocess.run(
+        [sys.executable, "-c", "import src.app.main; print('BOOT_OK')"],
+        cwd=cwd,
+        env=_clean_provisioning_env(),
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+
+
+def test_import_fails_closed_without_provisioned_environment(tmp_path) -> None:
+    result = _import_app_in_dir(tmp_path)
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, "the app booted without its required database settings"
+    assert "POSTGRES_USER" in output
+    assert "POSTGRES_PASSWORD" in output
+
+
+def test_import_succeeds_with_provisioned_env_in_working_directory(tmp_path) -> None:
+    (tmp_path / ".env").write_text(_PROVISIONED_ENV, encoding="utf-8")
+    result = _import_app_in_dir(tmp_path)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "BOOT_OK" in result.stdout

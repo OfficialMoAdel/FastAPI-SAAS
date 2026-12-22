@@ -412,3 +412,92 @@ class TestAtomicOperations:
             assert result == 1
             mock_redis.evalsha.assert_awaited_once()
             assert mock_pipeline.delete.call_count == 0
+
+
+# =============================================================================
+# Phase 1 Cache Sharding & Pattern Invalidation (consolidated from test_p1_optimizations.py)
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_tenant_sharded_invalidation_logic() -> None:
+    from unittest.mock import MagicMock
+
+    from src.app.core.utils import cache
+
+    mock_client = AsyncMock()
+    mock_client.scan = AsyncMock(return_value=(0, []))
+    mock_pipeline = MagicMock()
+    mock_pipeline.__aenter__.return_value = mock_pipeline
+    mock_pipeline.__aexit__.return_value = None
+    mock_pipeline.execute = AsyncMock(return_value=[1, 1, 1])
+    mock_client.pipeline = MagicMock(return_value=mock_pipeline)
+
+    with patch("src.app.core.utils.cache.client", mock_client):
+        await cache.set_tenant_cache(tenant_id=1, prefix="user", key_parts=("profile",), value="data")
+        assert mock_pipeline.sadd.call_count == 2
+        indices = [c[0][0] for c in mock_pipeline.sadd.call_args_list]
+        assert "tenant_index:1" in indices
+        assert "tenant_index:1:user" in indices
+
+    mock_client.evalsha = AsyncMock(return_value=1)
+    with patch("src.app.core.utils.cache.client", mock_client):
+        result = await cache.invalidate_tenant_cache(tenant_id=1, prefix="user")
+        assert result == 1
+        assert mock_client.evalsha.await_args is not None
+        assert mock_client.evalsha.await_args.args[1:] == (2, "tenant_index:1:user", "tenant_index:1", "user")
+
+    mock_client.evalsha = AsyncMock(return_value=2)
+    with patch("src.app.core.utils.cache.client", mock_client):
+        result = await cache.invalidate_tenant_cache(tenant_id=1)
+        assert result == 2
+        assert mock_client.evalsha.await_args is not None
+        assert mock_client.evalsha.await_args.args[1:] == (1, "tenant_index:1", "tenant_index:1:*")
+
+
+@pytest.mark.asyncio
+async def test_pattern_invalidation_logic() -> None:
+    from unittest.mock import MagicMock
+
+    from src.app.core.utils import cache
+
+    mock_client = AsyncMock()
+    mock_pipeline = MagicMock()
+    mock_pipeline.__aenter__.return_value = mock_pipeline
+    mock_pipeline.__aexit__.return_value = None
+    mock_pipeline.execute = AsyncMock(return_value=[1, 1, 1])
+    mock_client.pipeline = MagicMock(return_value=mock_pipeline)
+    mock_client.smembers = AsyncMock(return_value={b"user:123:profile"})
+
+    with patch("src.app.core.utils.cache.client", mock_client):
+        await cache.register_key_patterns("user:123:profile", ["user:*:profile", "user:123:*"], 3600)
+        assert mock_pipeline.sadd.call_count >= 2
+        assert mock_pipeline.expire.call_count >= 2
+        mock_pipeline.execute.assert_called_once()
+
+        mock_client.evalsha = AsyncMock(return_value=5)
+        deleted_count = await cache.invalidate_by_pattern("user:*:profile")
+        assert deleted_count == 5
+        assert mock_client.evalsha.await_args is not None
+        assert mock_client.evalsha.await_args.args[1:] == (1, "idx_pattern:user:_STAR_:profile")
+
+
+@pytest.mark.asyncio
+async def test_set_cache_with_patterns() -> None:
+    from unittest.mock import MagicMock
+
+    from src.app.core.utils import cache
+
+    mock_client = AsyncMock()
+    mock_pipeline = MagicMock()
+    mock_pipeline.__aenter__.return_value = mock_pipeline
+    mock_pipeline.__aexit__.return_value = None
+    mock_pipeline.execute = AsyncMock(return_value=[True, 1])
+    mock_client.pipeline = MagicMock(return_value=mock_pipeline)
+
+    with patch("src.app.core.utils.cache.client", mock_client):
+        await cache.set_cache_with_patterns("key", "value", 60, patterns=["p1"])
+        mock_pipeline.setex.assert_called_once()
+        mock_pipeline.sadd.assert_called_once()
+        mock_pipeline.expire.assert_called_once()
+        mock_pipeline.execute.assert_called_once()
