@@ -331,6 +331,7 @@ class PasskeyCredential(Base, kw_only=True):
     credential_id_hash: Mapped[str] = mapped_column(
         String(64),
         nullable=False,
+        unique=True,
         index=True,
     )
     counter: Mapped[int] = mapped_column(
@@ -481,11 +482,10 @@ class TenantSSOProvider(Base, kw_only=True):
         UUID(as_uuid=True),
         ForeignKey("tenants.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     protocol: Mapped[str] = mapped_column(String(16), nullable=False)
     display_name: Mapped[str] = mapped_column(String(100), nullable=False)
-    email_domain: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    email_domain: Mapped[str] = mapped_column(String(255), nullable=False)
     is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
     # OIDC fields

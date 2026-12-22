@@ -198,6 +198,11 @@ def _resolve_redirect_uri(uri: str | None) -> str | None:
     return uri
 
 
+def get_enterprise_sso_service_dep(db: AsyncSession = Depends(async_get_db)) -> EnterpriseSSOService:
+    """Router-scoped DI factory for ``EnterpriseSSOService`` (keeps service Depends-free)."""
+    return get_enterprise_sso_service(db)
+
+
 @router.get("/providers", response_model=SSOProvidersResponse)
 async def list_providers(
     request: Request,
@@ -208,6 +213,18 @@ async def list_providers(
     providers = await sso_service.get_enabled_providers(db)
     provider_reads = [SSOProviderRead(**p) for p in providers]
     return SSOProvidersResponse(providers=provider_reads)
+
+
+# Registered BEFORE /{provider} so Starlette does not capture /discover as a provider enum.
+@router.get("/discover", response_model=EnterpriseSSODiscoveryResponse)
+async def discover_enterprise_sso(
+    request: Request,
+    email: str = Query(..., min_length=3, max_length=255, description="User email for domain-based SSO discovery"),
+    service: EnterpriseSSOService = Depends(get_enterprise_sso_service_dep),
+    _rate_limit: None = Depends(check_auth_rate_limit),
+) -> dict[str, Any]:
+    """Discover whether an email domain has an active per-tenant enterprise SSO provider."""
+    return await service.discover_by_email(email)
 
 
 @router.get("/{provider}/authorize", dependencies=[Depends(check_auth_rate_limit)])
@@ -440,28 +457,12 @@ async def disconnect_provider(
 # =============================================================================
 
 
-def get_enterprise_sso_service_dep(db: AsyncSession = Depends(async_get_db)) -> EnterpriseSSOService:
-    """Router-scoped DI factory for ``EnterpriseSSOService`` (keeps service Depends-free)."""
-    return get_enterprise_sso_service(db)
-
-
 def _resolve_enterprise_tenant_id(ctx: RequestContextDep) -> UUID:
     """Resolve authenticated tenant_id without calling fail-closed tenant accessors on an exempt prefix."""
     tenant_id = ctx.tenant_id
     if not ctx.has_tenant or tenant_id is None:
         raise _DomainValidationError("Tenant context not set")
     return tenant_id
-
-
-@router.get("/discover", response_model=EnterpriseSSODiscoveryResponse)
-async def discover_enterprise_sso(
-    request: Request,
-    email: str = Query(..., min_length=3, max_length=255, description="User email for domain-based SSO discovery"),
-    service: EnterpriseSSOService = Depends(get_enterprise_sso_service_dep),
-    _rate_limit: None = Depends(check_auth_rate_limit),
-) -> dict[str, Any]:
-    """Discover whether an email domain has an active per-tenant enterprise SSO provider."""
-    return await service.discover_by_email(email)
 
 
 @router.post(

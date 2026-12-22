@@ -363,7 +363,7 @@ async def invalidate_user_sessions(
     bump = should_bump_token_version(reason)
 
     fresh_token_versions: dict[Any, int] | None = None
-    if bump and affected_ids:
+    if bump and affected_ids and explicit_token_version is None:
         from src.app.modules.users.models import User
 
         # P2-D: RETURNING returns the post-bump values in the same round

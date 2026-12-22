@@ -227,8 +227,6 @@ def downgrade() -> None:
     """Disable RLS and remove all policies."""
 
     # 2. Drop indexes created for RLS
-    op.execute("DROP INDEX IF EXISTS idx_post_tenant_active")
-    op.execute("DROP INDEX IF EXISTS idx_files_tenant_active")
     op.execute("DROP INDEX IF EXISTS idx_user_tenant_active")
     op.execute("DROP INDEX IF EXISTS idx_webhook_deliveries_tenant_recent")
 

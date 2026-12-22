@@ -92,11 +92,11 @@ test_endpoint "Register endpoint exists" "/api/v1/account/register" 400
 echo ""
 
 echo "=== New Compatibility Endpoints ==="
-test_endpoint "Products endpoint exists" "/api/v1/products" 400
-test_endpoint "Prices endpoint exists" "/api/v1/prices" 400
+test_endpoint "Products endpoint exists" "/api/v1/billing/products" 400
+test_endpoint "Prices endpoint exists" "/api/v1/billing/prices" 400
 test_endpoint "Dashboard endpoint exists" "/api/v1/dashboard" 400
 test_endpoint "Permissions endpoint exists" "/api/v1/permissions" 400
-test_endpoint "Security endpoint exists" "/api/v1/security/passkeys" 400
+test_endpoint "Passkeys endpoint exists" "/api/v1/account/passkeys" 400
 echo ""
 
 # Summary

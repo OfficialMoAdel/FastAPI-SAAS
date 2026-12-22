@@ -206,10 +206,72 @@ async def _resolve_token_data(
     )
 
 
+async def _load_multi_org_member_user(
+    db: AsyncSession,
+    username_or_email: str,
+    target_tenant_id: Any,
+) -> dict[str, Any] | None:
+    """Resolve a multi-org user holding an active membership in ``target_tenant_id`` (P4.4.4)."""
+    from sqlalchemy import func, select
+    from sqlalchemy.orm import joinedload
+
+    from src.app.core.db.rls import bypass_rls
+    from src.app.modules.tenants.models import TenantMembership
+    from src.app.modules.users.models import User
+
+    ident_col = User.email if "@" in username_or_email else User.username
+    async with bypass_rls(db, reason="Multi-org active workspace membership auth resolution"):
+        stmt = (
+            select(User)
+            .options(joinedload(User.tier))
+            .join(TenantMembership, TenantMembership.user_id == User.id)
+            .where(
+                func.lower(ident_col) == username_or_email.lower(),
+                User.is_deleted.is_(False),
+                TenantMembership.tenant_id == target_tenant_id,
+                TenantMembership.status == "active",
+            )
+            .limit(1)
+        )
+        member = (await db.execute(stmt)).unique().scalar_one_or_none()
+    if member is None:
+        return None
+    payload: dict[str, Any] = {
+        "id": member.id,
+        "created_at": member.created_at,
+        "updated_at": member.updated_at,
+        "name": member.name,
+        "username": member.username,
+        "email": member.email,
+        "profile_image_url": member.profile_image_url,
+        # Bind effective workspace tenant so downstream RBAC & isolation match the switched workspace.
+        "tenant_id": target_tenant_id,
+        "tier_id": member.tier_id,
+        "is_superuser": member.is_superuser,
+        "is_deleted": member.is_deleted,
+        "is_active": member.is_active,
+        "is_email_verified": member.is_email_verified,
+        "token_version": member.token_version,
+        "tier": (
+            {
+                "id": member.tier.id,
+                "created_at": member.tier.created_at,
+                "updated_at": member.tier.updated_at,
+                "name": member.tier.name,
+            }
+            if member.tier
+            else None
+        ),
+    }
+    return payload
+
+
 async def _load_and_validate_user(
     db: AsyncSession,
     username_or_email: str,
     payload_version: int,
+    *,
+    current_tenant: Any = None,
 ) -> dict[str, Any]:
     """Shared user loading: fetch by email/username, validate liveness + version.
 
@@ -231,6 +293,11 @@ async def _load_and_validate_user(
         user = await directory.auth_info_dict(email=username_or_email)
     else:
         user = await directory.auth_info_dict(username=username_or_email)
+
+    if not user and current_tenant is not None and current_tenant is not NO_TENANT:
+        target_tid = getattr(current_tenant, "tenant_id", getattr(current_tenant, "id", None))
+        if target_tid is not None:
+            user = await _load_multi_org_member_user(db, username_or_email, target_tid)
 
     if not user:
         raise denial(DenialReason.NO_CREDENTIAL)
@@ -303,7 +370,7 @@ async def _resolve_optional_bearer_flow(
     try:
         resolved = await _resolve_token_data(request, token, cached_payload, db)
         token_data, username_or_email, payload_version, _jti, jwt_exp, session_id = resolved
-        user = await _load_and_validate_user(db, username_or_email, payload_version)
+        user = await _load_and_validate_user(db, username_or_email, payload_version, current_tenant=current_tenant)
         await _enforce_session_valid(session_id, None, user.get("id"), jwt_exp)
         _enforce_user_tenant_match(user, current_tenant)
         return _create_auth_context(user, token_data, current_tenant, db)
@@ -489,9 +556,13 @@ async def _resolve_strict_bearer_flow(
     token_data, username_or_email, payload_version, jti, jwt_exp, session_id = resolved
 
     # 4. User loading & verification
-    user = await _load_and_validate_user(db, username_or_email, payload_version)
+    user = await _load_and_validate_user(db, username_or_email, payload_version, current_tenant=current_tenant)
     user_id = user["id"]
-    user_tenant_id = user.get("tenant_id")
+    effective_tenant_id = (
+        getattr(current_tenant, "tenant_id", getattr(current_tenant, "id", None))
+        if current_tenant is not None and current_tenant is not NO_TENANT
+        else user.get("tenant_id")
+    )
 
     # 5. Composite auth-prefetch & revocation enforcement
     from src.app.core.security.auth_prefetch import execute_composite_auth_prefetch
@@ -506,7 +577,7 @@ async def _resolve_strict_bearer_flow(
         jti=jti,
         user_id=user_id,
         session_id=session_id,
-        tenant_id=user_tenant_id,
+        tenant_id=effective_tenant_id,
         check_bitmask=True,
         check_blacklist=(cached_blacklist is None),
     )
@@ -514,8 +585,8 @@ async def _resolve_strict_bearer_flow(
     await _enforce_token_not_revoked(_BlacklistProbe(token, jti, cached_blacklist, is_blacklisted), db)
     await _enforce_session_valid(session_id, session_valid, user_id, jwt_exp)
 
-    if bitmask is not None and request is not None and user_tenant_id is not None:
-        request.state.cached_permissions_bitmask = (user_id, str(user_tenant_id), bitmask)
+    if bitmask is not None and request is not None and effective_tenant_id is not None:
+        request.state.cached_permissions_bitmask = (user_id, str(effective_tenant_id), bitmask)
 
     # 6. Tenant isolation check
     _enforce_user_tenant_match(user, current_tenant)

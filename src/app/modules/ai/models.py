@@ -137,7 +137,7 @@ class AITokenUsage(Base):
     id: Mapped[int] = mapped_column(autoincrement=True, primary_key=True, init=False)
     tenant_id: Mapped[uuid_pkg.UUID | None] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("tenants.id"),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
         index=True,
         nullable=True,
     )
@@ -147,7 +147,7 @@ class AITokenUsage(Base):
         nullable=True,
     )
     session_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ai_chat_sessions.id"),
+        ForeignKey("ai_chat_sessions.id", ondelete="SET NULL"),
         index=True,
         nullable=True,
     )

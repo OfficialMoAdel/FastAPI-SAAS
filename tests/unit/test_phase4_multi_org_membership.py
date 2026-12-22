@@ -89,13 +89,24 @@ class TestP444TenantMembershipCRUDAndRoleSync:
                 await svc.add_member(
                     tenant_id=beta.id,
                     data=TenantMembershipCreate(user_id=user.id, role_id=role_acme_admin.id),
+                    actor_is_superuser=True,
                 )
 
-            # Grant Alice membership in Beta with Beta Editor role.
+            # Non-superuser tenant admin cannot force-add a user from another tenant (anti-IDOR / enumeration).
+            with pytest.raises(ModelNotFoundError):
+                await svc.add_member(
+                    tenant_id=beta.id,
+                    data=TenantMembershipCreate(user_id=user.id, role_id=role_beta_editor.id),
+                    actor_user_id=99,
+                    actor_is_superuser=False,
+                )
+
+            # Superuser grants Alice membership in Beta with Beta Editor role.
             created = await svc.add_member(
                 tenant_id=beta.id,
                 data=TenantMembershipCreate(user_id=user.id, role_id=role_beta_editor.id),
                 actor_user_id=1,
+                actor_is_superuser=True,
             )
             assert created["tenant_id"] == beta.id
             assert created["user_id"] == user.id
@@ -119,6 +130,7 @@ class TestP444TenantMembershipCRUDAndRoleSync:
                 await svc.add_member(
                     tenant_id=beta.id,
                     data=TenantMembershipCreate(user_id=user.id, role_id=role_beta_viewer.id),
+                    actor_is_superuser=True,
                 )
 
             # Updating role replaces the UserRole grant cleanly.
@@ -171,10 +183,12 @@ class TestP444WorkspaceListingAndSwitching:
             await svc.add_member(
                 tenant_id=beta.id,
                 data=TenantMembershipCreate(user_id=user.id, role_id=role_beta_editor.id),
+                actor_is_superuser=True,
             )
             await svc.add_member(
                 tenant_id=gamma.id,
                 data=TenantMembershipCreate(user_id=user.id),
+                actor_is_superuser=True,
             )
 
             # Listing returns home Acme (additive back-compat) + active Beta, excludes inactive Gamma.
@@ -198,7 +212,7 @@ class TestP444WorkspaceListingAndSwitching:
             with pytest.raises(ModelNotFoundError):
                 await svc.switch_workspace(user_id=user.id, target_tenant_id=gamma.id)
 
-            # Suspending Beta membership blocks switching into Beta and hides it from listing.
+            # Suspending Beta membership blocks switching into Beta, removes UserRole, and hides it from listing.
             await svc.update_member(
                 tenant_id=beta.id,
                 user_id=user.id,
@@ -207,8 +221,33 @@ class TestP444WorkspaceListingAndSwitching:
             with pytest.raises(ModelNotFoundError):
                 await svc.switch_workspace(user_id=user.id, target_tenant_id=beta.id)
 
+            beta_roles_after_suspend = list(
+                (
+                    await session.execute(
+                        select(UserRole).where(UserRole.tenant_id == beta.id, UserRole.user_id == user.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert beta_roles_after_suspend == []
+
             after_suspend = await svc.list_user_workspaces(user_id=user.id)
             assert {w["tenant_slug"] for w in after_suspend["items"]} == {"acme"}
+
+            # Explicit suspended membership on home tenant also hides it from list_user_workspaces.
+            await svc.add_member(
+                tenant_id=acme.id,
+                data=TenantMembershipCreate(user_id=user.id),
+                actor_is_superuser=True,
+            )
+            await svc.update_member(
+                tenant_id=acme.id,
+                user_id=user.id,
+                data=TenantMembershipUpdate(status=MembershipStatus.SUSPENDED),
+            )
+            after_home_suspend = await svc.list_user_workspaces(user_id=user.id)
+            assert after_home_suspend["items"] == []
 
     def test_membership_and_workspace_routes_registered_with_me_before_tenant_id(self) -> None:
         paths = [r.path for r in tenants_router.routes]
@@ -222,3 +261,49 @@ class TestP444WorkspaceListingAndSwitching:
         assert ("POST", "/tenants/{tenant_id}/memberships") in methods_paths
         assert ("PATCH", "/tenants/{tenant_id}/memberships/{user_id}") in methods_paths
         assert ("DELETE", "/tenants/{tenant_id}/memberships/{user_id}") in methods_paths
+
+    @pytest.mark.asyncio
+    async def test_non_superuser_cannot_assign_system_role_or_exceed_permission_ceiling(self, multi_org_world) -> None:
+        from src.app.shared.exceptions import ForbiddenError
+
+        session, acme, _beta, _gamma, user, _role_acme, _role_beta_editor, _role_beta_viewer = multi_org_world
+        system_role = Role(tenant_id=acme.id, name="System Owner", description=None, is_system=True)
+        session.add(system_role)
+        await session.commit()
+        await session.refresh(system_role)
+
+        svc = TenantMembershipService(session)
+        with (
+            patch("src.app.modules.tenants.membership_service.bypass_rls", _noop_bypass_rls),
+            patch("src.app.modules.tenants.membership_service.audit", new_callable=AsyncMock),
+        ):
+            with pytest.raises(ForbiddenError):
+                await svc.add_member(
+                    tenant_id=acme.id,
+                    data=TenantMembershipCreate(user_id=user.id, role_id=system_role.id),
+                    actor_user_id=user.id,
+                    actor_is_superuser=False,
+                )
+
+    @pytest.mark.asyncio
+    async def test_setting_is_default_clears_previous_default(self, multi_org_world) -> None:
+        session, acme, beta, _gamma, user, _role_acme, _role_beta_editor, _role_beta_viewer = multi_org_world
+        svc = TenantMembershipService(session)
+        with (
+            patch("src.app.modules.tenants.membership_service.bypass_rls", _noop_bypass_rls),
+            patch("src.app.modules.tenants.membership_service.audit", new_callable=AsyncMock),
+        ):
+            first = await svc.add_member(
+                tenant_id=acme.id,
+                data=TenantMembershipCreate(user_id=user.id, is_default=True),
+                actor_is_superuser=True,
+            )
+            assert first["is_default"] is True
+            second = await svc.add_member(
+                tenant_id=beta.id,
+                data=TenantMembershipCreate(user_id=user.id, is_default=True),
+                actor_is_superuser=True,
+            )
+            assert second["is_default"] is True
+            acme_members = await svc.list_members(tenant_id=acme.id)
+            assert acme_members["items"][0]["is_default"] is False

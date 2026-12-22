@@ -107,9 +107,16 @@ class RequestAdmissionService:
             if hasattr(request.state, "ip_whitelisted"):
                 is_white = is_whitelisted(request.state)
             elif settings.security.IP_WHITELIST_ENABLED:
+                from redis.exceptions import RedisError
+
+                from src.app.core.exceptions.cache_exceptions import MissingClientError
                 from src.app.core.guard.ip_rules import ip_filter_service
 
-                is_white = await ip_filter_service.is_whitelisted(client_ip)
+                try:
+                    _is_blacklisted, is_white = await ip_filter_service.check_ip_status(client_ip)
+                except (MissingClientError, RedisError):
+                    logger.warning("whitelist_lookup_failed", client_ip=client_ip)
+                    is_white = False
             else:
                 is_white = False
             if is_white:

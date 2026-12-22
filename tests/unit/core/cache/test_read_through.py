@@ -241,7 +241,7 @@ class TestMetricsSurviveTheSeam:
     async def test_a_metrics_failure_never_breaks_the_read(self) -> None:
         cache = _cache()
         with patch(
-            "src.app.core.monitoring.r1_unified_metrics.record_xfetch_latency",
+            "src.app.core.observability.metrics.record_xfetch_latency",
             side_effect=RuntimeError("metrics down"),
         ):
             assert await read_through(cache, "k", AsyncMock(return_value={"v": 1}), ttl=60) == {"v": 1}

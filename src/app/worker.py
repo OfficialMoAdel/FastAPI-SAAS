@@ -27,7 +27,7 @@ from src.app.core.logger import setup_logging
 
 setup_logging()
 
-from src.app.core.config import settings
+from src.app.core.config import Settings, settings
 from src.app.core.container import CoreBindings, WorkerContainer
 from src.app.core.rbac.models import PermissionGraph
 from src.app.core.worker.registry import (  # noqa: E402
@@ -53,7 +53,7 @@ from src.app.modules.webhooks.delivery import deliver, recover_stuck_deliveries
 _EVERY_FIVE_MINUTES = {"minute": set(range(0, 60, 5))}
 
 
-def build_worker_container(settings_obj: object = settings) -> WorkerContainer:
+def build_worker_container(settings_obj: Settings = settings) -> WorkerContainer:
     """Construct and validate the typed ARQ ``WorkerContainer`` (P4.1.1)."""
     container = WorkerContainer(
         settings=settings_obj,
@@ -85,5 +85,7 @@ def build_worker_container(settings_obj: object = settings) -> WorkerContainer:
 
 _default_worker_container = build_worker_container()
 register_feature_tasks(_default_worker_container.feature_tasks)
-assert _default_worker_container.feature_collaborators is not None
-register_feature_collaborators(_default_worker_container.feature_collaborators)
+collaborators = _default_worker_container.feature_collaborators
+if collaborators is None:  # validate_bindings() already guards this
+    raise RuntimeError("WorkerContainer missing required bindings: feature_collaborators")
+register_feature_collaborators(collaborators)

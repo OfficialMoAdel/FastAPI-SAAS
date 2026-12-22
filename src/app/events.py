@@ -34,6 +34,7 @@ def register_application_event_handlers(bus: EventBus) -> None:
         "auth.mfa.disabled",
         "auth.login",
         "auth.logout",
+        "tenant.offboarded",
     )
     handlers.extend((event_name, webhook_event_adapter) for event_name in business_events)
 

@@ -154,9 +154,12 @@ async def test_f1_scan_isomorphism() -> bool:
 
     sys.path.insert(0, str(REPO_ROOT / "src"))
     try:
-        from app.middleware import attack_detection as ad
         from app.middleware.attack_scan_linear import QUADRATIC_GROUPS, build_linear_pattern, split_branches
+
+        from app.middleware import attack_detection as ad
     except ImportError:
+        if (REPO_ROOT / "src/app/middleware/attack_detection.py").is_file():
+            raise
         logger.info("f1_scan_retired", reason="attack_detection middleware retired in P2.3.1")
         return True
     finally:
@@ -387,16 +390,11 @@ C1_URL_PATH_LOGGING = frozenset(
 #: rather than a slow log line.
 C1_SCOPE_PATH_READERS = frozenset(
     {
-        # feeds `_is_exempt_path` -- the exempt check decides whether the
-        # IP filter runs at all.
-        ("src/app/middleware/ip_filter.py", "__call__"),
         # feeds `is_path_exempt` twice -- with no tenant header and with
         # an unresolvable slug. This is the C-1 bypass surface the bead
         # is about: a path the tenant middleware treats as exempt while
         # the rest of the app does not would run under NO_TENANT.
         ("src/app/middleware/tenant.py", "__call__"),
-        # feeds the exempt check AND the attack scan.
-        ("src/app/middleware/attack_detection.py", "__call__"),
     }
 )
 
@@ -718,6 +716,8 @@ async def test_c2_pixel_ua_differential() -> bool:
     try:
         from app.middleware import attack_detection as ad
     except ImportError:
+        if (REPO_ROOT / "src/app/middleware/attack_detection.py").is_file():
+            raise
         logger.info("c2_pixel_ua_retired", reason="attack_detection middleware retired in P2.3.1")
         return True
     finally:

@@ -346,7 +346,6 @@ async def list_prices(
         limit=pagination.limit,
         product_id=product_id,
         is_active=is_active,
-        tenant_id=str(ctx.tenant_id),
     )
     data = result.get("data", [])
     total = result.get("total_count", len(data))

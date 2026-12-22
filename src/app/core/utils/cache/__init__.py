@@ -6,7 +6,6 @@ service-level caching uses ``src.app.core.cache.read_through`` / ``cache_client`
 
 import asyncio
 import random
-import re
 from collections.abc import AsyncGenerator
 from typing import Any
 

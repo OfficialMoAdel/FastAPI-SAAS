@@ -24,8 +24,17 @@ from src.app.core import setup as runtime_setup
 from src.app.core.config import EnvironmentOption, Settings, settings
 from src.app.core.container import AppContainer, CoreBindings, scoped_container
 from src.app.core.logger import get_logger
+from src.app.core.observability.instrumentation import instrument_fastapi_app
 from src.app.core.runtime import StartupPhase, compose_phases
 from src.app.core.utils import cache  # noqa: F401 - re-exported for test seams
+from src.app.lifecycle import (
+    _close_sso_http_client,
+    _close_storage_providers,
+    _close_webhook_http_client,
+    _dispose_engine,
+    _remove_init_event,
+    _shutdown_ai_providers,
+)
 
 logger = get_logger(__name__)
 
@@ -88,7 +97,7 @@ def lifespan_factory(
         if not isinstance(container, AppContainer):
             container = build_app_container(settings)
             app.state.container = container
-        container.bind_to_core()
+            container.bind_to_core()
 
         redis_cache_enabled = settings.redis_cache.REDIS_CACHE_ENABLED
         redis_queue_enabled = settings.redis_queue.REDIS_QUEUE_ENABLED
@@ -120,13 +129,13 @@ def lifespan_factory(
             StartupPhase("warm_caches", partial(_lc._start_cache_warmer, initialization_complete), None),
         ]
         factory_tail: list[Callable[[], Awaitable[None]]] = [
-            partial(_lc._remove_init_event, app),
-            _lc._close_storage_providers,
-            _lc._dispose_engine,
+            partial(_remove_init_event, app),
+            _close_storage_providers,
+            _dispose_engine,
             runtime_setup.close_redis_pool,
-            _lc._close_sso_http_client,
-            _lc._close_webhook_http_client,
-            _lc._shutdown_ai_providers,
+            _close_sso_http_client,
+            _close_webhook_http_client,
+            _shutdown_ai_providers,
         ]
         with scoped_container(container):
             async with compose_phases(phases, tail=factory_tail, teardown_on_startup_failure=True):
@@ -157,14 +166,11 @@ def create_application(
             "license_info": {"name": settings.app.LICENSE_NAME},
         }
     )
-
     environment = settings.env.ENVIRONMENT
     if environment != EnvironmentOption.LOCAL:
         kwargs.update({"docs_url": None, "redoc_url": None, "openapi_url": None})
-
     if lifespan is None:
         lifespan = lifespan_factory(settings, create_tables_on_start=create_tables_on_start)
-
     kwargs.setdefault(
         "form_limits",
         {
@@ -173,9 +179,9 @@ def create_application(
             "max_part_size": settings.app.MULTIPART_MAX_PART_SIZE,
         },
     )
-
     application = FastAPI(lifespan=lifespan, **kwargs)
     application.include_router(router)
+    instrument_fastapi_app(settings, application)
 
     if environment != EnvironmentOption.PRODUCTION:
         docs_router = (

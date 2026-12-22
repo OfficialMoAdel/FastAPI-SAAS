@@ -17,11 +17,13 @@ from redis.exceptions import RedisError
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.app.core.db.rls import bypass_rls
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.events import EventPriority, enqueue_outbox_event
 from src.app.core.logger import get_logger
+from src.app.core.rbac.dependencies import invalidate_user_permissions_cache
 from src.app.core.tenancy.scope import ExplicitTenant
-from src.app.modules.ai.models import AIChatSession
+from src.app.modules.ai.models import AIChatSession, AISettings
 from src.app.modules.api_keys.models import APIKey
 from src.app.modules.audit_logs import AuditGuarantee, AuditLog, audit
 from src.app.modules.auth.models import (
@@ -35,6 +37,7 @@ from src.app.modules.auth.models import (
 from src.app.modules.billing.models import BillingRecord, SubscriptionPlan, UserSubscription
 from src.app.modules.feature_flags.models import FeatureFlagOverride
 from src.app.modules.notifications.models import Notification
+from src.app.modules.rbac import UserRole
 from src.app.modules.storage.models import File
 from src.app.modules.tenants.models import Tenant, TenantInvitation, TenantMembership
 from src.app.modules.user_preferences.models import UserPreferences
@@ -271,6 +274,54 @@ class GDPRService:
         )
         return bundle
 
+    async def _post_anonymize_side_effects(
+        self,
+        *,
+        user_id: int,
+        tenant_id: UUID,
+        old_username: str,
+        old_email: str,
+        token_version: int,
+        actor_user_id: int | None,
+        reason: str,
+        summary: dict[str, Any],
+    ) -> None:
+        try:
+            await invalidate_user_sessions(
+                self.db,
+                {
+                    "id": user_id,
+                    "username": old_username,
+                    "email": old_email,
+                    "tenant_id": tenant_id,
+                },
+                InvalidationReason.DELETION,
+                tenant_id=tenant_id,
+                flush_permissions=True,
+                commit=False,
+                explicit_token_version=token_version,
+            )
+            await invalidate_user_permissions_cache(user_id, tenant_id)
+        except (RedisError, OSError, RuntimeError, TimeoutError) as exc:
+            logger.warning("gdpr_anonymize_session_invalidation_failed", user_id=user_id, error=str(exc))
+
+        await audit(
+            action="gdpr.user_anonymized",
+            entity_type="user",
+            entity_id=str(user_id),
+            tenant_id=tenant_id,
+            user_id=actor_user_id,
+            details={
+                "reason": reason,
+                "credentials_revoked": summary["credentials_revoked"],
+                "notifications_scrubbed": summary["notifications_scrubbed"],
+                "audit_logs_anonymized": summary["audit_logs_anonymized"],
+                "billing_records_retained": summary["billing_records_retained"],
+                "subscriptions_retained": summary["subscriptions_retained"],
+            },
+            guarantee=AuditGuarantee.BEST_EFFORT,
+        )
+
     async def anonymize_user(
         self,
         *,
@@ -279,15 +330,11 @@ class GDPRService:
         actor_user_id: int | None = None,
         reason: str = "gdpr_erasure",
         commit: bool = True,
+        _deferred_side_effects: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Irreversibly scrub a user's PII & credentials while retaining financial/audit ledgers."""
-        scope = ExplicitTenant(tenant_id=tenant_id, reason="gdpr:anonymize_user")
-
-        user_res = await execute_scoped(
-            select(User).where(User.id == user_id),
-            db=self.db,
-            model=User,
-            scope=scope,
+        user_res = await self.db.execute(
+            select(User).where(User.id == user_id, User.tenant_id == tenant_id)
         )
         user = user_res.scalar_one_or_none()
         if user is None:
@@ -313,12 +360,36 @@ class GDPRService:
         user.updated_at = now
         user.token_version = int(user.token_version) + 1
 
-        # 2. Delete personal preferences, tenant memberships, and all authentication credentials/tokens.
+        # 2. Delete preferences, memberships, RBAC grants, AI personal state, and credentials.
         await self.db.execute(delete(UserPreferences).where(UserPreferences.user_id == user_id))
+        await self.db.execute(
+            delete(UserRole).where(
+                UserRole.tenant_id == tenant_id,
+                UserRole.user_id == user_id,
+            )
+        )
         await self.db.execute(
             delete(TenantMembership).where(
                 TenantMembership.tenant_id == tenant_id,
                 TenantMembership.user_id == user_id,
+            )
+        )
+        await self.db.execute(
+            delete(AIChatSession).where(
+                AIChatSession.tenant_id == tenant_id,
+                AIChatSession.user_id == user_id,
+            )
+        )
+        await self.db.execute(
+            delete(AISettings).where(
+                AISettings.tenant_id == tenant_id,
+                AISettings.user_id == user_id,
+            )
+        )
+        await self.db.execute(
+            delete(TenantInvitation).where(
+                TenantInvitation.tenant_id == tenant_id,
+                func.lower(TenantInvitation.email) == old_email.lower(),
             )
         )
 
@@ -359,64 +430,24 @@ class GDPRService:
         # 5. Count retained financial ledgers (BillingRecord & UserSubscription stay untouched).
         billing_retained = int(
             (
-                await execute_scoped(
-                    select(func.count()).select_from(BillingRecord).where(BillingRecord.user_id == user_id),
-                    db=self.db,
-                    model=BillingRecord,
-                    scope=scope,
+                await self.db.execute(
+                    select(func.count())
+                    .select_from(BillingRecord)
+                    .where(BillingRecord.tenant_id == tenant_id, BillingRecord.user_id == user_id)
                 )
             ).scalar_one()
         )
         subs_retained = int(
             (
-                await execute_scoped(
-                    select(func.count()).select_from(UserSubscription).where(UserSubscription.user_id == user_id),
-                    db=self.db,
-                    model=UserSubscription,
-                    scope=scope,
+                await self.db.execute(
+                    select(func.count())
+                    .select_from(UserSubscription)
+                    .where(UserSubscription.tenant_id == tenant_id, UserSubscription.user_id == user_id)
                 )
             ).scalar_one()
         )
 
-        if commit:
-            await self.db.commit()
-
-        # Best-effort session & auth-cache invalidation for prior identifiers.
-        try:
-            await invalidate_user_sessions(
-                self.db,
-                {
-                    "id": user_id,
-                    "username": old_username,
-                    "email": old_email,
-                    "tenant_id": tenant_id,
-                },
-                InvalidationReason.DELETION,
-                tenant_id=tenant_id,
-                commit=False,
-                explicit_token_version=user.token_version,
-            )
-        except (RedisError, OSError, RuntimeError, TimeoutError) as exc:
-            logger.warning("gdpr_anonymize_session_invalidation_failed", user_id=user_id, error=str(exc))
-
-        await audit(
-            action="gdpr.user_anonymized",
-            entity_type="user",
-            entity_id=str(user_id),
-            tenant_id=tenant_id,
-            user_id=actor_user_id,
-            details={
-                "reason": reason,
-                "credentials_revoked": credentials_revoked,
-                "notifications_scrubbed": notifications_scrubbed,
-                "audit_logs_anonymized": audit_logs_anonymized,
-                "billing_records_retained": billing_retained,
-                "subscriptions_retained": subs_retained,
-            },
-            guarantee=AuditGuarantee.BEST_EFFORT,
-        )
-
-        return {
+        summary = {
             "user_id": user_id,
             "tenant_id": tenant_id,
             "anonymized_at": now,
@@ -427,6 +458,26 @@ class GDPRService:
             "billing_records_retained": billing_retained,
             "subscriptions_retained": subs_retained,
         }
+        side_effect_ctx: dict[str, Any] = {
+            "user_id": user_id,
+            "tenant_id": tenant_id,
+            "old_username": old_username,
+            "old_email": old_email,
+            "token_version": user.token_version,
+            "actor_user_id": actor_user_id,
+            "reason": reason,
+            "summary": summary,
+        }
+
+        if commit:
+            await self.db.commit()
+            await self._post_anonymize_side_effects(**side_effect_ctx)
+        elif _deferred_side_effects is not None:
+            _deferred_side_effects.append(side_effect_ctx)
+        else:
+            await self._post_anonymize_side_effects(**side_effect_ctx)
+
+        return summary
 
     async def export_tenant_data(
         self,
@@ -435,55 +486,75 @@ class GDPRService:
         actor_user_id: int | None = None,
     ) -> dict[str, Any]:
         """Export a portable JSON bundle of a tenant's workspace data (zero secrets/hashes)."""
-        tenant = await self.db.get(Tenant, tenant_id)
-        if tenant is None:
-            raise ModelNotFoundError("Tenant", tenant_id)
+        actor_ref = str(actor_user_id) if actor_user_id is not None else None
+        async with bypass_rls(self.db, reason="GDPR tenant data portability export", user_id=actor_ref):
+            tenant = await self.db.get(Tenant, tenant_id)
+            if tenant is None:
+                raise ModelNotFoundError("Tenant", tenant_id)
 
-        scope = ExplicitTenant(tenant_id=tenant_id, reason="gdpr:export_tenant_data")
-
-        users = list(
-            (await execute_scoped(select(User), db=self.db, model=User, scope=scope)).scalars().all()
-        )
-        plans = list(
-            (await execute_scoped(select(SubscriptionPlan), db=self.db, model=SubscriptionPlan, scope=scope))
-            .scalars()
-            .all()
-        )
-        subs = list(
-            (await execute_scoped(select(UserSubscription), db=self.db, model=UserSubscription, scope=scope))
-            .scalars()
-            .all()
-        )
-        records = list(
-            (await execute_scoped(select(BillingRecord), db=self.db, model=BillingRecord, scope=scope))
-            .scalars()
-            .all()
-        )
-        files = list(
-            (await execute_scoped(select(File), db=self.db, model=File, scope=scope)).scalars().all()
-        )
-        webhooks = list(
-            (await execute_scoped(select(WebhookEndpoint), db=self.db, model=WebhookEndpoint, scope=scope))
-            .scalars()
-            .all()
-        )
-        overrides = list(
-            (await execute_scoped(select(FeatureFlagOverride), db=self.db, model=FeatureFlagOverride, scope=scope))
-            .scalars()
-            .all()
-        )
-        audits = list(
-            (
-                await execute_scoped(
-                    select(AuditLog).order_by(AuditLog.created_at.desc()).limit(_AUDIT_EXPORT_LIMIT),
-                    db=self.db,
-                    model=AuditLog,
-                    scope=scope,
-                )
+            users = list(
+                (await self.db.execute(select(User).where(User.tenant_id == tenant_id))).scalars().all()
             )
-            .scalars()
-            .all()
-        )
+            plans = list(
+                (
+                    await self.db.execute(
+                        select(SubscriptionPlan).where(SubscriptionPlan.tenant_id == tenant_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            subs = list(
+                (
+                    await self.db.execute(
+                        select(UserSubscription).where(UserSubscription.tenant_id == tenant_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            records = list(
+                (
+                    await self.db.execute(
+                        select(BillingRecord).where(BillingRecord.tenant_id == tenant_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            files = list(
+                (await self.db.execute(select(File).where(File.tenant_id == tenant_id))).scalars().all()
+            )
+            webhooks = list(
+                (
+                    await self.db.execute(
+                        select(WebhookEndpoint).where(WebhookEndpoint.tenant_id == tenant_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            overrides = list(
+                (
+                    await self.db.execute(
+                        select(FeatureFlagOverride).where(FeatureFlagOverride.tenant_id == tenant_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            audits = list(
+                (
+                    await self.db.execute(
+                        select(AuditLog)
+                        .where(AuditLog.tenant_id == tenant_id)
+                        .order_by(AuditLog.created_at.desc())
+                        .limit(_AUDIT_EXPORT_LIMIT)
+                    )
+                )
+                .scalars()
+                .all()
+            )
 
         exported_at = datetime.now(UTC)
         bundle: dict[str, Any] = {
@@ -595,81 +666,88 @@ class GDPRService:
         reason: str = "gdpr_tenant_offboarding",
     ) -> dict[str, Any]:
         """Deactivate tenant, anonymize all users, purge pending invitations, and stage outbox event."""
-        tenant = await self.db.get(Tenant, tenant_id)
-        if tenant is None:
-            raise ModelNotFoundError("Tenant", tenant_id)
-
-        scope = ExplicitTenant(tenant_id=tenant_id, reason="gdpr:offboard_tenant")
+        actor_ref = str(actor_user_id) if actor_user_id is not None else None
+        deferred_side_effects: list[dict[str, Any]] = []
         now = datetime.now(UTC)
 
-        # 1. Deactivate tenant.
-        tenant.is_active = False
-        tenant.updated_at = now
+        async with bypass_rls(self.db, reason="GDPR tenant offboarding", user_id=actor_ref):
+            tenant = await self.db.get(Tenant, tenant_id)
+            if tenant is None:
+                raise ModelNotFoundError("Tenant", tenant_id)
 
-        # 2. Remove pending/historical invitations (contain invitee email PII).
-        inv_res = await self.db.execute(delete(TenantInvitation).where(TenantInvitation.tenant_id == tenant_id))
-        invitations_removed = int(getattr(inv_res, "rowcount", 0) or 0)
+            tenant_slug = tenant.slug
 
-        # 3. Anonymize every user belonging to the tenant (without per-user commit).
-        users = list(
-            (await execute_scoped(select(User), db=self.db, model=User, scope=scope)).scalars().all()
-        )
-        users_anonymized = 0
-        for u in users:
-            if not u.is_deleted or not u.email.endswith("@anonymized.invalid"):
-                await self.anonymize_user(
-                    user_id=u.id,
-                    tenant_id=tenant_id,
-                    actor_user_id=actor_user_id,
-                    reason=reason,
-                    commit=False,
-                )
-                users_anonymized += 1
+            # 1. Deactivate tenant.
+            tenant.is_active = False
+            tenant.updated_at = now
 
-        # 4. Count retained financial and compliance ledgers.
-        billing_retained = int(
-            (
-                await execute_scoped(
-                    select(func.count()).select_from(BillingRecord),
-                    db=self.db,
-                    model=BillingRecord,
-                    scope=scope,
-                )
-            ).scalar_one()
-        )
-        audit_retained = int(
-            (
-                await execute_scoped(
-                    select(func.count()).select_from(AuditLog),
-                    db=self.db,
-                    model=AuditLog,
-                    scope=scope,
-                )
-            ).scalar_one()
-        )
+            # 2. Remove pending/historical invitations (contain invitee email PII).
+            inv_res = await self.db.execute(
+                delete(TenantInvitation).where(TenantInvitation.tenant_id == tenant_id)
+            )
+            invitations_removed = int(getattr(inv_res, "rowcount", 0) or 0)
 
-        # 5. Stage durable outbox event inside the same ACID transaction.
-        await enqueue_outbox_event(
-            self.db,
-            event_name="tenant.offboarded",
-            payload={
-                "tenant_id": str(tenant_id),
-                "slug": tenant.slug,
-                "reason": reason,
-                "users_anonymized": users_anonymized,
-                "offboarded_at": now.isoformat(),
-            },
-            tenant_id=tenant_id,
-            priority=EventPriority.CRITICAL,
-            idempotency_key=f"tenant:offboard:{tenant_id}",
-        )
-        await self.db.commit()
+            # 3. Anonymize every user belonging to the tenant (without per-user commit).
+            users = list(
+                (await self.db.execute(select(User).where(User.tenant_id == tenant_id))).scalars().all()
+            )
+            users_anonymized = 0
+            for u in users:
+                if not u.is_deleted or not u.email.endswith("@anonymized.invalid"):
+                    await self.anonymize_user(
+                        user_id=u.id,
+                        tenant_id=tenant_id,
+                        actor_user_id=actor_user_id,
+                        reason=reason,
+                        commit=False,
+                        _deferred_side_effects=deferred_side_effects,
+                    )
+                    users_anonymized += 1
 
-        # 6. Best-effort tenant L1/L2 cache invalidation.
+            # 4. Count retained financial and compliance ledgers.
+            billing_retained = int(
+                (
+                    await self.db.execute(
+                        select(func.count())
+                        .select_from(BillingRecord)
+                        .where(BillingRecord.tenant_id == tenant_id)
+                    )
+                ).scalar_one()
+            )
+            audit_retained = int(
+                (
+                    await self.db.execute(
+                        select(func.count()).select_from(AuditLog).where(AuditLog.tenant_id == tenant_id)
+                    )
+                ).scalar_one()
+            )
+
+            # 5. Stage durable outbox event inside the same ACID transaction.
+            await enqueue_outbox_event(
+                self.db,
+                event_name="tenant.offboarded",
+                payload={
+                    "tenant_id": str(tenant_id),
+                    "slug": tenant_slug,
+                    "reason": reason,
+                    "users_anonymized": users_anonymized,
+                    "offboarded_at": now.isoformat(),
+                },
+                tenant_id=tenant_id,
+                priority=EventPriority.CRITICAL,
+                idempotency_key=f"tenant:offboard:{tenant_id}:{int(now.timestamp())}",
+            )
+            await self.db.commit()
+
+        # 6. Execute deferred per-user cache invalidation & audits ONLY after DB commit succeeded.
+        for side_effect_ctx in deferred_side_effects:
+            await self._post_anonymize_side_effects(**side_effect_ctx)
+
+        # 7. Best-effort tenant L1/L2 cache invalidation.
         try:
             from src.app.modules.tenants import TenantService
 
-            await TenantService(self.db)._invalidate_tenant_cache(tenant_id, slug=tenant.slug)
+            await TenantService(self.db)._invalidate_tenant_cache(tenant_id, slug=tenant_slug)
         except (RedisError, OSError, RuntimeError, TimeoutError) as exc:
             logger.warning("gdpr_offboard_tenant_cache_invalidation_failed", tenant_id=str(tenant_id), error=str(exc))
 
@@ -691,7 +769,7 @@ class GDPRService:
 
         return {
             "tenant_id": tenant_id,
-            "slug": tenant.slug,
+            "slug": tenant_slug,
             "offboarded_at": now,
             "is_active": False,
             "users_anonymized": users_anonymized,

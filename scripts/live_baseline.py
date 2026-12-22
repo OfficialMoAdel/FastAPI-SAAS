@@ -85,9 +85,9 @@ async def s1_get_multi_query_count(engine) -> None:
     import asyncpg
     from sqlalchemy import event
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+    from src.app.modules.posts import PostService
 
     from src.app.core.tenancy.context import TenantContext, set_current_tenant
-    from src.app.modules.posts import PostService
 
     conn = await asyncpg.connect(
         host=os.environ["POSTGRES_SERVER"],
@@ -170,7 +170,8 @@ class _RedisSpy:
 async def s2_tenant_l2_pipeline(redis_client) -> None:
     from unittest.mock import patch
 
-    from src.app.middleware.tenant import _L1_TENANT_CACHE, TenantMiddleware
+    from src.app.core.tenancy.cache import _L1_TENANT_CACHE
+    from src.app.middleware.tenant import TenantMiddleware
 
     slug = "test-tenant-e2e"
     _L1_TENANT_CACHE.clear()

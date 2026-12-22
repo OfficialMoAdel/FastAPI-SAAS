@@ -31,9 +31,16 @@ async def check_auth_rate_limit(request: Request) -> None:
         if is_whitelisted(request.state):
             return
         if settings.security.IP_WHITELIST_ENABLED:
+            from redis.exceptions import RedisError
+
+            from src.app.core.exceptions.cache_exceptions import MissingClientError
             from src.app.core.guard.ip_rules import ip_filter_service
 
-            if await ip_filter_service.is_whitelisted(client_ip):
+            try:
+                _is_blacklisted, is_white = await ip_filter_service.check_ip_status(client_ip)
+            except (MissingClientError, RedisError):
+                is_white = False
+            if is_white:
                 return
 
     await check(SecurityAction.AUTH, Identity(ip=client_ip))

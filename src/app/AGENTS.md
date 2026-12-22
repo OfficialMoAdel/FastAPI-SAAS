@@ -23,7 +23,6 @@ app = create_application(
     router=get_router(),
     settings=settings,
     lifespan=lifespan_with_admin,
-    default_response_class=ORJSONResponse,
 )
 ```
 

@@ -60,7 +60,7 @@ def parse_flag_bool(value: Any) -> bool:
     return value is True or (type(value) is int and value == 1)
 
 
-def _override_effective_value(override: FeatureFlagOverride | None) -> tuple[bool, Any]:
+def _override_effective_value(override: FeatureFlagOverride | dict[str, Any] | None) -> tuple[bool, Any]:
     """Resolve a tenant override into ``(supplied, value)``.
 
     Shared by the typed path (``get_flag_value``) and the boolean path
@@ -382,8 +382,14 @@ class FeatureFlagService(BaseService[FeatureFlag]):
 
     async def _ensure_flag_id(self, feature_name: str, value: Any) -> int:
         """Resolve or create a registry ``FeatureFlag`` row for ``feature_name``."""
+        from src.app.shared.exceptions import ValidationError
+
+        normalized_name = feature_name.strip()
+        if not normalized_name or len(normalized_name) > 100:
+            raise ValidationError("Feature flag key must be between 1 and 100 characters.")
+
         existing_id = (
-            await self.db.execute(select(FeatureFlag.id).where(FeatureFlag.key == feature_name))
+            await self.db.execute(select(FeatureFlag.id).where(FeatureFlag.key == normalized_name))
         ).scalar_one_or_none()
         if existing_id is not None:
             return int(existing_id)
@@ -393,7 +399,7 @@ class FeatureFlagService(BaseService[FeatureFlag]):
                 res = await self.db.execute(
                     insert(FeatureFlag)
                     .values(
-                        key=feature_name,
+                        key=normalized_name,
                         description=None,
                         default_value=False,
                         value_type=self._infer_value_type(value),
@@ -403,10 +409,12 @@ class FeatureFlagService(BaseService[FeatureFlag]):
                     .returning(FeatureFlag.id)
                 )
                 return int(res.scalar_one())
-        except IntegrityError:
+        except IntegrityError as exc:
             race_id = (
-                await self.db.execute(select(FeatureFlag.id).where(FeatureFlag.key == feature_name))
-            ).scalar_one()
+                await self.db.execute(select(FeatureFlag.id).where(FeatureFlag.key == normalized_name))
+            ).scalar_one_or_none()
+            if race_id is None:
+                raise ModelNotFoundError("FeatureFlag", normalized_name) from exc
             return int(race_id)
 
     async def _upsert_tenant_override(self, tenant_id: UUID, feature_name: str, value: Any) -> None:
@@ -430,14 +438,27 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         if override is not None:
             override.custom_value = {"value": value}
         else:
-            await self.db.execute(
-                insert(FeatureFlagOverride).values(
-                    tenant_id=tenant_id,
-                    feature_flag_id=flag_id,
-                    custom_value={"value": value},
-                    reason=None,
-                )
-            )
+            try:
+                async with self.db.begin_nested():
+                    await self.db.execute(
+                        insert(FeatureFlagOverride).values(
+                            tenant_id=tenant_id,
+                            feature_flag_id=flag_id,
+                            custom_value={"value": value},
+                            reason=None,
+                        )
+                    )
+            except IntegrityError:
+                conflict = (
+                    await execute_scoped(
+                        stmt,
+                        db=self.db,
+                        model=FeatureFlagOverride,
+                        scope=ExplicitTenant(tenant_id=tenant_id, reason="feature_flags:upsert_override"),
+                    )
+                ).scalar_one_or_none()
+                if conflict is not None:
+                    conflict.custom_value = {"value": value}
 
     async def get_tenant_flags(self, tenant_id: UUID) -> dict[str, Any]:
         """Get all overridden feature flags for a tenant from ``feature_flag_overrides``."""
@@ -458,8 +479,10 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             except Exception as e:
                 logger.warning("Tenant feature flags cache get failed", cache_key=cache_key, error=str(e))
 
-            stmt = select(FeatureFlag.key, FeatureFlagOverride.custom_value).join(
-                FeatureFlag, FeatureFlag.id == FeatureFlagOverride.feature_flag_id
+            stmt = (
+                select(FeatureFlag.key, FeatureFlagOverride.custom_value)
+                .join(FeatureFlag, FeatureFlag.id == FeatureFlagOverride.feature_flag_id)
+                .where(FeatureFlagOverride.tenant_id == tenant_id)
             )
             result = await execute_scoped(
                 stmt,
@@ -471,9 +494,7 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             rows: Sequence[Any] = result.all()
             for row in rows:
                 key, custom_value = row[0], row[1]
-                supplied, eff_val = _override_effective_value(
-                    cast("FeatureFlagOverride", {"custom_value": custom_value})
-                )
+                supplied, eff_val = _override_effective_value({"custom_value": custom_value})
                 if supplied:
                     flags[str(key)] = eff_val
 

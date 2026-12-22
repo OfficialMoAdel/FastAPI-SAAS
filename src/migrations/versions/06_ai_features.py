@@ -107,11 +107,15 @@ def upgrade() -> None:
         ),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_ai_token_usage")),
-        sa.ForeignKeyConstraint(["tenant_id"], ["tenants.id"], name=op.f("fk_ai_token_usage_tenant_id")),
+        sa.ForeignKeyConstraint(
+            ["tenant_id"], ["tenants.id"], name=op.f("fk_ai_token_usage_tenant_id"), ondelete="CASCADE"
+        ),
         sa.ForeignKeyConstraint(
             ["user_id"], ["users.id"], name=op.f("fk_ai_token_usage_user_id"), ondelete="CASCADE"
         ),
-        sa.ForeignKeyConstraint(["session_id"], ["ai_chat_sessions.id"], name=op.f("fk_ai_token_usage_session_id")),
+        sa.ForeignKeyConstraint(
+            ["session_id"], ["ai_chat_sessions.id"], name=op.f("fk_ai_token_usage_session_id"), ondelete="SET NULL"
+        ),
     )
     op.create_index("ix_ai_token_usage_tenant_id", "ai_token_usage", ["tenant_id"])
     op.create_index("ix_ai_token_usage_user_id", "ai_token_usage", ["user_id"])

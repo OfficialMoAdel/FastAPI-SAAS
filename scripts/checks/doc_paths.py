@@ -97,6 +97,21 @@ ALLOWLIST: dict[str, str] = {
     "src/migrations/versions/2d75ef82a66a_add_notification_preferences_to_user_.py": (
         "Squashed into a later revision; the original per-revision filename is recorded for history only."
     ),
+    # --- Phase 2.3.1: AttackDetectionMiddleware retired in favor of edge WAF; ADRs 0008/0009/0011/0024
+    # remain as historical records of the regex-bound & pruning decisions prior to retirement.
+    "src/app/middleware/attack_detection.py": "Retired in Phase 2.3.1 (edge WAF owns request attack scanning).",
+    "src/app/middleware/attack_scan_linear.py": "Retired in Phase 2.3.1 alongside attack_detection.py.",
+    "tests/benchmarks/test_attack_scan_subset.py": "Retired in Phase 2.3.1 alongside attack_detection.py.",
+    "tests/unit/middleware/test_attack_detection.py": "Retired in Phase 2.3.1 alongside attack_detection.py.",
+    "tests/unit/middleware/test_attack_pruning_differential.py": (
+        "Retired in Phase 2.3.1 alongside attack_detection.py."
+    ),
+    "tests/unit/middleware/test_attack_pruning_kill_switch.py": "Retired in Phase 2.3.1 alongside attack_detection.py.",
+    "tests/e2e/core/security/test_attack_scan_bounds_e2e.py": "Retired in Phase 2.3.1 alongside attack_detection.py.",
+    "tests/unit/middleware/test_attack_scan_method_gate.py": "Retired in Phase 2.3.1 alongside attack_detection.py.",
+    "tests/unit/middleware/test_attack_scan_linear_differential.py": (
+        "Retired in Phase 2.3.1 alongside attack_scan_linear.py."
+    ),
 }
 
 

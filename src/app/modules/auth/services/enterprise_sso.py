@@ -7,6 +7,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.db.rls import bypass_rls
@@ -74,7 +75,7 @@ def _validate_protocol_fields(
 
 
 def _encrypt_optional(value: str | None) -> bytes | None:
-    if value is None:
+    if value is None or not value.strip():
         return None
     return get_encryption().encrypt_column(value).encode("utf-8")
 
@@ -132,7 +133,11 @@ class EnterpriseSSOService:
             attribute_mapping=dict(data.attribute_mapping) if data.attribute_mapping is not None else None,
         )
         self.db.add(row)
-        await self.db.commit()
+        try:
+            await self.db.commit()
+        except IntegrityError as exc:
+            await self.db.rollback()
+            raise DuplicateError("email_domain", data.email_domain) from exc
         await self.db.refresh(row)
 
         await audit(
@@ -211,9 +216,13 @@ class EnterpriseSSOService:
             "saml_sso_url",
             "attribute_mapping",
         )
+        non_nullable_fields = {"display_name", "email_domain", "is_enabled"}
         for name in plain_fields:
-            if name in fields:
-                setattr(row, name, fields[name])
+            if name not in fields:
+                continue
+            if fields[name] is None and name in non_nullable_fields:
+                continue
+            setattr(row, name, fields[name])
 
         if "client_id" in fields:
             row.client_id_encrypted = _encrypt_optional(fields["client_id"])
@@ -232,7 +241,11 @@ class EnterpriseSSOService:
         )
 
         row.updated_at = datetime.now(UTC)
-        await self.db.commit()
+        try:
+            await self.db.commit()
+        except IntegrityError as exc:
+            await self.db.rollback()
+            raise DuplicateError("email_domain", row.email_domain) from exc
         await self.db.refresh(row)
 
         await audit(
@@ -295,7 +308,7 @@ class EnterpriseSSOService:
 
         provider, tenant_slug = found
         login_url = (
-            provider.saml_sso_url
+            (provider.saml_sso_url or provider.saml_metadata_url)
             if provider.protocol == EnterpriseSSOProtocol.SAML.value
             else (provider.authorization_url or provider.issuer_url)
         )

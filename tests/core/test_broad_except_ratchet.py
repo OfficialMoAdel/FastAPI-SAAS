@@ -263,7 +263,17 @@ import count_broad_excepts as counter  # noqa: E402
 #: modules/posts/, modules/tasks/, billing/routers/, core/utils/cache/decorator.py,
 #: fixed-window fallback branches, and Tenant.feature_flags JSONB storage.
 #: Re-measured with scripts/count_broad_excepts.py.
-BROAD_EXCEPT_BASELINE = 371
+#: 371 -> 374. Raised, deliberately and RE-MEASURED, by three fault-isolation
+#: boundaries added in the Phase 4 review remediation:
+#:   * core/observability/instrumentation.py::_safe_instrument (1) - a third-party
+#:     OTel instrumentor error must not abort remaining instrumentors or app startup.
+#:   * core/observability/instrumentation.py::shutdown_opentelemetry (1) - teardown
+#:     must not mask remaining lifespan shutdown phases.
+#:   * core/events/outbox.py::drain_outbox_batch (1) - one bad event in a batch
+#:     must record retry/DLQ bookkeeping instead of rolling back already-published
+#:     rows in the same commit.
+#: Re-measured with scripts/count_broad_excepts.py.
+BROAD_EXCEPT_BASELINE = 374
 
 #: The files muse 22 triaged. BLE001 is enforced on each (the per-file-ignores
 #: in pyproject.toml no longer blanket-exempt them), so these are also the

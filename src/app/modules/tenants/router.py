@@ -8,7 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep, get_current_superuser
 from src.app.core.db.database import async_get_db
-from src.app.core.rbac.dependencies import requires_permission
+from src.app.core.principal import AuthContext, get_auth_context
+from src.app.core.rbac.dependencies import has_permission_cached, requires_permission
 from src.app.core.rbac.permissions import Permission
 from src.app.core.tenancy.context import require_tenant_match
 from src.app.modules.tenants import (
@@ -52,6 +53,28 @@ def get_gdpr_service_dep(db: AsyncSession = Depends(async_get_db)) -> GDPRServic
 def get_membership_service_dep(db: AsyncSession = Depends(async_get_db)) -> TenantMembershipService:
     """Dependency injection factory for TenantMembershipService (keeps service Depends-free)."""
     return get_tenant_membership_service(db)
+
+
+async def _require_tenant_admin_or_superuser(
+    tenant_id: UUID,
+    auth_context: AuthContext = Depends(get_auth_context),
+) -> None:
+    """Allow either a platform superuser (cross-tenant operator on /api/v1/tenants)
+    or a tenant-bound principal holding ``Permission.TENANT_UPDATE`` for ``tenant_id``.
+    """
+    user = auth_context.user
+    if user.is_superuser and user.is_active and getattr(user, "api_key_id", None) is None:
+        if auth_context.tenant and str(auth_context.tenant.tenant_id) != str(tenant_id):
+            raise ForbiddenException("Bound tenant header does not match target tenant_id.")
+        return
+
+    if not auth_context.tenant:
+        raise ForbiddenException("Tenant context is required.")
+    require_tenant_match(tenant_id, resource="Tenant", key=tenant_id)
+    if user.id is None:
+        raise ForbiddenException("User ID is required.")
+    if not await has_permission_cached(int(user.id), tenant_id, Permission.TENANT_UPDATE.value):
+        raise ForbiddenException(f"Permission denied: {Permission.TENANT_UPDATE.value}")
 
 
 TenantServiceDep = Annotated[TenantService, Depends(get_tenant_service)]
@@ -209,7 +232,7 @@ async def reactivate_tenant(
 @router.get(
     "/{tenant_id}/export",
     response_model=GDPRTenantExportResponse,
-    dependencies=[Depends(requires_permission(Permission.TENANT_UPDATE))],
+    dependencies=[Depends(_require_tenant_admin_or_superuser)],
 )
 async def export_tenant_data(
     tenant_id: UUID,
@@ -217,10 +240,6 @@ async def export_tenant_data(
     gdpr: GDPRService = Depends(get_gdpr_service_dep),
 ) -> dict[str, Any]:
     """Export a tenant's workspace data bundle for GDPR portability (P4.4.3)."""
-    if not ctx.is_superuser:
-        require_tenant_match(tenant_id, resource="Tenant", key=tenant_id)
-        if str(ctx.user.tenant_id) != str(tenant_id):
-            raise ForbiddenException("You do not have permission to export this tenant.")
     return await gdpr.export_tenant_data(tenant_id=tenant_id, actor_user_id=ctx.user_id)
 
 
@@ -243,7 +262,7 @@ async def offboard_tenant(
 @router.get(
     "/{tenant_id}/memberships",
     response_model=TenantMembershipList,
-    dependencies=[Depends(requires_permission(Permission.TENANT_UPDATE))],
+    dependencies=[Depends(_require_tenant_admin_or_superuser)],
 )
 async def list_tenant_memberships(
     tenant_id: UUID,
@@ -252,16 +271,19 @@ async def list_tenant_memberships(
     memberships: TenantMembershipService = Depends(get_membership_service_dep),
 ) -> dict[str, Any]:
     """List multi-org memberships inside ``tenant_id`` (P4.4.4)."""
-    if not ctx.is_superuser:
-        require_tenant_match(tenant_id, resource="Tenant", key=tenant_id)
-    return await memberships.list_members(tenant_id=tenant_id, status=status_filter)
+    return await memberships.list_members(
+        tenant_id=tenant_id,
+        status=status_filter,
+        actor_user_id=ctx.user_id,
+        actor_is_superuser=ctx.is_superuser,
+    )
 
 
 @router.post(
     "/{tenant_id}/memberships",
     response_model=TenantMembershipRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(requires_permission(Permission.TENANT_UPDATE))],
+    dependencies=[Depends(_require_tenant_admin_or_superuser)],
 )
 async def add_tenant_membership(
     tenant_id: UUID,
@@ -269,16 +291,19 @@ async def add_tenant_membership(
     ctx: RequestContextDep,
     memberships: TenantMembershipService = Depends(get_membership_service_dep),
 ) -> dict[str, Any]:
-    """Grant an existing user membership in ``tenant_id`` with an optional role (P4.4.4)."""
-    if not ctx.is_superuser:
-        require_tenant_match(tenant_id, resource="Tenant", key=tenant_id)
-    return await memberships.add_member(tenant_id=tenant_id, data=body, actor_user_id=ctx.user_id)
+    """Grant a user membership in ``tenant_id`` with an optional role (P4.4.4)."""
+    return await memberships.add_member(
+        tenant_id=tenant_id,
+        data=body,
+        actor_user_id=ctx.user_id,
+        actor_is_superuser=ctx.is_superuser,
+    )
 
 
 @router.patch(
     "/{tenant_id}/memberships/{user_id}",
     response_model=TenantMembershipRead,
-    dependencies=[Depends(requires_permission(Permission.TENANT_UPDATE))],
+    dependencies=[Depends(_require_tenant_admin_or_superuser)],
 )
 async def update_tenant_membership(
     tenant_id: UUID,
@@ -288,20 +313,19 @@ async def update_tenant_membership(
     memberships: TenantMembershipService = Depends(get_membership_service_dep),
 ) -> dict[str, Any]:
     """Update a user's membership role, status, or default workspace flag (P4.4.4)."""
-    if not ctx.is_superuser:
-        require_tenant_match(tenant_id, resource="Tenant", key=tenant_id)
     return await memberships.update_member(
         tenant_id=tenant_id,
         user_id=user_id,
         data=body,
         actor_user_id=ctx.user_id,
+        actor_is_superuser=ctx.is_superuser,
     )
 
 
 @router.delete(
     "/{tenant_id}/memberships/{user_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(requires_permission(Permission.TENANT_UPDATE))],
+    dependencies=[Depends(_require_tenant_admin_or_superuser)],
 )
 async def remove_tenant_membership(
     tenant_id: UUID,
@@ -310,7 +334,10 @@ async def remove_tenant_membership(
     memberships: TenantMembershipService = Depends(get_membership_service_dep),
 ) -> None:
     """Revoke a user's membership and per-tenant role grants in ``tenant_id`` (P4.4.4)."""
-    if not ctx.is_superuser:
-        require_tenant_match(tenant_id, resource="Tenant", key=tenant_id)
-    await memberships.remove_member(tenant_id=tenant_id, user_id=user_id, actor_user_id=ctx.user_id)
+    await memberships.remove_member(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        actor_user_id=ctx.user_id,
+        actor_is_superuser=ctx.is_superuser,
+    )
     return None

@@ -99,7 +99,8 @@ async def recover_stuck_notifications(ctx: dict[str, Any]) -> int:
     max_retries: int = _svc_attr("NOTIFICATION_MAX_RECOVERY_RETRIES", NOTIFICATION_MAX_RECOVERY_RETRIES)
     batch_liveness = _svc_attr("_notifications_jobs_live", _notifications_jobs_live)
 
-    recovered = 0
+    reenqueued = 0
+    swept_failed = 0
     cutoff_time = datetime.now(UTC) - timedelta(hours=max_age_hours)
 
     from src.app.core.db.database import get_db_context
@@ -148,10 +149,10 @@ async def recover_stuck_notifications(ctx: dict[str, Any]) -> int:
                             notification.subject,
                             persisted_body,
                             str(notification.tenant_id) if notification.tenant_id else None,
-                            _job_id=f"{notification.id}:recovery:{next_retry}",
+                            _job_id=str(notification.id),
                         )
                         notification.retry_count = next_retry
-                        recovered += 1
+                        reenqueued += 1
                         log.info(
                             "notification_recovery_reenqueued",
                             notification_id=str(notification.id),
@@ -168,13 +169,19 @@ async def recover_stuck_notifications(ctx: dict[str, Any]) -> int:
                 notification.status = NotificationStatus.FAILED
                 notification.error_message = "Recovery window exhausted"
                 notification.error_kind = ERROR_KIND_RECOVERY_EXHAUSTED
-                recovered += 1
+                swept_failed += 1
 
+            recovered = reenqueued + swept_failed
             if recovered > 0:
                 await db.commit()
 
     if recovered > 0:
-        log.info("Recovered stuck notifications (swept to FAILED)", count=recovered)
+        log.info(
+            "Recovered stuck notifications",
+            count=recovered,
+            reenqueued=reenqueued,
+            swept_failed=swept_failed,
+        )
 
     return recovered
 

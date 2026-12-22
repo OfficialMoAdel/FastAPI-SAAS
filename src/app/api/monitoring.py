@@ -405,6 +405,11 @@ async def metrics_export(request: Request = None) -> str | JSONResponse:  # type
     and safe only because of the superuser gate; see
     :func:`_metrics_error_response`.
     """
+    if not settings.observability.PROMETHEUS_ENABLED:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"detail": "Prometheus metrics export is disabled"},
+        )
     try:
         metrics = get_r1_metrics()
         return metrics.export_prometheus()
@@ -420,6 +425,11 @@ async def metrics_json(request: Request = None) -> dict[str, Any] | JSONResponse
     failure the envelope mirrors ``/metrics``: full text under
     ``error_detail``, reachable only by a superuser.
     """
+    if not settings.observability.PROMETHEUS_ENABLED:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"detail": "Prometheus metrics export is disabled"},
+        )
     try:
         metrics = get_r1_metrics()
         return metrics.get_all_metrics()

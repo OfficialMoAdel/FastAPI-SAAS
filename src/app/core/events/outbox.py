@@ -18,11 +18,10 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
-from redis.exceptions import RedisError
 from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 from uuid6 import uuid7
@@ -31,7 +30,7 @@ from src.app.core.db.database import Base
 from src.app.core.events.priority import EventPriority
 from src.app.core.logger import get_logger
 from src.app.core.tenancy.context import get_current_tenant
-from src.app.shared.exceptions import AppException
+from src.app.core.tenancy.lifecycle import bind_tenant, fabricate_job_tenant, preserved_tenant
 
 logger = get_logger(__name__)
 
@@ -68,7 +67,6 @@ class OutboxEvent(Base, kw_only=True):
         PG_UUID(as_uuid=True),
         ForeignKey("tenants.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     event_name: Mapped[str] = mapped_column(String(128), nullable=False)
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default_factory=dict)
@@ -100,6 +98,7 @@ class OutboxEvent(Base, kw_only=True):
         ),
         Index(
             "uq_outbox_events_idempotency_key",
+            "tenant_id",
             "idempotency_key",
             unique=True,
             postgresql_where=text("idempotency_key IS NOT NULL"),
@@ -122,7 +121,7 @@ def _resolve_outbox_tenant_id(tenant_id: UUID | str | None) -> UUID:
     if isinstance(tenant_id, UUID):
         return tenant_id
     if isinstance(tenant_id, str) and tenant_id.strip():
-        return UUID(tenant_id)
+        return UUID(tenant_id.strip())
     active = get_current_tenant()
     if active is not None and getattr(active, "id", None) is not None:
         return UUID(str(active.id))
@@ -150,15 +149,20 @@ async def enqueue_outbox_event(
     If ``idempotency_key`` already exists in ``outbox_events``, returns the
     existing row without inserting a duplicate.
     """
+    resolved_tenant = _resolve_outbox_tenant_id(tenant_id)
     if idempotency_key:
         existing = (
-            await db.execute(select(OutboxEvent).where(OutboxEvent.idempotency_key == idempotency_key))
+            await db.execute(
+                select(OutboxEvent).where(
+                    OutboxEvent.tenant_id == resolved_tenant,
+                    OutboxEvent.idempotency_key == idempotency_key,
+                )
+            )
         ).scalar_one_or_none()
         if existing is not None:
             return existing
 
-    resolved_tenant = _resolve_outbox_tenant_id(tenant_id)
-    priority_val = priority.value if isinstance(priority, EventPriority) else str(priority)
+    priority_val = priority.value if isinstance(priority, EventPriority) else str(priority).upper()
     row = OutboxEvent(
         tenant_id=resolved_tenant,
         event_name=event_name,
@@ -167,6 +171,24 @@ async def enqueue_outbox_event(
         idempotency_key=idempotency_key,
         max_attempts=max(1, max_attempts),
     )
+    if idempotency_key:
+        try:
+            async with db.begin_nested():
+                db.add(row)
+                await db.flush()
+            return row
+        except IntegrityError:
+            existing = (
+                await db.execute(
+                    select(OutboxEvent).where(
+                        OutboxEvent.tenant_id == resolved_tenant,
+                        OutboxEvent.idempotency_key == idempotency_key,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                return existing
+            raise
     db.add(row)
     return row
 
@@ -177,6 +199,8 @@ OutboxPublisher = Callable[[str, dict[str, Any], EventPriority], Awaitable[None]
 async def _default_publish(event_name: str, payload: dict[str, Any], priority: EventPriority) -> None:
     from src.app.core.events import event_bus
 
+    if not event_bus.get_handlers(event_name):
+        raise RuntimeError(f"No event handler registered for {event_name!r}")
     await event_bus.publish(event_name, payload, priority=priority)
 
 
@@ -216,31 +240,25 @@ async def drain_outbox_batch(
     for row in rows:
         row.attempts += 1
         try:
-            priority_enum = EventPriority(row.priority)
+            priority_enum = EventPriority(str(row.priority).upper())
         except ValueError:
             priority_enum = EventPriority.NORMAL
 
         envelope_payload = dict(row.payload or {})
         envelope_payload.setdefault("_outbox_id", str(row.id))
-        if row.tenant_id != SYSTEM_TENANT_UUID:
-            envelope_payload.setdefault("tenant_id", str(row.tenant_id))
+        if row.tenant_id != SYSTEM_TENANT_UUID and not envelope_payload.get("tenant_id"):
+            envelope_payload["tenant_id"] = str(row.tenant_id)
 
         try:
-            await publish_fn(row.event_name, envelope_payload, priority_enum)
+            with preserved_tenant():
+                if row.tenant_id != SYSTEM_TENANT_UUID:
+                    bind_tenant(fabricate_job_tenant(row.tenant_id))
+                await publish_fn(row.event_name, envelope_payload, priority_enum)
             row.status = OutboxStatus.PUBLISHED.value
             row.published_at = current_time
             row.last_error = None
             published += 1
-        except (
-            RedisError,
-            SQLAlchemyError,
-            AppException,
-            RuntimeError,
-            OSError,
-            TimeoutError,
-            ValueError,
-            TypeError,
-        ) as exc:
+        except Exception as exc:
             row.last_error = str(exc)[:1000]
             if row.attempts >= row.max_attempts:
                 row.status = OutboxStatus.DEAD_LETTERED.value

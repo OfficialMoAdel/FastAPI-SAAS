@@ -149,9 +149,11 @@ async def get_template_content(
             assert env.loader is not None
             raw_source, _, _ = await to_thread(env.loader.get_source, env, template_file)
             data = (subject, raw_source)
+        except ValueError:
+            raise
         except Exception as e:
             log.error("template_load_failed", template_name=template_name, error=str(e))
-            raise ValueError(f"Template '{template_name}' not found")
+            raise ValueError(f"Template '{template_name}' not found") from e
 
     await store_cached(tenant_id, template_name, data)
     return data

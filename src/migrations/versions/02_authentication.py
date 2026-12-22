@@ -71,7 +71,9 @@ def upgrade() -> None:
     )
     op.create_index("ix_passkey_credentials_tenant_id", "passkey_credentials", ["tenant_id"])
     op.create_index("ix_passkey_credentials_user_id", "passkey_credentials", ["user_id"])
-    op.create_index("ix_passkey_credentials_credential_id_hash", "passkey_credentials", ["credential_id_hash"])
+    op.create_index(
+        "ix_passkey_credentials_credential_id_hash", "passkey_credentials", ["credential_id_hash"], unique=True
+    )
 
     # ===== MAGIC_LINKS =====
     op.create_table(
@@ -242,8 +244,6 @@ def upgrade() -> None:
         sa.UniqueConstraint("email_domain", name="uq_tenant_sso_providers_email_domain"),
         sa.CheckConstraint("protocol IN ('oidc', 'saml')", name="ck_tenant_sso_providers_protocol_valid"),
     )
-    op.create_index("ix_tenant_sso_providers_tenant_id", "tenant_sso_providers", ["tenant_id"])
-    op.create_index("ix_tenant_sso_providers_email_domain", "tenant_sso_providers", ["email_domain"])
     op.create_index("idx_tenant_sso_providers_tenant_enabled", "tenant_sso_providers", ["tenant_id", "is_enabled"])
 
 

@@ -304,7 +304,10 @@ async def shutdown(ctx: Worker) -> None:
     if isinstance(ctx, dict):
         token = ctx.pop("_container_token", None)
         if token is not None:
-            reset_active_container(token)
+            try:
+                reset_active_container(token)
+            except ValueError as e:
+                logger.warning("Worker container reset failed", error=str(e))
         ctx.pop("container", None)
 
     try:

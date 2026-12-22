@@ -489,7 +489,7 @@ def check(predicates: tuple[Predicate, ...], all_indexes: dict[str, list[Index]]
 # it is written on every delivery attempt and every retry, so the read saving
 # has to earn that. See docs/structure/INDEX_PREDICATE_AUDIT.md.
 ACKNOWLEDGED_GAPS: dict[str, str] = {
-    "ai.service.py:ChatSessionService.get_user_sessions": (
+    "ai.sessions.py:ChatSessionService.get_user_sessions": (
         "AIChatSession has only single-column indexes; the query filters both "
         "tenant_id and user_id so neither alone is a 2-column lookup. Cheap to "
         "add: sessions are capped at MAX_SESSIONS_PER_TENANT=100."

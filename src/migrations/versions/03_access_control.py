@@ -162,8 +162,6 @@ def upgrade() -> None:
         sa.UniqueConstraint("tenant_id", "user_id", name="uq_tenant_memberships_tenant_user"),
         sa.CheckConstraint("status IN ('active', 'suspended', 'revoked')", name="ck_tenant_memberships_status_valid"),
     )
-    op.create_index("ix_tenant_memberships_tenant_id", "tenant_memberships", ["tenant_id"])
-    op.create_index("ix_tenant_memberships_user_id", "tenant_memberships", ["user_id"])
     op.create_index("ix_tenant_memberships_role_id", "tenant_memberships", ["role_id"])
     op.create_index("idx_tenant_memberships_user_status", "tenant_memberships", ["user_id", "status"])
     op.create_index("idx_tenant_memberships_tenant_status", "tenant_memberships", ["tenant_id", "status"])

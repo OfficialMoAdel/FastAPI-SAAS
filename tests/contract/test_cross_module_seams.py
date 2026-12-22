@@ -264,12 +264,12 @@ class TestBusSurface:
         directions are silent, so the counts are pinned to the tree.
         """
         registered, published = gate.scan_bus()
-        assert len(registered) == 14, (
-            f"registry scan found {len(registered)} events, expected 14: {sorted(registered)}\n"
+        assert len(registered) == 15, (
+            f"registry scan found {len(registered)} events, expected 15: {sorted(registered)}\n"
             "If a handler was added or removed, update the count and "
             "DEAD_SUBSCRIPTION_CEILING together."
         )
-        assert published == {"auth.login_issued", "notification.request", "user.created"}, (
+        assert published == {"auth.login_issued", "notification.request", "tenant.offboarded", "user.created"}, (
             f"publication scan found {sorted(published)}; the bus's own failure mode is "
             "silence, so an empty or partial scan measures nothing"
         )

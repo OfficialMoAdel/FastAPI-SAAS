@@ -295,7 +295,7 @@ def upgrade() -> None:
         sa.Column("tenant_id", sa.UUID(), nullable=False),
         sa.Column("event_name", sa.String(length=128), nullable=False),
         sa.Column("payload", postgresql.JSONB(astext_type=sa.Text()), nullable=False, server_default=sa.text("'{}'")),
-        sa.Column("priority", sa.String(length=16), nullable=False, server_default=sa.text("'normal'")),
+        sa.Column("priority", sa.String(length=16), nullable=False, server_default=sa.text("'NORMAL'")),
         sa.Column("idempotency_key", sa.String(length=128), nullable=True),
         sa.Column("status", sa.String(length=24), nullable=False, server_default=sa.text("'pending'")),
         sa.Column("attempts", sa.Integer(), nullable=False, server_default=sa.text("0")),
@@ -313,7 +313,6 @@ def upgrade() -> None:
             name=op.f("ck_outbox_events_status_valid"),
         ),
     )
-    op.create_index("ix_outbox_events_tenant_id", "outbox_events", ["tenant_id"])
     op.create_index(
         "idx_outbox_events_pending_due",
         "outbox_events",
@@ -323,7 +322,7 @@ def upgrade() -> None:
     op.create_index(
         "uq_outbox_events_idempotency_key",
         "outbox_events",
-        ["idempotency_key"],
+        ["tenant_id", "idempotency_key"],
         unique=True,
         postgresql_where=sa.text("idempotency_key IS NOT NULL"),
     )

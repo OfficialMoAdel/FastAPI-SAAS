@@ -161,10 +161,10 @@ class TenantMembership(Base, kw_only=True):
         init=False,
     )
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
     )
     user_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     role_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("roles.id", ondelete="SET NULL"), index=True, nullable=True, default=None

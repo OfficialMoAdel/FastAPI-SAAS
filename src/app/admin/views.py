@@ -7,7 +7,7 @@ from src.app.core.config import settings
 from src.app.core.security.password import _normalize_secret
 from src.app.modules.audit_logs.models import AuditLog
 from src.app.modules.billing.models import SubscriptionPlan
-from src.app.modules.billing.schemas import SubscriptionPlanCreate, SubscriptionPlanUpdate
+from src.app.modules.billing.schemas import SubscriptionPlanCreateInternal, SubscriptionPlanUpdate
 from src.app.modules.feature_flags.models import FeatureFlag
 from src.app.modules.feature_flags.schemas import FeatureFlagCreate, FeatureFlagUpdate
 from src.app.modules.tenants.models import Tenant
@@ -81,7 +81,7 @@ def register_admin_views(admin: CRUDAdmin) -> None:
 
     admin.add_view(
         model=SubscriptionPlan,
-        create_schema=SubscriptionPlanCreate,
+        create_schema=SubscriptionPlanCreateInternal,
         update_schema=SubscriptionPlanUpdate,
         allowed_actions={"view", "create", "update"},
     )

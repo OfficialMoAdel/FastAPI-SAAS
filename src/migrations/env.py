@@ -40,6 +40,7 @@ target_metadata = Base.metadata
 # default reflection comparator.
 _PG_MANAGED_INDEXES: frozenset[str] = frozenset(
     {
+        "idx_audit_details_gin",
         "idx_audit_logs_tenant_created_id",
         "idx_delivery_tenant_status_created",
         "idx_files_tenant_created",
@@ -105,9 +106,10 @@ def _filter_ops(op_list: list[Any]) -> list[Any]:
 def _process_revision_directives(ctx: Any, revision: Any, directives: list[Any]) -> None:
     """Ignore non-structural table/column comments (e.g. RLS table comments from 08)."""
     for script in directives:
-        upgrade_ops = getattr(script, "upgrade_ops", None)
-        if upgrade_ops is not None:
-            upgrade_ops.ops = _filter_ops(list(upgrade_ops.ops))
+        for attr in ("upgrade_ops", "downgrade_ops"):
+            op_container = getattr(script, attr, None)
+            if op_container is not None:
+                op_container.ops = _filter_ops(list(op_container.ops))
 
 
 def run_migrations_offline() -> None:

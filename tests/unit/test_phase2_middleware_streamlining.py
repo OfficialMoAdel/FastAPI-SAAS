@@ -152,16 +152,47 @@ class TestP23IpFilterDecommissioned:
             patch.object(settings.security, "IP_WHITELIST_ENABLED", True),
             patch.object(settings.security, "AUTO_BAN_ENABLED", False),
             patch(
-                "src.app.core.guard.ip_rules.ip_filter_service.is_whitelisted",
-                AsyncMock(return_value=True),
-            ) as white_spy,
+                "src.app.core.guard.ip_rules.ip_filter_service.check_ip_status",
+                AsyncMock(return_value=(False, True)),
+            ) as status_spy,
         ):
             outcome = await svc.evaluate(request)
 
-        white_spy.assert_awaited_once_with("10.20.30.40")
+        status_spy.assert_awaited_once_with("10.20.30.40")
         assert outcome.action == "admit"
         assert outcome.client_ip == "10.20.30.40"
         assert outcome.verdict is not None and outcome.verdict.bypassed is True
+
+    @pytest.mark.asyncio
+    async def test_request_admission_whitelist_lookup_degrades_on_redis_outage(self) -> None:
+        from redis.exceptions import RedisError
+
+        svc = RequestAdmissionService()
+        request = MagicMock()
+        request.url.path = "/api/v1/account/refresh"
+        request.method = "POST"
+        request.headers = {}
+        request.client = SimpleNamespace(host="10.20.30.41")
+        request.state = SimpleNamespace()
+
+        with (
+            patch.object(settings.security, "IP_WHITELIST_BYPASS_RATE_LIMIT", True),
+            patch.object(settings.security, "IP_WHITELIST_ENABLED", True),
+            patch.object(settings.security, "AUTO_BAN_ENABLED", False),
+            patch(
+                "src.app.core.guard.ip_rules.ip_filter_service.check_ip_status",
+                AsyncMock(side_effect=RedisError("redis down")),
+            ),
+            patch.object(
+                svc,
+                "_evaluate_refresh_budget",
+                AsyncMock(return_value=AdmissionOutcome("admit", "10.20.30.41")),
+            ) as fallback_spy,
+        ):
+            outcome = await svc.evaluate(request)
+
+        fallback_spy.assert_awaited_once_with("10.20.30.41")
+        assert outcome.action == "admit"
 
 
 class TestP24QueryProfilerGatingAndSixLayerStack:

@@ -492,22 +492,6 @@ class PricingService(TenantScopedService):
             filters["product_id"] = product_id
         if is_active is not None:
             filters["is_active"] = is_active
-        if product_id is None:
-            # P7 FIX: join pricing -> products so the tenant filter applies
-            # inside ONE paginated query. The previous limit=1000 prefetch
-            # silently truncated tenants with >1000 products AND paid an extra
-            # full-product-table roundtrip per listing request.
-            from src.app.modules.billing.models import Product
-
-            return await crud_pricing.get_multi_joined(
-                db=self.db,
-                offset=offset,
-                limit=limit,
-                schema_to_select=PricingRead,
-                join_filters={"product": {"tenant_id": tid}},
-                join_model=Product,
-                **filters,
-            )
         return await fetch_page_with_total(
             crud_pricing,
             self.db,

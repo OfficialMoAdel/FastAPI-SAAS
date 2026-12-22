@@ -11,6 +11,7 @@ absent.
 from __future__ import annotations
 
 import importlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,6 +39,16 @@ def _try_import(module_path: str) -> Any | None:
         return importlib.import_module(module_path)
     except (ImportError, ValueError):
         return None
+
+
+def _safe_instrument(target: str, fn: Callable[[], None]) -> bool:
+    """Invoke a third-party OTel instrumentor without letting one failure abort startup."""
+    try:
+        fn()
+        return True
+    except Exception as exc:
+        logger.warning("opentelemetry_instrumentation_failed", target=target, error=str(exc))
+        return False
 
 
 def setup_opentelemetry(
@@ -103,6 +114,17 @@ def setup_opentelemetry(
         else:
             logger.warning("otel_otlp_exporter_not_installed", endpoint=otlp_endpoint)
 
+    if _active_provider is not None:
+        logger.debug("opentelemetry_already_initialized", service_name=service_name)
+        return ObservabilityReport(
+            enabled=True,
+            sdk_available=True,
+            service_name=service_name,
+            otlp_endpoint=otlp_endpoint,
+            instrumented=(),
+            skipped=(),
+        )
+
     trace.set_tracer_provider(provider)
     _active_provider = provider
 
@@ -110,35 +132,57 @@ def setup_opentelemetry(
     skipped: list[str] = []
 
     if getattr(obs, "OTEL_INSTRUMENT_FASTAPI", True) and app is not None:
-        mod = _try_import("opentelemetry.instrumentation.fastapi")
-        if mod is not None and hasattr(mod, "FastAPIInstrumentor"):
-            mod.FastAPIInstrumentor.instrument_app(app)
+        already_instrumented = bool(getattr(getattr(app, "state", None), "_otel_instrumented", False))
+        if already_instrumented:
             instrumented.append("fastapi")
         else:
-            skipped.append("fastapi")
+            fastapi_mod = _try_import("opentelemetry.instrumentation.fastapi")
+            if fastapi_mod is not None and hasattr(fastapi_mod, "FastAPIInstrumentor"):
+                fastapi_inst = fastapi_mod.FastAPIInstrumentor
+
+                def _inst_fastapi() -> None:
+                    fastapi_inst.instrument_app(app)
+                    if hasattr(app, "state"):
+                        app.state._otel_instrumented = True
+
+                (instrumented if _safe_instrument("fastapi", _inst_fastapi) else skipped).append("fastapi")
+            else:
+                skipped.append("fastapi")
 
     if getattr(obs, "OTEL_INSTRUMENT_SQLALCHEMY", True) and sqlalchemy_engine is not None:
-        mod = _try_import("opentelemetry.instrumentation.sqlalchemy")
-        if mod is not None and hasattr(mod, "SQLAlchemyInstrumentor"):
+        sa_mod = _try_import("opentelemetry.instrumentation.sqlalchemy")
+        if sa_mod is not None and hasattr(sa_mod, "SQLAlchemyInstrumentor"):
+            sa_inst_cls = sa_mod.SQLAlchemyInstrumentor
             sync_engine = getattr(sqlalchemy_engine, "sync_engine", sqlalchemy_engine)
-            mod.SQLAlchemyInstrumentor().instrument(engine=sync_engine)
-            instrumented.append("sqlalchemy")
+            (
+                instrumented
+                if _safe_instrument("sqlalchemy", lambda: sa_inst_cls().instrument(engine=sync_engine))
+                else skipped
+            ).append("sqlalchemy")
         else:
             skipped.append("sqlalchemy")
 
     if getattr(obs, "OTEL_INSTRUMENT_REDIS", True):
-        mod = _try_import("opentelemetry.instrumentation.redis")
-        if mod is not None and hasattr(mod, "RedisInstrumentor"):
-            mod.RedisInstrumentor().instrument()
-            instrumented.append("redis")
+        redis_mod = _try_import("opentelemetry.instrumentation.redis")
+        if redis_mod is not None and hasattr(redis_mod, "RedisInstrumentor"):
+            redis_inst_cls = redis_mod.RedisInstrumentor
+            (
+                instrumented
+                if _safe_instrument("redis", lambda: redis_inst_cls().instrument())
+                else skipped
+            ).append("redis")
         else:
             skipped.append("redis")
 
     if getattr(obs, "OTEL_INSTRUMENT_HTTPX", True):
-        mod = _try_import("opentelemetry.instrumentation.httpx")
-        if mod is not None and hasattr(mod, "HTTPXClientInstrumentor"):
-            mod.HTTPXClientInstrumentor().instrument()
-            instrumented.append("httpx")
+        httpx_mod = _try_import("opentelemetry.instrumentation.httpx")
+        if httpx_mod is not None and hasattr(httpx_mod, "HTTPXClientInstrumentor"):
+            httpx_inst_cls = httpx_mod.HTTPXClientInstrumentor
+            (
+                instrumented
+                if _safe_instrument("httpx", lambda: httpx_inst_cls().instrument())
+                else skipped
+            ).append("httpx")
         else:
             skipped.append("httpx")
 
@@ -159,6 +203,24 @@ def setup_opentelemetry(
     )
 
 
+def instrument_fastapi_app(settings_obj: Any, app: Any) -> bool:
+    """Attach ``FastAPIInstrumentor`` before lifespan starts (Starlette forbids add_middleware after start)."""
+    obs = getattr(settings_obj, "observability", None)
+    if obs is None or not getattr(obs, "OTEL_ENABLED", False) or not getattr(obs, "OTEL_INSTRUMENT_FASTAPI", True):
+        return False
+    if app is None or getattr(getattr(app, "state", None), "_otel_instrumented", False):
+        return False
+    mod = _try_import("opentelemetry.instrumentation.fastapi")
+    if mod is None or not hasattr(mod, "FastAPIInstrumentor"):
+        return False
+    def _inst_fastapi_pre() -> None:
+        mod.FastAPIInstrumentor.instrument_app(app)
+        if hasattr(app, "state"):
+            app.state._otel_instrumented = True
+
+    return _safe_instrument("fastapi", _inst_fastapi_pre)
+
+
 def shutdown_opentelemetry() -> None:
     """Flush and shut down the active OpenTelemetry ``TracerProvider`` if initialized."""
     global _active_provider
@@ -167,12 +229,13 @@ def shutdown_opentelemetry() -> None:
     if provider is not None and hasattr(provider, "shutdown"):
         try:
             provider.shutdown()
-        except (RuntimeError, OSError, TimeoutError, ValueError) as exc:
+        except Exception as exc:
             logger.warning("opentelemetry_shutdown_failed", error=str(exc))
 
 
 __all__ = [
     "ObservabilityReport",
+    "instrument_fastapi_app",
     "setup_opentelemetry",
     "shutdown_opentelemetry",
 ]

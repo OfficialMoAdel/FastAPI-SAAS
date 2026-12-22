@@ -11,6 +11,7 @@ noise, and the measured noise floor here is 7.1x run-to-run on identical code
 from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -127,6 +128,15 @@ async def test_benchmark_pattern_invalidation():
         (i + 1 if i < scan_calls_needed - 1 else 0, []) for i in range(scan_calls_needed)
     ]
 
+    async def _legacy_scan_delete(client: Any, pattern: str) -> None:
+        cursor = 0
+        while True:
+            cursor, keys = await client.scan(cursor=cursor, match=pattern, count=100)
+            if keys:
+                await client.delete(*keys)
+            if cursor == 0:
+                break
+
     async def scan_arm() -> None:
         # Re-arm the side_effect list on every call. The protocol runs warmup
         # plus repetitions x iterations calls against a shared mock, and a list
@@ -135,8 +145,7 @@ async def test_benchmark_pattern_invalidation():
         # assignment and sits inside the timed window; it is ~100ns against a
         # 1000-roundtrip loop, so it cannot move the number.
         mock_client.scan.side_effect = scan_batches
-        with patch("src.app.core.utils.cache.client", mock_client):
-            await cache._delete_keys_by_pattern("pattern:*")
+        await _legacy_scan_delete(mock_client, "pattern:*")
 
     scan_result = await protocol.measure_async(scan_arm, name="invalid_old_scan_1m", iterations=1, warmup=1)
 

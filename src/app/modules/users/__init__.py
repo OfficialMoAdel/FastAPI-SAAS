@@ -50,17 +50,43 @@ if TYPE_CHECKING:
 
 
 async def _users_token_version_lookup(username_or_email: str) -> int | None:
+    from sqlalchemy import func, select
+
     from src.app.core.db.database import local_session
+    from src.app.core.db.rls import bypass_rls
+    from src.app.core.tenancy.context import get_current_tenant
+    from src.app.modules.tenants.models import TenantMembership
     from src.app.modules.users.crud import crud_users
+    from src.app.modules.users.models import User
 
     async with local_session() as session:
         if "@" in username_or_email:
             user = await crud_users.get(session, email=username_or_email)
         else:
             user = await crud_users.get(session, username=username_or_email)
-    if not user:
-        return None
-    return user.get("token_version")
+        if user:
+            return user.get("token_version")
+
+        # Multi-org workspace fallback (P4.4.4): a user whose home tenant differs
+        # from the active workspace tenant is still authenticated if they hold an
+        # active TenantMembership row for the active tenant.
+        active_tenant = get_current_tenant()
+        if not active_tenant:
+            return None
+        ident_col = User.email if "@" in username_or_email else User.username
+        async with bypass_rls(session, reason="Multi-org token_version lookup for active workspace member"):
+            stmt = (
+                select(User.token_version)
+                .join(TenantMembership, TenantMembership.user_id == User.id)
+                .where(
+                    func.lower(ident_col) == username_or_email.lower(),
+                    User.is_deleted.is_(False),
+                    TenantMembership.tenant_id == active_tenant.tenant_id,
+                    TenantMembership.status == "active",
+                )
+                .limit(1)
+            )
+            return (await session.execute(stmt)).scalar_one_or_none()
 
 
 async def _users_tenant_lookup(username_or_email: str, db: Any) -> Any | None:

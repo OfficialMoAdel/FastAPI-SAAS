@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
+
+_DOMAIN_LABEL_RE = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
 
 
 class EnterpriseSSOProtocol(StrEnum):
@@ -19,8 +23,23 @@ class EnterpriseSSOProtocol(StrEnum):
 
 def _normalize_domain(value: str) -> str:
     cleaned = value.strip().lower().lstrip("@")
-    if not cleaned or "." not in cleaned or "@" in cleaned or " " in cleaned:
+    if not cleaned or len(cleaned) > 253 or "." not in cleaned:
         raise ValueError("email_domain must be a valid domain name (e.g. 'acme.com')")
+    labels = cleaned.split(".")
+    if len(labels) < 2 or not all(_DOMAIN_LABEL_RE.match(label) for label in labels):
+        raise ValueError("email_domain must be a valid domain name (e.g. 'acme.com')")
+    return cleaned
+
+
+def _validate_https_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError("Enterprise SSO URLs must be valid absolute https:// URLs")
     return cleaned
 
 
@@ -53,6 +72,18 @@ class EnterpriseSSOProviderCreate(BaseModel):
     def validate_domain(cls, value: str) -> str:
         return _normalize_domain(value)
 
+    @field_validator(
+        "issuer_url",
+        "authorization_url",
+        "token_url",
+        "jwks_url",
+        "saml_metadata_url",
+        "saml_sso_url",
+    )
+    @classmethod
+    def validate_urls(cls, value: str | None) -> str | None:
+        return _validate_https_url(value)
+
 
 class EnterpriseSSOProviderUpdate(BaseModel):
     """Partial update for a tenant-scoped enterprise SSO provider."""
@@ -79,6 +110,18 @@ class EnterpriseSSOProviderUpdate(BaseModel):
     @classmethod
     def validate_domain(cls, value: str | None) -> str | None:
         return _normalize_domain(value) if value is not None else None
+
+    @field_validator(
+        "issuer_url",
+        "authorization_url",
+        "token_url",
+        "jwks_url",
+        "saml_metadata_url",
+        "saml_sso_url",
+    )
+    @classmethod
+    def validate_urls(cls, value: str | None) -> str | None:
+        return _validate_https_url(value)
 
 
 class EnterpriseSSOProviderRead(BaseModel):

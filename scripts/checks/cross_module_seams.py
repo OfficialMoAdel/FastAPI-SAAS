@@ -303,9 +303,10 @@ def scan_bus(app_root: Path | None = None) -> tuple[set[str], set[str]]:
         except SyntaxError:
             continue
         for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
             if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
+                isinstance(node.func, ast.Attribute)
                 and node.func.attr == "publish"
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
@@ -313,6 +314,17 @@ def scan_bus(app_root: Path | None = None) -> tuple[set[str], set[str]]:
                 and "bus" in ast.unparse(node.func.value).lower()
             ):
                 published.add(node.args[0].value)
+            elif (
+                (isinstance(node.func, ast.Name) and node.func.id == "enqueue_outbox_event")
+                or (isinstance(node.func, ast.Attribute) and node.func.attr == "enqueue_outbox_event")
+            ):
+                for kw in node.keywords:
+                    if (
+                        kw.arg == "event_name"
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                    ):
+                        published.add(kw.value.value)
     return registered, published
 
 

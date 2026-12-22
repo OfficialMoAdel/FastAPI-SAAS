@@ -20,18 +20,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib.util
+import os
 import sys
 from pathlib import Path
+from types import ModuleType
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
-def _load_rls_migration():
+def _load_rls_migration() -> ModuleType:
     migration_path = REPO_ROOT / "src" / "migrations" / "versions" / "08_enable_rls_policies.py"
     spec = importlib.util.spec_from_file_location("migration_08_rls_completeness", migration_path)
-    assert spec is not None and spec.loader is not None
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load RLS migration from {migration_path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -42,6 +45,13 @@ def check_static_rls_completeness() -> list[str]:
     from dotenv import load_dotenv
 
     load_dotenv(REPO_ROOT / "src" / ".env", override=False)
+    # Static metadata inspection runs without a live DB or src/.env (e.g. CI lint);
+    # seed safe dummy defaults only when absent so importing src.app.models never fails.
+    os.environ.setdefault("POSTGRES_USER", "postgres")
+    os.environ.setdefault("POSTGRES_PASSWORD", "postgres")
+    os.environ.setdefault("POSTGRES_DB", "postgres")
+    os.environ.setdefault("SECRET_KEY", "static-rls-completeness-check-placeholder-secret-key-0000")
+    os.environ.setdefault("ADMIN_PASSWORD", "StaticCheckPlaceholder1!")
 
     import src.app.models  # noqa: F401
     from src.app.core.db.database import Base
@@ -94,32 +104,35 @@ async def check_live_postgres_rls() -> list[str]:
 
     engine = get_async_engine()
     errors: list[str] = []
-    async with engine.connect() as conn:
-        rows = (
-            await conn.execute(
-                text(
-                    """
-                    SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
-                    FROM pg_class c
-                    JOIN pg_namespace n ON n.oid = c.relnamespace
-                    WHERE n.nspname = 'public' AND c.relkind = 'r'
-                    ORDER BY c.relname
-                    """
+    try:
+        async with engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+                        FROM pg_class c
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'public' AND c.relkind = 'r'
+                        ORDER BY c.relname
+                        """
+                    )
                 )
-            )
-        ).all()
+            ).all()
 
-        policy_rows = (
-            await conn.execute(
-                text(
-                    """
-                    SELECT tablename, policyname, qual, with_check
-                    FROM pg_policies
-                    WHERE schemaname = 'public'
-                    """
+            policy_rows = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT tablename, policyname, qual, with_check
+                        FROM pg_policies
+                        WHERE schemaname = 'public'
+                        """
+                    )
                 )
-            )
-        ).all()
+            ).all()
+    finally:
+        await engine.dispose()
 
     policies_by_table: dict[str, list[tuple[str, str | None, str | None]]] = {}
     for tablename, policyname, qual, with_check in policy_rows:
@@ -136,13 +149,14 @@ async def check_live_postgres_rls() -> list[str]:
         if not table_policies:
             errors.append(f"PostgreSQL table '{table_name}' has NO RLS policies")
             continue
-        has_using_and_check = any(bool(q) and bool(wc) for _, q, wc in table_policies)
-        if not has_using_and_check:
+        tenant_policies = [(name, q, wc) for name, q, wc in table_policies if name != "bypass_rls"]
+        has_using = any(bool(q) and "current_tenant_id" in str(q) for _, q, _ in tenant_policies)
+        has_check = any(bool(wc) and "current_tenant_id" in str(wc) for _, _, wc in tenant_policies)
+        if not (has_using and has_check):
             errors.append(
-                f"PostgreSQL table '{table_name}' has no policy defining both USING and WITH CHECK"
+                f"PostgreSQL table '{table_name}' has no non-bypass tenant policy defining both USING and WITH CHECK"
             )
 
-    await engine.dispose()
     return errors
 
 

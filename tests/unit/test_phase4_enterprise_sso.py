@@ -234,6 +234,8 @@ class TestP441EmailDomainDiscovery:
             assert (await svc.discover_by_email("not-an-email"))["matched"] is False
 
     def test_enterprise_sso_routes_registered_on_sso_router(self) -> None:
+        paths = [r.path for r in sso_router.routes]
+        assert paths.index("/account/sso/discover") < paths.index("/account/sso/{provider}")
         routes = {(m, r.path) for r in sso_router.routes for m in getattr(r, "methods", set())}
         assert ("GET", "/account/sso/discover") in routes
         assert ("POST", "/account/sso/enterprise/providers") in routes
@@ -241,3 +243,53 @@ class TestP441EmailDomainDiscovery:
         assert ("GET", "/account/sso/enterprise/providers/{provider_id}") in routes
         assert ("PATCH", "/account/sso/enterprise/providers/{provider_id}") in routes
         assert ("DELETE", "/account/sso/enterprise/providers/{provider_id}") in routes
+
+    def test_enterprise_sso_rejects_invalid_domains_and_non_https_urls(self) -> None:
+        from pydantic import ValidationError as PydanticValidationError
+
+        with pytest.raises(PydanticValidationError):
+            EnterpriseSSOProviderCreate(
+                protocol=EnterpriseSSOProtocol.OIDC,
+                display_name="Bad URL",
+                email_domain="acme.example",
+                issuer_url="javascript:alert(1)",
+                client_id="cid",
+            )
+        with pytest.raises(PydanticValidationError):
+            EnterpriseSSOProviderCreate(
+                protocol=EnterpriseSSOProtocol.OIDC,
+                display_name="Bad Domain",
+                email_domain="acme.example/path",
+                issuer_url="https://idp.acme.example",
+                client_id="cid",
+            )
+
+    @pytest.mark.asyncio
+    async def test_saml_metadata_only_returns_login_url_and_null_patch_preserves_not_null(self, sso_world) -> None:
+        session, acme, _beta, _inactive = sso_world
+        svc = EnterpriseSSOService(session)
+        with (
+            patch("src.app.modules.auth.services.enterprise_sso.bypass_rls", _noop_bypass_rls),
+            patch("src.app.modules.auth.services.enterprise_sso.audit", new_callable=AsyncMock),
+        ):
+            created = await svc.create_provider(
+                tenant_id=acme.id,
+                data=EnterpriseSSOProviderCreate(
+                    protocol=EnterpriseSSOProtocol.SAML,
+                    display_name="Meta Only",
+                    email_domain="metaonly.example",
+                    saml_metadata_url="https://idp.metaonly.example/metadata.xml",
+                ),
+            )
+            hit = await svc.discover_by_email("alice@metaonly.example")
+            assert hit["matched"] is True
+            assert hit["login_url"] == "https://idp.metaonly.example/metadata.xml"
+
+            # Explicit null on NOT NULL fields is skipped; nullable URLs can still be cleared.
+            updated = await svc.update_provider(
+                tenant_id=acme.id,
+                provider_id=created["id"],
+                data=EnterpriseSSOProviderUpdate(display_name=None, is_enabled=None),
+            )
+            assert updated["display_name"] == "Meta Only"
+            assert updated["is_enabled"] is True
