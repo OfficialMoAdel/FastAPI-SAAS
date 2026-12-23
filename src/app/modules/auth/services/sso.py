@@ -740,13 +740,12 @@ class SSOService:
             )
 
             try:
-                result = await user_svc.create(user=user_in)
-
-                # Overwrite hashed_password with sentinel string so no valid password exists
-                await user_svc.crud.update(
-                    db=db, id=result.id, object={"hashed_password": "!SSO_ONLY_ACCOUNT_NO_PASSWORD"}, commit=True
+                # P2-2 (8.4): Persist SSO user with the non-loginable sentinel hash
+                # in a single atomic transaction (eliminating the two-commit window).
+                result = await user_svc.create(
+                    user=user_in,
+                    hashed_password_override="!SSO_ONLY_ACCOUNT_NO_PASSWORD",
                 )
-
                 return result
             except DuplicateError as e:
                 # If email duplicate, it should have been caught earlier or it's a real collision

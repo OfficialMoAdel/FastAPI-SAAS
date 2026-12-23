@@ -262,13 +262,17 @@ async def verify_step_up_password(db, user_id: int, password: str | None) -> Non
         raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_bad_password")
 
 
-async def revoke_user_passkeys(db: Any, user_id: int) -> int:
+async def revoke_user_passkeys(db: Any, user_id: int, tenant_id: Any | None = None) -> int:
     """Delete every enrolled WebAuthn passkey for a user.
 
     Run-3 N-3 (``auth.mfa.passkey_enrollment_without_reauthentication``): a
     passkey could be enrolled with nothing but a stolen access token, and no
     password-change or session-invalidation path removed it — so the attacker
     kept a durable credential after the victim rotated their password.
+
+    P2-2 (5.2): Routes the DELETE through ``execute_scoped`` with explicit
+    tenant/RLS binding when ``tenant_id`` is provided so direct service calls
+    and multi-org password resets never silently delete 0 rows under RLS.
 
     Gated on ``settings.auth.REVOKE_PASSKEYS_ON_PASSWORD_CHANGE`` (default
     True). Returns the number of credentials removed so the caller can log it.
@@ -282,13 +286,29 @@ async def revoke_user_passkeys(db: Any, user_id: int) -> int:
 
     try:
         from sqlalchemy import delete as sa_delete
+        from sqlalchemy.ext.asyncio import AsyncSession
 
+        from src.app.core.db.rls import rls_context
+        from src.app.core.db.scoped import execute_scoped
+        from src.app.core.tenancy.context import get_current_tenant
+        from src.app.core.tenancy.scope import ExplicitScope, ExplicitTenant, Unscoped
         from src.app.modules.auth.models import PasskeyCredential
 
-        result = await db.execute(
-            sa_delete(PasskeyCredential).where(PasskeyCredential.user_id == user_id)
-        )
-        removed = result.rowcount
+        stmt = sa_delete(PasskeyCredential).where(PasskeyCredential.user_id == user_id)
+        scope: ExplicitScope | None
+        if tenant_id is not None:
+            scope = ExplicitTenant(tenant_id=tenant_id, reason="auth:revoke_user_passkeys")
+        elif get_current_tenant() is not None:
+            scope = None
+        else:
+            scope = Unscoped(reason="auth:revoke_user_passkeys_unscoped")
+
+        if tenant_id is not None and isinstance(db, AsyncSession):
+            async with rls_context(db, str(tenant_id)):
+                result = await execute_scoped(stmt, db=db, model=PasskeyCredential, scope=scope)
+        else:
+            result = await execute_scoped(stmt, db=db, model=PasskeyCredential, scope=scope)
+        removed = getattr(result, "rowcount", 0)
         await db.flush()
     except Exception as exc:  # noqa: BLE001 - must not break the password change
         logger.error(

@@ -253,7 +253,7 @@ class TestP13AuthAndSessionHardening:
         )
         captured: dict[str, object] = {}
 
-        async def _fake_create(user):
+        async def _fake_create(user, **_kwargs):
             captured["user"] = user
             return SimpleNamespace(id=55)
 

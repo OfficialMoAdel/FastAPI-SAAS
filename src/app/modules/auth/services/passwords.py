@@ -73,16 +73,16 @@ class PasswordLifecycleService:
         # with the password update: after that commit the password change is
         # durable, and a revocation flushed afterwards would be a separate
         # transaction that could fail on its own.
+        tenant_id = user.get("tenant_id") if isinstance(user, dict) else getattr(user, "tenant_id", None)
         from src.app.modules.auth.services.step_up import revoke_user_passkeys
 
-        revoked = await revoke_user_passkeys(db, user_id)
+        revoked = await revoke_user_passkeys(db, user_id, tenant_id=tenant_id)
 
         # 1B: the seam owns the SQL bump + commit + cache in one place, so the
         # password change, the passkey revocation and the session invalidation
         # commit atomically and the SQL bump happens exactly once. Cache is
         # written post-commit inside the seam to prevent re-caching the old DB
         # value.
-        tenant_id = user.get("tenant_id") if isinstance(user, dict) else getattr(user, "tenant_id", None)
         await user_service.invalidate_sessions(
             user,
             InvalidationReason.CREDENTIAL_CHANGE,
@@ -343,7 +343,7 @@ class PasswordLifecycleService:
         # the password update share one transaction.
         from src.app.modules.auth.services.step_up import revoke_user_passkeys
 
-        revoked = await revoke_user_passkeys(db, reset_token.user_id)
+        revoked = await revoke_user_passkeys(db, reset_token.user_id, tenant_id=tenant_id)
 
         await user_service.invalidate_sessions(
             user,

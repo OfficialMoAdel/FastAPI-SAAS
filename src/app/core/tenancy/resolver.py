@@ -130,7 +130,9 @@ def tenant_context_from_cache_data(slug: str, data: dict[str, Any]) -> TenantCon
             tenant_name=data.get("name", ""),
             is_active=data["is_active"],
         )
-        _L1_TENANT_PARSED[slug] = parsed
+        # P2-1 (3.3): Never memoize reserved sentinel payloads in _L1_TENANT_PARSED.
+        if not is_reserved_tenant(slug=parsed.tenant_slug, tenant_id=parsed.tenant_id):
+            _L1_TENANT_PARSED[slug] = parsed
     return parsed
 
 
@@ -194,6 +196,7 @@ async def resolve_tenant_by_slug(
         The resolved :class:`TenantContext`, or ``None`` for an invalid,
         unknown, or negatively-cached slug.
     """
+    slug = normalize_slug(slug)
     if not is_valid_slug(slug):
         return None
     if is_reserved_tenant(slug=slug):
@@ -248,9 +251,14 @@ async def resolve_tenant_by_slug(
                         data = json_loads(cached)
                         if not isinstance(data, dict):
                             raise ValueError("Corrupt tenant cache payload: expected dict")
+                        # P2-1 (3.3): Validate payload and reject reserved tenants BEFORE
+                        # populating L1 so corrupt/reserved Redis data cannot poison L1.
+                        context = _reject_if_reserved(tenant_context_from_cache_data(slug, data))
+                        if context is None:
+                            return None
                         _L1_TENANT_CACHE[slug] = data
-                        _L1_TENANT_PARSED.pop(slug, None)
-                        return _reject_if_reserved(tenant_context_from_cache_data(slug, data))
+                        _L1_TENANT_PARSED[slug] = context
+                        return context
                 except Exception as e:  # noqa: BLE001 - L2 miss falls to DB
                     logger.warning("tenant_l2_cache_read_failed", error=str(e))
 

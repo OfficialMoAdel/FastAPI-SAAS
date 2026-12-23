@@ -293,11 +293,17 @@ def _defer_for_open_circuit(delivery: WebhookDelivery, breaker: Any, delivery_id
 
     from src.app.core.utils.circuit_breaker import CircuitState
 
-    current_time = time.time()
-    # Clamp at 0: a breaker opened without a recorded failure time
-    # (or clock adjustments) otherwise yields a hugely negative window,
-    # scheduling next_retry_at in the past.
-    recovery_time = max(0.0, breaker.recovery_timeout - (current_time - breaker.last_failure_time))
+    # P2-1 (6.2): Prefer the breaker's monotonic recovery_remaining_seconds()
+    # helper; fall back cleanly for test doubles exposing only raw attributes.
+    if callable(getattr(breaker, "recovery_remaining_seconds", None)):
+        recovery_time = max(0.0, float(breaker.recovery_remaining_seconds()))
+    else:
+        last_failure = float(getattr(breaker, "last_failure_time", 0.0) or 0.0)
+        if last_failure <= 0.0:
+            recovery_time = 0.0
+        else:
+            now_ts = time.monotonic() if last_failure < 1_000_000_000 else time.time()
+            recovery_time = max(0.0, float(breaker.recovery_timeout) - (now_ts - last_failure))
     is_half_open = getattr(breaker, "state", None) == CircuitState.HALF_OPEN or recovery_time <= 0.0
 
     # W4 FIX + P1-4 (6.1): a circuit-open or half-open probe-wait skip is NOT a

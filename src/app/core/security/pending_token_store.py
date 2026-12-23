@@ -69,6 +69,13 @@ class PendingTokenStore:
         if data is None:
             return None
 
+        # P2-2 (5.4): Clean up any companion :verify_claim key so consumed
+        # challenges never leave orphaned claim keys in Redis.
+        try:
+            await self._redis.delete(self._claim_key(token))
+        except Exception:  # noqa: BLE001 - best-effort cleanup of companion claim key
+            pass
+
         try:
             parsed = orjson.loads(data)
         except orjson.JSONDecodeError:
@@ -183,4 +190,10 @@ class PendingTokenStore:
         """
         key = self._get_key(token)
         result = await self._redis.delete(key)
+        # P2-2 (5.4): Delete companion :verify_claim key alongside the token key
+        # (separate call stays Redis Cluster slot-safe).
+        try:
+            await self._redis.delete(self._claim_key(token))
+        except Exception:  # noqa: BLE001 - best-effort cleanup of companion claim key
+            pass
         return int(result) > 0 if result is not None else False

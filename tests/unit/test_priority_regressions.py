@@ -185,7 +185,7 @@ class TestP1HighPriorityRegressions:
         ):
             mock_member.return_value = MagicMock(tenant_id=uuid.uuid4())
             mock_redis = AsyncMock()
-            mock_redis.get.return_value = b"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+            mock_redis.get.return_value = b"1:JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
             mock_get_redis.return_value = mock_redis
 
             req = MFAEnableRequest(setup_token="setup_123", totp_token="123456", password="CurrentPassword123!")

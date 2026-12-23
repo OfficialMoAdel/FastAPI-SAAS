@@ -16,6 +16,7 @@ from typing import Any, Protocol
 from cachetools import TTLCache
 from redis.exceptions import RedisError
 
+from src.app.core.cache.l1 import L1Cache, RawKeyCodec
 from src.app.core.config import settings
 from src.app.core.exceptions.cache_exceptions import MissingClientError
 from src.app.core.json_utils import json_dumps, json_loads
@@ -55,10 +56,7 @@ async def get_redis_client() -> AsyncIterator[Any]:
 
 
 _IP_STATUS_NEGATIVE_TTL = 5
-_ip_status_negative_cache: TTLCache[str, tuple[bool, bool]] = TTLCache(
-    maxsize=10000,
-    ttl=_IP_STATUS_NEGATIVE_TTL,
-)
+_IP_STATUS_L1_INVALIDATION_CHANNEL = "ip_rules:l1_invalidate"
 
 # R2-11: monotonic epoch for the negative-status cache.
 #
@@ -77,6 +75,37 @@ _ip_status_negative_cache: TTLCache[str, tuple[bool, bool]] = TTLCache(
 _ip_status_epoch = 0
 
 
+class _EpochTrackingIPTTLCache(TTLCache[str, tuple[bool, bool]]):
+    """TTLCache that bumps ``_ip_status_epoch`` on every drop/clear (including Pub/Sub)."""
+
+    def pop(self, key: str, default: Any = ...) -> Any:  # type: ignore[override]
+        global _ip_status_epoch
+        _ip_status_epoch += 1
+        if default is ...:
+            return super().pop(key)
+        return super().pop(key, default)
+
+    def clear(self) -> None:
+        global _ip_status_epoch
+        _ip_status_epoch += 1
+        super().clear()
+
+
+_ip_status_negative_cache: TTLCache[str, tuple[bool, bool]] = _EpochTrackingIPTTLCache(
+    maxsize=10000,
+    ttl=_IP_STATUS_NEGATIVE_TTL,
+)
+
+# P2-1 (15.4): Cross-worker Pub/Sub seam for IP negative-status cache invalidation.
+_ip_status_l1_seam = L1Cache(
+    name="ip_status_l1",
+    channel=_IP_STATUS_L1_INVALIDATION_CHANNEL,
+    codec=RawKeyCodec(),
+    caches=[_ip_status_negative_cache],
+    logger_name="ip_status_l1",
+)
+
+
 def invalidate_ip_status_cache(ip_address: str | None = None) -> None:
     """Drop one or all clean-status negative-cache entries.
 
@@ -85,10 +114,15 @@ def invalidate_ip_status_cache(ip_address: str | None = None) -> None:
     """
     global _ip_status_epoch
     _ip_status_epoch += 1
-    if ip_address is None:
-        _ip_status_negative_cache.clear()
+    if ip_address is None or ip_address == "*":
+        _ip_status_l1_seam.clear()
     else:
-        _ip_status_negative_cache.pop(ip_address, None)
+        _ip_status_l1_seam.drop(ip_address)
+
+
+async def _publish_ip_status_l1_invalidation(ip_address: str | None = None) -> None:
+    """Broadcast IP negative-cache invalidation to sibling workers via Pub/Sub."""
+    await _ip_status_l1_seam.publish("*" if ip_address is None else ip_address)
 
 
 class IPFilterService:
@@ -142,6 +176,7 @@ class IPFilterService:
             return False
         # S-39: invalidate only now that the entry is durable.
         invalidate_ip_status_cache(ip_address)
+        await _publish_ip_status_l1_invalidation(ip_address)
         return True
 
     async def remove_from_whitelist(self, ip_address: str) -> bool:
@@ -153,6 +188,7 @@ class IPFilterService:
             logger.warning("remove_from_whitelist failed: Redis unavailable", ip_address=ip_address)
             return False
         invalidate_ip_status_cache(ip_address)
+        await _publish_ip_status_l1_invalidation(ip_address)
         return removed
 
     async def add_to_blacklist(
@@ -197,6 +233,7 @@ class IPFilterService:
             return False
         # S-39: invalidate only now that the ban is durable.
         invalidate_ip_status_cache(ip_address)
+        await _publish_ip_status_l1_invalidation(ip_address)
         return True
 
     async def remove_from_blacklist(self, ip_address: str) -> bool:
@@ -208,6 +245,7 @@ class IPFilterService:
             logger.warning("remove_from_blacklist failed: Redis unavailable", ip_address=ip_address)
             return False
         invalidate_ip_status_cache(ip_address)
+        await _publish_ip_status_l1_invalidation(ip_address)
         return removed
 
     async def is_whitelisted(self, ip_address: str) -> bool:
@@ -318,7 +356,22 @@ class IPFilterService:
             data = results[index]
             ttl = results[index + 1]
             if data:
-                entry = json_loads(data)
+                try:
+                    entry = json_loads(data)
+                except (ValueError, TypeError) as exc:
+                    logger.warning(
+                        "ip_list_corrupt_entry_skipped",
+                        prefix=prefix,
+                        error=str(exc),
+                    )
+                    continue
+                if not isinstance(entry, dict):
+                    logger.warning(
+                        "ip_list_non_dict_entry_skipped",
+                        prefix=prefix,
+                        entry_type=type(entry).__name__,
+                    )
+                    continue
                 if ttl > 0:
                     # R2-25: ISO like `added_at`, not a float epoch. Pydantic
                     # normalised the epoch on the response path, so this was
@@ -349,6 +402,7 @@ class IPFilterService:
                         break
                 deleted = int(await client.delete(*keys)) if keys else 0
                 invalidate_ip_status_cache()
+                await _publish_ip_status_l1_invalidation(None)
                 return deleted
         except (MissingClientError, RedisError):
             # R2-15: same contract as _get_list — an unreachable store reads as

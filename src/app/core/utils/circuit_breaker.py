@@ -78,9 +78,17 @@ class CircuitBreaker:
     def state(self) -> CircuitState:
         """OPEN reads as HALF_OPEN once the recovery window has elapsed."""
         if self._state == CircuitState.OPEN:
-            if time.time() - self._last_failure_time >= self.recovery_timeout:
+            if self._last_failure_time <= 0.0 or (
+                time.monotonic() - self._last_failure_time >= self.recovery_timeout
+            ):
                 return CircuitState.HALF_OPEN
         return self._state
+
+    def recovery_remaining_seconds(self) -> float:
+        """Seconds remaining until an OPEN breaker transitions to HALF_OPEN (P2-1 6.2)."""
+        if self._state != CircuitState.OPEN or self._last_failure_time <= 0.0:
+            return 0.0
+        return max(0.0, self.recovery_timeout - (time.monotonic() - self._last_failure_time))
 
     @property
     def is_closed(self) -> bool:
@@ -110,7 +118,6 @@ class CircuitBreaker:
         """
         if self._state is CircuitState.CLOSED and self._failure_count == 0 and not self._probe_in_progress:
             return
-        from src.app.core.config import settings
         from src.app.core.observability.metrics import record_circuit_breaker_transition
 
         async with self._get_lock():
@@ -135,8 +142,7 @@ class CircuitBreaker:
                         breaker=self.name,
                         success_threshold=self.success_threshold,
                     )
-                    if settings.r1_unified.CIRCUIT_BREAKER_USE_DOUBLE_CHECK:
-                        record_circuit_breaker_transition("closed")
+                    record_circuit_breaker_transition("closed")
             elif previous_state == CircuitState.CLOSED and self._failure_count:
                 # A success in CLOSED proves the dependency healthy; reset
                 # here or failures accumulate for the breaker's lifetime.
@@ -153,7 +159,6 @@ class CircuitBreaker:
         plus an elapsed window. Reading it after refreshing
         ``_last_failure_time`` would make the HALF_OPEN arm unreachable.
         """
-        from src.app.core.config import settings
         from src.app.core.observability.metrics import record_circuit_breaker_transition
 
         async with self._get_lock():
@@ -178,8 +183,7 @@ class CircuitBreaker:
                     breaker=self.name,
                     error=str(error),
                 )
-                if settings.r1_unified.CIRCUIT_BREAKER_USE_DOUBLE_CHECK:
-                    record_circuit_breaker_transition("open")
+                record_circuit_breaker_transition("open")
             elif previous_state == CircuitState.OPEN:
                 # Straggler admitted before OPEN. Touching the timestamp
                 # here would extend OPEN per in-flight call and starve the
@@ -195,13 +199,12 @@ class CircuitBreaker:
                         failure_threshold=self.failure_threshold,
                         error=str(error),
                     )
-                    if settings.r1_unified.CIRCUIT_BREAKER_USE_DOUBLE_CHECK:
-                        record_circuit_breaker_transition("open")
+                    record_circuit_breaker_transition("open")
 
     def _open(self) -> None:
         """Open the circuit (start rejecting requests)."""
         self._state = CircuitState.OPEN
-        self._last_failure_time = time.time()
+        self._last_failure_time = time.monotonic()
         self._success_count = 0
 
     def _close(self) -> None:
@@ -241,16 +244,16 @@ class CircuitBreaker:
         not claim".
         """
         if self._probe_in_progress:
-            if time.time() - self._probe_claimed_at < self.recovery_timeout:
+            if time.monotonic() - self._probe_claimed_at < self.recovery_timeout:
                 return None
             logger.warning(
                 "circuit_breaker_stale_probe_reclaimed",
                 breaker=self.name,
-                claimed_for_s=round(time.time() - self._probe_claimed_at, 1),
+                claimed_for_s=round(time.monotonic() - self._probe_claimed_at, 1),
             )
         self._probe_token += 1
         self._probe_in_progress = True
-        self._probe_claimed_at = time.time()
+        self._probe_claimed_at = time.monotonic()
         return self._probe_token
 
     async def _admit(self) -> tuple[bool, int | None]:
@@ -420,8 +423,7 @@ def circuit_breaker(
                 if state == CircuitState.OPEN:
                     async with breaker._get_lock():
                         if breaker.state == CircuitState.OPEN:
-                            recovery_in = breaker.recovery_timeout - (time.time() - breaker.last_failure_time)
-                            raise CircuitBreakerOpen(breaker.name, max(0, recovery_in))
+                            raise CircuitBreakerOpen(breaker.name, breaker.recovery_remaining_seconds())
                         state = breaker.state
 
                 # HALF_OPEN needs the lock: exactly one probe may pass.
@@ -432,18 +434,15 @@ def circuit_breaker(
                             # caller probes at once, defeating the breaker.
                             probe_token = breaker.try_acquire_probe()
                             if probe_token is None:
-                                recovery_in = breaker.recovery_timeout - (time.time() - breaker.last_failure_time)
-                                raise CircuitBreakerOpen(breaker.name, max(0, recovery_in))
+                                raise CircuitBreakerOpen(breaker.name, breaker.recovery_remaining_seconds())
                             # try_acquire_probe stamps the lease, so this claim
                             # cannot be mistaken for a stale one.
                         elif breaker.state == CircuitState.OPEN:
-                            recovery_in = breaker.recovery_timeout - (time.time() - breaker.last_failure_time)
-                            raise CircuitBreakerOpen(breaker.name, max(0, recovery_in))
+                            raise CircuitBreakerOpen(breaker.name, breaker.recovery_remaining_seconds())
             else:
                 # Original path (fallback)
                 if state == CircuitState.OPEN:
-                    recovery_in = breaker.recovery_timeout - (time.time() - breaker.last_failure_time)
-                    raise CircuitBreakerOpen(breaker.name, max(0, recovery_in))
+                    raise CircuitBreakerOpen(breaker.name, breaker.recovery_remaining_seconds())
 
             try:
                 result = await func(*args, **kwargs)

@@ -354,12 +354,13 @@ class MFAService:
             raise ValidationError("Setup token expired or invalid. Please restart MFA setup.")
 
         raw_val = totp_secret_bytes.decode("utf-8") if isinstance(totp_secret_bytes, bytes) else str(totp_secret_bytes)
-        if ":" in raw_val:
-            bound_uid_str, totp_secret = raw_val.split(":", 1)
-            if bound_uid_str != str(user_id):
-                raise ValidationError("Setup token does not belong to the current user")
-        else:
-            totp_secret = raw_val
+        # P2-2 (14.4): Require explicit "<user_id>:<secret>" binding — never fall
+        # through without an ownership check on legacy/malformed setup tokens.
+        if ":" not in raw_val:
+            raise ValidationError("Setup token is invalid or missing user binding. Please restart MFA setup.")
+        bound_uid_str, totp_secret = raw_val.split(":", 1)
+        if bound_uid_str != str(user_id) or not totp_secret:
+            raise ValidationError("Setup token does not belong to the current user")
         # P1 FIX (code-review): enable seam performs the same 6-digit TOTP
         # check as verify but had no lockout — brute-forceable over the
         # 10-min setup-token lifetime. Enforce the service-level lockout.
@@ -368,6 +369,9 @@ class MFAService:
         totp = pyotp.TOTP(totp_secret, interval=TOTP_INTERVAL, digits=TOTP_DIGITS)
         if not totp.verify(request.totp_token, valid_window=TOTP_SKEW):
             raise ValidationError("Invalid TOTP token. Please try again.")
+
+        # P2-2 (14.4): Reset MFA lockout counter after successful TOTP verification.
+        await self._reset_mfa_lockout(user_id)
 
         # Clean up the setup token
         if client is not None:
@@ -1098,6 +1102,12 @@ class MFAService:
         except ValueError as exc:
             logger.warning("mfa_fernet_warm_skipped", error=str(exc))
 
+    async def _get_fernet_async(self) -> Fernet | MultiFernet:
+        """Return cached Fernet or offload cold 480k-iter PBKDF2 derivation off the event loop (P2-2 14.4)."""
+        if MFAService._fernet_instance is not None:
+            return MFAService._fernet_instance
+        return await asyncio.to_thread(self._get_fernet)
+
     async def _encrypt_secret(self, secret: str) -> str:
         """Encrypt TOTP secret for storage using Fernet.
 
@@ -1107,7 +1117,7 @@ class MFAService:
         Returns:
             Encrypted secret string (base64-encoded).
         """
-        fernet = self._get_fernet()
+        fernet = await self._get_fernet_async()
         encrypted = fernet.encrypt(secret.encode())
         return encrypted.decode()
 
@@ -1120,7 +1130,7 @@ class MFAService:
         Returns:
             Decrypted secret string.
         """
-        fernet = self._get_fernet()
+        fernet = await self._get_fernet_async()
         decrypted = fernet.decrypt(encrypted.encode())
         return decrypted.decode()
 

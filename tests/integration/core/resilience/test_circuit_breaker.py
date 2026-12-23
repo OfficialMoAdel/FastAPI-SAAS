@@ -71,7 +71,7 @@ def sample_circuits():
 
     webhook_circuit._state = CircuitState.OPEN
     webhook_circuit._failure_count = 5
-    webhook_circuit._last_failure_time = time.time()
+    webhook_circuit._last_failure_time = time.monotonic()
 
     email_circuit._state = CircuitState.HALF_OPEN
     email_circuit._failure_count = 3
@@ -364,7 +364,7 @@ def test_full_workflow_register_query_reset(test_client):
     )
     circuit._state = CircuitState.OPEN
     circuit._failure_count = 3
-    circuit._last_failure_time = time.time()
+    circuit._last_failure_time = time.monotonic()
 
     # Step 2: Query circuit details
     response = test_client.get("/api/v1/admin/circuit-breakers/test_workflow")

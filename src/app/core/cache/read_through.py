@@ -52,6 +52,20 @@ logger = get_logger(__name__)
 ClaimScope = Literal["distributed", "none"]
 Freshness = Literal["ttl"]
 
+# P2-1 (20.4): Sentinel wrapper distinguishing a cached JSON ``None`` from a
+# cache miss (``cache.get_json`` returns ``None`` on both miss and JSON ``null``).
+_NONE_SENTINEL_KEY = "__read_through_none__"
+_NONE_SENTINEL: dict[str, bool] = {_NONE_SENTINEL_KEY: True}
+
+
+def _decode_cached(raw: Any) -> tuple[bool, Any]:
+    """Return ``(is_hit, value)`` distinguishing cached ``None`` from a miss."""
+    if raw is None:
+        return False, None
+    if isinstance(raw, dict) and len(raw) == 1 and raw.get(_NONE_SENTINEL_KEY) is True:
+        return True, None
+    return True, raw
+
 
 @dataclass(frozen=True, slots=True)
 class ReadThroughPolicy:
@@ -109,8 +123,8 @@ async def read_through(
     policy = policy or ReadThroughPolicy()
     started = time.perf_counter()
 
-    cached = await cache.get_json(key)
-    if cached is not None:
+    is_hit, cached = _decode_cached(await cache.get_json(key))
+    if is_hit:
         _record(started, is_hit=True)
         return cached
 
@@ -146,8 +160,8 @@ async def read_through(
             # Double-check: a peer may have published between our miss and our
             # claim. Without this the winner recomputes work that is already
             # stored.
-            cached = await cache.get_json(key)
-            if cached is not None:
+            is_hit, cached = _decode_cached(await cache.get_json(key))
+            if is_hit:
                 _record(started, is_hit=True)
                 return cached
             value = await fetch()
@@ -155,8 +169,9 @@ async def read_through(
             _record(started, is_hit=False)
             return value
         finally:
-            # Ownership-checked: never delete a claim we no longer hold.
-            await cache.release_lock_if_owned(claim_key, token)
+            # Ownership-checked + shielded (P2-1 20.4): cancellation must not
+            # skip releasing the claim lock and stall peers for lock_ttl_seconds.
+            await asyncio.shield(cache.release_lock_if_owned(claim_key, token))
 
     if claim is False:
         return await _wait_for_peer(cache, key, claim_key, fetch, policy, started, ttl)
@@ -187,7 +202,8 @@ async def _publish(
     if policy.should_cache is not None and not policy.should_cache(value):
         logger.debug("read_through_not_published", key=key)
         return
-    await cache.set_json(key, value, ttl=ttl)
+    payload = _NONE_SENTINEL if value is None else value
+    await cache.set_json(key, payload, ttl=ttl)
 
 
 async def _wait_for_peer(
@@ -214,8 +230,8 @@ async def _wait_for_peer(
         if remaining <= 0:
             break
         await asyncio.sleep(min(delay, remaining))
-        cached = await cache.get_json(key)
-        if cached is not None:
+        is_hit, cached = _decode_cached(await cache.get_json(key))
+        if is_hit:
             _record(started, is_hit=True)
             return cached
         if time.monotonic() >= deadline:

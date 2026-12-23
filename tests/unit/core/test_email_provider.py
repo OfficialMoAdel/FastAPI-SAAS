@@ -225,7 +225,7 @@ async def test_d7_only_one_send_is_admitted_while_half_open(smtp_provider, email
 
     breaker = CircuitBreaker(name="email-half-open", failure_threshold=1, recovery_timeout=60.0)
     await breaker.record_failure(RuntimeError("smtp down"))
-    breaker._last_failure_time = time.time() - 120
+    breaker._last_failure_time = time.monotonic() - 120
     assert breaker.state == CircuitState.HALF_OPEN
 
     # The first send must still be IN FLIGHT when the second one arrives —

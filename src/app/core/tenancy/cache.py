@@ -103,7 +103,9 @@ def invalidate_tenant_l1(slug: str | None = None) -> None:
     if slug is None or slug == "*":
         _tenant_l1_seam.clear()
     else:
-        _tenant_l1_seam.drop(slug)
+        from src.app.core.tenancy.resolver import normalize_slug
+
+        _tenant_l1_seam.drop(normalize_slug(slug))
 
 
 # middleware/tenant.py re-exports these three names for existing test/script

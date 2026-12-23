@@ -217,9 +217,10 @@ class TenantAwareCRUD[
                 )
             object = create_schema(**object)
         elif isinstance(object, BaseModel):
-            # Forcibly overwrite tenant_id to prevent cross-tenant data creation
+            # P2-1 (2.2): Use model_copy instead of in-place attribute mutation so
+            # frozen=True Pydantic schemas work and caller objects are not mutated.
             if hasattr(object, "tenant_id"):
-                object.tenant_id = tenant_id
+                object = object.model_copy(update={"tenant_id": tenant_id})
 
         async with db_circuit_guard():
             return await super().create(db, object, **kwargs)  # type: ignore[arg-type]
@@ -336,7 +337,7 @@ class TenantAwareCRUD[
             object = {k: v for k, v in object.items() if k != "tenant_id"}
         elif isinstance(object, BaseModel) and hasattr(object, "tenant_id"):
             try:
-                object.tenant_id = tenant_id  # type: ignore[attr-defined]
+                object = object.model_copy(update={"tenant_id": tenant_id})
             except (AttributeError, ValueError, TypeError, ValidationError) as e:
                 # Fail closed — never proceed with an uncoerced payload that
                 # may still carry attacker tenant_id in the SET clause.

@@ -53,7 +53,7 @@ async def test_circuit_breaker_impact_on_job_monitoring(job_monitor, mock_redis)
     db_circuit._open()
     # Manually set last failure time to now to prevent immediate transition to HALF_OPEN
     # The state property checks (time - last_failure >= timeout) -> HALF_OPEN
-    db_circuit._last_failure_time = time.time()
+    db_circuit._last_failure_time = time.monotonic()
     assert db_circuit.state == CircuitState.OPEN
 
     await job_monitor.record_job_start(job_id_fail, func_name)

@@ -474,7 +474,7 @@ class TestARQProbeRelease:
 
         breaker = CircuitBreaker(name="event-bus-batch-probe", failure_threshold=1, recovery_timeout=60.0)
         await breaker.record_failure(RuntimeError("down"))
-        breaker._last_failure_time = time.time() - breaker.recovery_timeout - 1
+        breaker._last_failure_time = time.monotonic() - breaker.recovery_timeout - 1
         assert breaker.state == CircuitState.HALF_OPEN
 
         async def handler_one(data: dict) -> None:
@@ -509,7 +509,7 @@ class TestARQProbeRelease:
 
         breaker = CircuitBreaker(name="event-bus-single-probe", failure_threshold=1, recovery_timeout=60.0)
         await breaker.record_failure(RuntimeError("down"))
-        breaker._last_failure_time = time.time() - breaker.recovery_timeout - 1
+        breaker._last_failure_time = time.monotonic() - breaker.recovery_timeout - 1
         assert breaker.state == CircuitState.HALF_OPEN
 
         async def handler_one(data: dict) -> None:

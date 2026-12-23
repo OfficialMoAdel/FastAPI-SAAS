@@ -262,15 +262,22 @@ async def get_cached_permissions_bitmask(
     # whatever else it reads.
     async with _bitmask_lock:
         task = _in_flight_bitmask.get(cache_key)
-        if task is None:
+        if task is None or task.done():
             task = asyncio.create_task(_compute_and_cache_bitmask(user_id, tenant_id, redis_client, cache_key))
             _in_flight_bitmask[cache_key] = task
-    try:
-        return await task
-    finally:
-        async with _bitmask_lock:
-            if _in_flight_bitmask.get(cache_key) is task:
-                _in_flight_bitmask.pop(cache_key, None)
+
+            def _cleanup_in_flight(done_task: asyncio.Task[int], key: str = cache_key) -> None:
+                if _in_flight_bitmask.get(key) is done_task:
+                    _in_flight_bitmask.pop(key, None)
+                if not done_task.cancelled():
+                    # Retrieve any exception so orphaned shielded tasks never emit
+                    # "Task exception was never retrieved" warnings if all waiters cancelled.
+                    done_task.exception()
+
+            task.add_done_callback(_cleanup_in_flight)
+    # P2-1 (17.3): Shield the shared singleflight task so one cancelled client
+    # cannot abort the DB computation for concurrent peers awaiting the same key.
+    return await asyncio.shield(task)
 
 
 async def _compute_and_cache_bitmask(
@@ -613,7 +620,18 @@ async def invalidate_users_permissions_cache_batch(user_ids: list[int], tenant_i
                 bitmask_cache_key = _get_bitmask_cache_key(user_id, tenant_id)
                 pipe.delete(bitmask_cache_key)
             await pipe.execute()
+    except Exception as e:
+        # P2-1 (17.3): Re-raise Redis delete failures to match the documented
+        # security contract (callers must know L2 invalidation failed).
+        logger.warning(
+            "Failed to batch invalidate permissions cache",
+            user_count=len(user_ids),
+            tenant_id=tenant_id,
+            error=str(e),
+        )
+        raise
 
+    try:
         # Fan the L1 invalidation messages out as a SINGLE publish round-trip
         # (one execute()), while preserving input order so subscribers see the
         # payloads in the same order the caller passed the users. Dropping
@@ -630,7 +648,7 @@ async def invalidate_users_permissions_cache_batch(user_ids: list[int], tenant_i
             await pipe.execute()
     except Exception as e:
         logger.warning(
-            "Failed to batch invalidate permissions cache",
+            "Failed to publish batch permissions L1 invalidation",
             user_count=len(user_ids),
             tenant_id=tenant_id,
             error=str(e),

@@ -60,7 +60,7 @@ async def test_db_circuit_guard_open_blocks_request(reset_circuit):
     from src.app.shared.exceptions import ServiceUnavailableError
 
     db_circuit._open()
-    db_circuit._last_failure_time = time.time()
+    db_circuit._last_failure_time = time.monotonic()
 
     with pytest.raises(ServiceUnavailableError) as exc_info:
         async with db_circuit_guard():

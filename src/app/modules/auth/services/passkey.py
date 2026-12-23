@@ -68,7 +68,9 @@ def _get_rp_id() -> str:
     return parsed.hostname or "localhost"
 
 
-RP_NAME = settings.app.APP_NAME
+def _get_rp_name() -> str:
+    """Get the relying party display name dynamically from settings (P2-2 5.4)."""
+    return settings.app.APP_NAME
 
 
 class PasskeyService:
@@ -112,7 +114,7 @@ class PasskeyService:
         # 3. Generate registration options
         options: PublicKeyCredentialCreationOptions = generate_registration_options(
             rp_id=_get_rp_id(),
-            rp_name=RP_NAME,
+            rp_name=_get_rp_name(),
             user_id=str(user_id).encode(),
             user_name=get_user_attr(user, "email"),
             user_display_name=get_user_attr(user, "name") or get_user_attr(user, "username"),

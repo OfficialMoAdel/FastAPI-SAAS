@@ -160,6 +160,8 @@ class UserService:
         self,
         user: UserCreate,
         email_verifier: Callable[[str], Awaitable[None]] | None = None,
+        *,
+        hashed_password_override: str | None = None,
     ) -> User:
         """Create a new user with validation and password hashing.
 
@@ -218,9 +220,13 @@ class UserService:
             # One generic credentials-taken error regardless of email or username match.
             raise DuplicateError("credentials", message="An account with these credentials already exists")
 
-        # Hash password, create internal user object
+        # Hash password, create internal user object (P2-2 8.4: callers like SSO
+        # may supply a non-loginable sentinel hash to persist atomically in one commit).
         user_dict = user.model_dump()
-        user_dict["hashed_password"] = await get_password_hash(password=user_dict["password"])
+        if hashed_password_override is not None:
+            user_dict["hashed_password"] = hashed_password_override
+        else:
+            user_dict["hashed_password"] = await get_password_hash(password=user_dict["password"])
         del user_dict["password"]
 
         # Inject tenant_id from cached context
@@ -565,7 +571,12 @@ class UserService:
             update_payload["is_email_verified"] = False
 
         try:
-            await self.crud.update(db=self.db, object=values if not email_changed else update_payload, id=db_user_id, commit=False)
+            await self.crud.update(
+                db=self.db,
+                object=values if not email_changed else update_payload,
+                id=db_user_id,
+                commit=False,
+            )
         except IntegrityError as exc:
             await self.db.rollback()
             raise DuplicateError("user", "A user with this email or username already exists.") from exc

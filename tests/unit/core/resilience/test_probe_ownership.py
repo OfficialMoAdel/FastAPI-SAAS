@@ -43,7 +43,7 @@ async def _half_open(name: str, *, threshold: int = 1, recovery: float = 60.0) -
     """A breaker that is OPEN and whose recovery window has elapsed."""
     breaker = _breaker(name, threshold=threshold, recovery=recovery)
     await breaker.record_failure(RuntimeError("down"))
-    breaker._last_failure_time = time.time() - recovery - 1
+    breaker._last_failure_time = time.monotonic() - recovery - 1
     assert breaker.state is CircuitState.HALF_OPEN
     return breaker
 
@@ -200,7 +200,7 @@ class TestDbCircuitGuardOwnership:
             breaker.failure_threshold = 1
             breaker.recovery_timeout = 60.0
             await breaker.record_failure(RuntimeError("down"))
-            breaker._last_failure_time = time.time() - 61
+            breaker._last_failure_time = time.monotonic() - 61
             assert breaker.state is CircuitState.HALF_OPEN
 
             async with module.db_circuit_guard():
@@ -222,7 +222,7 @@ class TestDbCircuitGuardOwnership:
             breaker.failure_threshold = 1
             breaker.recovery_timeout = 60.0
             await breaker.record_failure(RuntimeError("down"))
-            breaker._last_failure_time = time.time() - 61
+            breaker._last_failure_time = time.monotonic() - 61
             assert breaker.state is CircuitState.HALF_OPEN
 
             with pytest.raises(asyncio.CancelledError):
@@ -317,7 +317,7 @@ class TestFailureTransitions:
             success_threshold=1,
         )
         await breaker.record_failure(RuntimeError("down"))
-        breaker._last_failure_time = time.time() - 61
+        breaker._last_failure_time = time.monotonic() - 61
         token = breaker.try_acquire_probe()
         assert token is not None
 

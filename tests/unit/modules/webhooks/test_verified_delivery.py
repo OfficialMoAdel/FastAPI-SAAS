@@ -216,7 +216,7 @@ async def _half_open_webhook_breaker():
 
     breaker = CircuitBreaker(name="webhook-half-open", failure_threshold=1, recovery_timeout=60.0)
     await breaker.record_failure(RuntimeError("endpoint down"))
-    breaker._last_failure_time = time.time() - 120
+    breaker._last_failure_time = time.monotonic() - 120
     assert breaker.state == CircuitState.HALF_OPEN
     return breaker
 

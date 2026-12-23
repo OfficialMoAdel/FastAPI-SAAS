@@ -254,13 +254,15 @@ async def warm_tenant_cache(session: AsyncSession) -> int:
 
     # Row type from the application seam; see core.tenancy.models.
     tenant_model = require_tenant_model()
-    stmt = select(tenant_model).where(tenant_model.is_active.is_(True))
+    # P2-1 (20.4): Push LIMIT into SQL instead of loading the entire tenants table
+    # into memory before slicing (fetch cap + 1 to detect truncation).
+    warm_cap = 1000
+    stmt = select(tenant_model).where(tenant_model.is_active.is_(True)).limit(warm_cap + 1)
     result = await session.execute(stmt)
     tenants = list(result.scalars().all())
-    # M4: cap unbounded warmer load
-    if len(tenants) > 1000:
-        logger.warning("Warmer tenant fetch capped", total=len(tenants), cap=1000)
-        tenants = tenants[:1000]
+    if len(tenants) > warm_cap:
+        logger.warning("Warmer tenant fetch capped", total=f">{warm_cap}", cap=warm_cap)
+        tenants = tenants[:warm_cap]
 
     cached_count = 0
     try:

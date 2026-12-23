@@ -138,7 +138,9 @@ class TestEnableMFA:
                     patch.object(mfa_service, "_check_mfa_lockout", new_callable=AsyncMock),
                     patch("src.app.core.utils.cache.client") as mock_redis,
                 ):
-                    mock_redis.get = AsyncMock(return_value=b"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+                    mock_redis.get = AsyncMock(
+                        return_value=f"{mock_user_id}:JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP".encode()
+                    )
                     with pytest.raises(ValidationError, match="Invalid TOTP"):
                         await mfa_service.enable_mfa(
                             user_id=mock_user_id,
@@ -179,7 +181,9 @@ class TestEnableMFA:
                         mock_directory.return_value.member = AsyncMock(
                             return_value=MagicMock(tenant_id="12345678-1234-4234-8234-123456789abc")
                         )
-                        mock_redis.get = AsyncMock(return_value=b"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+                        mock_redis.get = AsyncMock(
+                        return_value=f"{mock_user_id}:JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP".encode()
+                    )
                         mock_redis.delete = AsyncMock()
                         result = await mfa_service.enable_mfa(
                             user_id=mock_user_id,

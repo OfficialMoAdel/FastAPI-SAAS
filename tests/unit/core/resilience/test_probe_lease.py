@@ -39,7 +39,7 @@ async def _half_open_breaker(name: str = "probe-test", recovery_timeout: float =
     breaker = CircuitBreaker(name=name, failure_threshold=1, recovery_timeout=recovery_timeout)
     await breaker.record_failure(RuntimeError("down"))
     # The recovery window has elapsed.
-    breaker._last_failure_time = time.time() - recovery_timeout - 1
+    breaker._last_failure_time = time.monotonic() - recovery_timeout - 1
     return breaker
 
 
