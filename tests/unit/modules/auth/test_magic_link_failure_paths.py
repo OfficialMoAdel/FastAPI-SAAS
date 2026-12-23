@@ -137,15 +137,18 @@ class TestTransientDbFailureIsRetryable:
 
 class TestNoOrphanedToken:
     async def test_a_missing_tenant_never_mints_a_token(self, service) -> None:
+        # P1-3 (5.3): Must not leak superuser email via 503 oracle; returns
+        # uniform 200 anti-enumeration response while still minting no token.
         user = {"id": 7, "tenant_id": None, "is_deleted": False, "is_active": True}
         manager = _manager()
         with (
             patch.object(service, "_get_user_by_email", AsyncMock(return_value=user)),
             patch.object(service, "_get_magic_link_manager", return_value=manager),
-            pytest.raises(ServiceUnavailableError),
+            patch("src.app.modules.auth.services.magic_link.asyncio.sleep", AsyncMock()),
         ):
-            await service.send_magic_link("u@example.com", "1.2.3.4", "ua")
+            resp = await service.send_magic_link("u@example.com", "1.2.3.4", "ua")
 
+        assert "magic link has been sent" in resp.message.lower()
         manager.create.assert_not_awaited()
         manager.delete.assert_not_awaited()
 

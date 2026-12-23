@@ -28,6 +28,12 @@ so there is one credential-comparison path, not two.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
+import secrets
+import time
 from typing import Any
 
 from src.app.core.config import settings
@@ -41,6 +47,175 @@ logger = get_logger(__name__)
 # "wrong password" here would reintroduce the enumeration oracle this module
 # exists to close.
 _INVALID_STEP_UP = "Step-up authentication failed. Re-enter your password."
+_STEP_UP_PURPOSE = "factor_mutation"
+STEP_UP_TOKEN_TTL_SECONDS: int = 180  # 3 minutes
+STEP_UP_FRESH_AUTH_WINDOW_SECONDS: int = 300  # 5 minutes
+
+
+def _step_up_signing_key() -> bytes:
+    """Derive a domain-separated HMAC key for short-lived step-up tokens (P1-3 5.1)."""
+    secret = settings.SECRET_KEY.get_secret_value().encode("utf-8")
+    return hmac.new(secret, b"step_up_token:v1", hashlib.sha256).digest()
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(segment: str) -> bytes:
+    padding = "=" * (-len(segment) % 4)
+    return base64.urlsafe_b64decode(segment + padding)
+
+
+def extract_session_jti(request: Any | None) -> str:
+    """Extract the caller's verified JWT ``jti`` (or ``sid``) from request state when available."""
+    if request is None:
+        return ""
+    from src.app.core.security.jwt_utils import get_cached_jwt_payload
+
+    payload = get_cached_jwt_payload(request)
+    if isinstance(payload, dict):
+        return str(payload.get("jti") or payload.get("sid") or "")
+    return ""
+
+
+def issue_step_up_token(
+    *,
+    user_id: int,
+    session_jti: str = "",
+    method: str = "password",
+    ttl_seconds: int = STEP_UP_TOKEN_TTL_SECONDS,
+) -> str:
+    """Mint a short-lived, single-purpose HMAC-signed step-up token bound to ``user_id`` + ``jti``."""
+    now = int(time.time())
+    payload = {
+        "uid": int(user_id),
+        "jti": str(session_jti or ""),
+        "purpose": _STEP_UP_PURPOSE,
+        "method": method,
+        "iat": now,
+        "exp": now + max(1, int(ttl_seconds)),
+        "nonce": secrets.token_hex(12),
+    }
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    sig = _b64url_encode(hmac.new(_step_up_signing_key(), body.encode("ascii"), hashlib.sha256).digest())
+    return f"{body}.{sig}"
+
+
+def verify_step_up_token(
+    token: str | None,
+    *,
+    user_id: int,
+    session_jti: str = "",
+) -> dict[str, Any]:
+    """Validate a step-up token's HMAC signature, expiry, purpose, ``user_id``, and ``jti`` binding."""
+    if not token or "." not in token:
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_invalid")
+
+    parts = token.split(".")
+    if len(parts) != 2:
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_invalid")
+
+    body, sig = parts
+    expected_sig = _b64url_encode(hmac.new(_step_up_signing_key(), body.encode("ascii"), hashlib.sha256).digest())
+    if not hmac.compare_digest(sig, expected_sig):
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_bad_sig")
+
+    try:
+        payload = json.loads(_b64url_decode(body).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_malformed") from None
+
+    if not isinstance(payload, dict):
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_malformed")
+    if payload.get("purpose") != _STEP_UP_PURPOSE:
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_wrong_purpose")
+    if payload.get("uid") != int(user_id):
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_user_mismatch")
+
+    exp = payload.get("exp")
+    if not isinstance(exp, int | float) or time.time() >= float(exp):
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_expired")
+
+    token_jti = str(payload.get("jti") or "")
+    expected_jti = str(session_jti or "")
+    if (token_jti or expected_jti) and not hmac.compare_digest(token_jti, expected_jti):
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_jti_mismatch")
+
+    return payload
+
+
+async def issue_step_up_for_user(
+    *,
+    db: Any,
+    user_id: int,
+    request: Any | None = None,
+    password: str | None = None,
+    totp_token: str | None = None,
+    backup_code: str | None = None,
+    redis_client: Any | None = None,
+) -> tuple[str, str]:
+    """Verify a step-up factor (password, TOTP/backup code, or fresh re-auth) and mint a token (P1-3 5.1).
+
+    Allows passwordless accounts (Enterprise SSO / OAuth / Magic Link / Passkey)
+    to manage passkeys without a local password while preserving brute-force
+    rate-limiting (single ``MFA_MUTATE`` charge per issuance).
+
+    Returns:
+        ``(step_up_token, method)`` where ``method`` is ``"password"``,
+        ``"totp"``, or ``"recent_auth"``.
+    """
+    from src.app.core.security.budgets import Identity, SecurityAction, check
+    from src.app.modules.users import UserDirectory
+
+    session_jti = extract_session_jti(request)
+
+    if password:
+        await verify_step_up_password(db=db, user_id=user_id, password=password)
+        return issue_step_up_token(user_id=user_id, session_jti=session_jti, method="password"), "password"
+
+    await check(SecurityAction.MFA_MUTATE, Identity(user_id=user_id))
+
+    if totp_token or backup_code:
+        from src.app.modules.auth.schemas import MFAVerifyRequest
+        from src.app.modules.auth.services.mfa import MFAService
+
+        await MFAService().verify_totp_token(
+            user_id=user_id,
+            request=MFAVerifyRequest(totp_token=totp_token, backup_code=backup_code),
+            db=db,
+            prevent_replay=True,
+            redis_client=redis_client,
+        )
+        return issue_step_up_token(user_id=user_id, session_jti=session_jti, method="totp"), "totp"
+
+    # Fresh re-authentication path for passwordless (SSO / Magic Link / Passkey) sessions.
+    from src.app.core.security.jwt_utils import get_cached_jwt_payload
+
+    jwt_payload = get_cached_jwt_payload(request) if request is not None else None
+    if not isinstance(jwt_payload, dict) and request is not None:
+        auth_header = request.headers.get("Authorization", "") if hasattr(request, "headers") else ""
+        if isinstance(auth_header, str) and auth_header.lower().startswith("bearer "):
+            from src.app.core.security.jwt_utils import decode_verified_token
+
+            decoded = await decode_verified_token(auth_header[7:])
+            if isinstance(decoded, dict):
+                jwt_payload = decoded
+                if not session_jti:
+                    session_jti = str(decoded.get("jti") or decoded.get("sid") or "")
+
+    auth_ts = (jwt_payload.get("auth_time") or jwt_payload.get("iat")) if isinstance(jwt_payload, dict) else None
+    if not isinstance(auth_ts, int | float):
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_missing")
+    age = time.time() - float(auth_ts)
+    if age < -60 or age > STEP_UP_FRESH_AUTH_WINDOW_SECONDS:
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_stale_session")
+
+    info = await UserDirectory(db).active(id=user_id)
+    if not info:
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_subject")
+
+    return issue_step_up_token(user_id=user_id, session_jti=session_jti, method="recent_auth"), "recent_auth"
 
 
 async def verify_step_up_password(db, user_id: int, password: str | None) -> None:
@@ -126,4 +301,13 @@ async def revoke_user_passkeys(db: Any, user_id: int) -> int:
     return int(removed or 0)
 
 
-__all__ = ["revoke_user_passkeys", "verify_step_up_password"]
+__all__ = [
+    "STEP_UP_FRESH_AUTH_WINDOW_SECONDS",
+    "STEP_UP_TOKEN_TTL_SECONDS",
+    "extract_session_jti",
+    "issue_step_up_for_user",
+    "issue_step_up_token",
+    "revoke_user_passkeys",
+    "verify_step_up_password",
+    "verify_step_up_token",
+]

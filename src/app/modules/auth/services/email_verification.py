@@ -6,11 +6,12 @@ including timing equalization to prevent account enumeration.
 """
 
 import asyncio
-import random
+import time
 from collections.abc import Awaitable, Callable
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog import get_logger
 
 from src.app.core.config import settings
 from src.app.core.security.tokens import hash_token
@@ -19,6 +20,8 @@ from src.app.modules.auth.models import EmailVerificationToken, generate_verific
 from src.app.modules.users import UserDirectory, UserService
 from src.app.modules.users.session_invalidation import InvalidationReason
 from src.app.shared.exceptions import UnauthorizedError
+
+logger = get_logger(__name__)
 
 
 class EmailVerificationService:
@@ -33,6 +36,9 @@ class EmailVerificationService:
 
         Always returns success to prevent email enumeration.
         """
+
+        started = time.monotonic()
+        min_duration_s = 0.20
 
         # BUG FIX: Allow unverified (inactive) accounts to request verification.
         # But prevent admin-disabled (inactive AND verified) accounts from abusing this.
@@ -59,36 +65,48 @@ class EmailVerificationService:
             user_tenant = get_user_attr(user, "tenant_id")
             user_name = get_user_attr(user, "username")
 
-            tenant_id_val: UUID = user_tenant if isinstance(user_tenant, UUID) else UUID(str(user_tenant))
+            # P1-3 (14.3): Guard missing/invalid tenant_id (e.g. tenant-less superuser)
+            # so UUID(str(None)) cannot raise a 500 enumeration oracle.
+            tenant_id_val: UUID | None = None
+            if isinstance(user_tenant, UUID):
+                tenant_id_val = user_tenant
+            elif user_tenant is not None:
+                try:
+                    tenant_id_val = UUID(str(user_tenant))
+                except (ValueError, TypeError):
+                    tenant_id_val = None
 
-            raw_token = generate_verification_token()
-            hashed_token = hash_token(raw_token)
-            # Create verification token
-            token_model = EmailVerificationToken(user_id=user_id, token=hashed_token, tenant_id=tenant_id_val)
-            db.add(token_model)
-            await db.commit()
-            await db.refresh(token_model)
+            if tenant_id_val is None:
+                logger.warning("email_verification_skipped_missing_tenant", user_id=user_id)
+            else:
+                raw_token = generate_verification_token()
+                hashed_token = hash_token(raw_token)
+                # Create verification token
+                token_model = EmailVerificationToken(user_id=user_id, token=hashed_token, tenant_id=tenant_id_val)
+                db.add(token_model)
+                await db.commit()
+                await db.refresh(token_model)
 
-            verification_link = f"{settings.app.FRONTEND_URL}/verify-email?token={raw_token}"
+                verification_link = f"{settings.app.FRONTEND_URL}/verify-email?token={raw_token}"
 
-            # Standardized notification dispatch via event bus outbox seam
-            from src.app.core.events.notifications import request_notification
+                # Standardized notification dispatch via event bus outbox seam
+                from src.app.core.events.notifications import request_notification
 
-            await request_notification(
-                to_email=email,
-                template_name="email_verification",
-                context={
-                    "username": user_name,
-                    "verification_link": verification_link,
-                },
-                tenant_id=user_tenant,
-                user_id=user_id,
-            )
-        else:
-            # SECURITY FIX: Equalize timing for enumeration prevention
-            # Simulate DB writes and event bus publishing latency
-            # Added jitter to prevent precise timing analysis
-            await asyncio.sleep(0.15 + random.uniform(-0.05, 0.05))
+                await request_notification(
+                    to_email=email,
+                    template_name="email_verification",
+                    context={
+                        "username": user_name,
+                        "verification_link": verification_link,
+                    },
+                    tenant_id=user_tenant,
+                    user_id=user_id,
+                )
+
+        # P1-3 (14.3): Enforce shared monotonic minimum duration across ALL branches.
+        remaining = (started + min_duration_s) - time.monotonic()
+        if remaining > 0:
+            await asyncio.sleep(remaining)
 
         return {"message": "If the email is registered and unverified, a verification link has been sent."}
 

@@ -76,7 +76,7 @@ async def blacklist_tokens(
     blacklist_model = _jwt_svc_attr("TokenBlacklist", TokenBlacklist)
 
     tokens_for_cache: list[tuple[str, datetime]] = []
-    db_rows_staged = False
+    staged_rows: list[Any] = []
     tokens_and_payloads = [
         (access_token, access_payload),
         (refresh_token, refresh_payload),
@@ -114,12 +114,11 @@ async def blacklist_tokens(
                     if isinstance(tenant_id, str):
                         tenant_id = UUID(tenant_id)
 
-                    db.add(blacklist_model(token=token, expires_at=expires_at, tenant_id=tenant_id))
-                    db_rows_staged = True
+                    staged_rows.append(blacklist_model(token=token, expires_at=expires_at, tenant_id=tenant_id))
 
                     if jti:
                         jti_key = f"jti:{jti}"
-                        db.add(blacklist_model(token=jti_key, expires_at=expires_at, tenant_id=tenant_id))
+                        staged_rows.append(blacklist_model(token=jti_key, expires_at=expires_at, tenant_id=tenant_id))
                         cache_key = jti_key
                     else:
                         cache_key = token
@@ -129,21 +128,26 @@ async def blacklist_tokens(
         except JWTError as e:
             log.warning("Skipping blacklist for invalid token", error=str(e))
 
-    if db_rows_staged:
+    if staged_rows:
         try:
-            try:
-                async with db.begin_nested():
-                    await db.flush()
-            except IntegrityError as exc:
-                if _is_duplicate_blacklist_violation(exc):
-                    log.info("Token already blacklisted in DB (IntegrityError during flush)")
-                else:
-                    await db.rollback()
-                    log.error(
-                        "DB blacklist flush hit a constraint that is not the duplicate-token index",
-                        error=str(exc),
-                    )
-                    raise
+            # P1-3 (14.2): Flush each row inside its own savepoint so an
+            # already-blacklisted access_token never rolls back refresh_token
+            # or jti:refresh from PostgreSQL.
+            for row in staged_rows:
+                try:
+                    async with db.begin_nested():
+                        db.add(row)
+                        await db.flush()
+                except IntegrityError as exc:
+                    if _is_duplicate_blacklist_violation(exc):
+                        log.info("Token already blacklisted in DB (IntegrityError during flush)")
+                    else:
+                        await db.rollback()
+                        log.error(
+                            "DB blacklist flush hit a constraint that is not the duplicate-token index",
+                            error=str(exc),
+                        )
+                        raise
 
             try:
                 await db.commit()

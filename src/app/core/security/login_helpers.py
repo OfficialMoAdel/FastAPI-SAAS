@@ -88,6 +88,8 @@ async def register_login_session(
     verify: bool = True,
     device_label: str | None = None,
     session_id: str | None = None,
+    *,
+    refresh: bool = False,
 ) -> None:
     """Register session in Redis with device info.
 
@@ -136,11 +138,18 @@ async def register_login_session(
         }
         device_info_str = json_dumps(device_info_data, as_str=True)
 
-        result = await global_session_manager.register_session(
-            user_id=user_id,
-            session_id=resolved_session_id,
-            device_info=device_info_str,
-        )
+        if refresh:
+            result = await global_session_manager.refresh_session(
+                user_id=user_id,
+                session_id=resolved_session_id,
+                device_info=device_info_str,
+            )
+        else:
+            result = await global_session_manager.register_session(
+                user_id=user_id,
+                session_id=resolved_session_id,
+                device_info=device_info_str,
+            )
         # S-4: register_session signals failure two ways — raising RedisError
         # (handled below) OR returning {"registered": False} when Redis is
         # unconfigured or the Lua registration errored. Both must honor the

@@ -147,11 +147,13 @@ class TestRotateSession:
         mock_blacklist.assert_awaited_once()
         assert mock_blacklist.call_args.kwargs["token"] == "old-refresh-token"
         assert "refresh_rotated:old-jti-1" in cache.store
-        # Session invalidated under carried sid, re-registered under same sid.
-        mock_sessions.invalidate_session.assert_awaited_once_with(42, "sid-1")
+        # P1-3 (14.1): Session refreshed atomically in place under carried sid
+        # (never delete-then-recreate, so invalidate_session is not called).
+        mock_sessions.invalidate_session.assert_not_awaited()
         mock_register.assert_awaited_once()
         assert mock_register.call_args.kwargs["session_id"] == "sid-1"
         assert mock_register.call_args.kwargs["verify"] is False
+        assert mock_register.call_args.kwargs["refresh"] is True
         # Exactly one cookie write carrying the new refresh token.
         set_cookies = response.headers.getlist("set-cookie")
         refresh_cookies = [c for c in set_cookies if new_refresh in c]

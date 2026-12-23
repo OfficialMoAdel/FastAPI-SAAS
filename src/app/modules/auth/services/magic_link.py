@@ -93,49 +93,51 @@ class MagicLinkService:
         Returns:
             MagicLinkSendResponse with status message.
         """
-        # Look up user by email
-        user = await self._get_user_by_email(email)
+        import time
 
-        if user is None:
-            # R4-03: constant-time padding — prevent email-enumeration timing
-            # oracle. Real path does DB active-check + Redis token create;
-            # pad the early return so attacker can't distinguish.
-            await asyncio.sleep(0.15)
-            # Return success to prevent email enumeration
-            logger.debug(
-                "Magic link requested for non-existent email",
-                extra={"operation": "send_magic_link", "email_found": False},
-            )
+        started = time.monotonic()
+        min_duration_s = 0.20
+
+        async def _finish_uniform() -> MagicLinkSendResponse:
+            remaining = (started + min_duration_s) - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
             return MagicLinkSendResponse(
                 message="If an account exists, a magic link has been sent",
                 may_be_delayed=_MAY_BE_DELAYED,
             )
+
+        # Look up user by email
+        user = await self._get_user_by_email(email)
+
+        if user is None:
+            logger.debug(
+                "Magic link requested for non-existent email",
+                extra={"operation": "send_magic_link", "email_found": False},
+            )
+            return await _finish_uniform()
 
         # Check if user is active (check both deleted AND active status)
         # BUG FIX: Previously only checked `is_deleted`. This inconsistency with
         # verify_magic_link (which checks both) caused tokens to be created and emails
         # sent for inactive users, which would then be rejected on verification.
         if user.get("is_deleted", False) or not user.get("is_active", False):
-            await asyncio.sleep(0.15)
             logger.debug(
                 "Magic link requested for deleted/inactive user",
                 extra={"operation": "send_magic_link", "user_id": user["id"]},
             )
-            return MagicLinkSendResponse(
-                message="If an account exists, a magic link has been sent",
-                may_be_delayed=_MAY_BE_DELAYED,
-            )
+            return await _finish_uniform()
 
-        # R2-23: resolve the tenant BEFORE minting the token. The guard used to
-        # run AFTER `manager.create`, so a user with no tenant left a live
-        # 15-minute Redis token behind on every attempt, and a later failure in
-        # `create_magic_link` orphaned one the same way.
-        #
-        # Tenant-stamped fail-closed: without the owner's tenant the DB row
-        # would be invisible to every RLS context after the H1 migration.
+        # R2-23 + P1-3 (5.3): Resolve tenant BEFORE minting the token so no orphan
+        # token is created, and return the uniform 200 response instead of 503 so
+        # tenant-less superuser emails cannot be enumerated.
         send_tenant = user.get("tenant_id")
         if send_tenant is None:
-            raise ServiceUnavailableError("Magic link setup is currently unavailable.")
+            logger.warning(
+                "magic_link_skipped_missing_tenant",
+                user_id=user.get("id"),
+            )
+            return await _finish_uniform()
 
         user_id_val = user["id"] if isinstance(user, dict) else user.id
 
@@ -193,10 +195,7 @@ class MagicLinkService:
             },
         )
 
-        return MagicLinkSendResponse(
-            message="If an account exists, a magic link has been sent",
-            may_be_delayed=_MAY_BE_DELAYED,
-        )
+        return await _finish_uniform()
 
     async def verify_magic_link(
         self,

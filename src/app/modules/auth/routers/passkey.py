@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Body, Depends, Header, Request, Response
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,10 +20,20 @@ from src.app.modules.auth.schemas import (
     PasskeyRegistrationOptionsResponse,
     PasskeyRegistrationRequest,
     PasskeyRegistrationVerifyRequest,
+    StepUpIssueRequest,
     StepUpRequest,
+    StepUpTokenResponse,
 )
 from src.app.modules.auth.services.passkey import passkey_service
-from src.app.modules.auth.services.step_up import verify_step_up_password
+from src.app.modules.auth.services.step_up import (
+    STEP_UP_TOKEN_TTL_SECONDS,
+    extract_session_jti,
+    issue_step_up_for_user,
+    issue_step_up_token,
+    verify_step_up_password,
+    verify_step_up_token,
+)
+from src.app.shared.exceptions import UnauthorizedError
 
 router = APIRouter(prefix="/auth/passkey", tags=["passkey"])
 
@@ -51,35 +61,81 @@ async def passkey_login_rate_limit(request: Request) -> None:
 # ============================================================================
 
 
+@router.post("/step-up", response_model=StepUpTokenResponse)
+async def issue_step_up(
+    fastapi_request: Request,
+    ctx: RequestContextDep,
+    body: StepUpIssueRequest | None = Body(default=None),
+    redis: Redis = Depends(async_get_redis),
+) -> StepUpTokenResponse:
+    """Issue a short-lived step-up token for passkey enrollment or deletion (P1-3 5.1)."""
+    req_body = body or StepUpIssueRequest()
+    token, method = await issue_step_up_for_user(
+        db=ctx.db,
+        user_id=ctx.user_id,
+        request=fastapi_request,
+        password=req_body.password,
+        totp_token=req_body.totp_token,
+        backup_code=req_body.backup_code,
+        redis_client=redis,
+    )
+    return StepUpTokenResponse(
+        step_up_token=token,
+        expires_in=STEP_UP_TOKEN_TTL_SECONDS,
+        method=method,
+    )
+
+
 @router.post("/register", response_model=PasskeyRegistrationOptionsResponse)
 async def register_begin(
     request: PasskeyRegistrationRequest,
+    fastapi_request: Request,
     ctx: RequestContextDep,
     redis: Redis = Depends(async_get_redis),
 ):
     """Start passkey registration process (generate challenge)."""
-    # Run-3: step-up re-authentication. A valid session alone must not be able
-    # to mint a durable credential.
-    await verify_step_up_password(db=ctx.db, user_id=ctx.user_id, password=request.password)
+    session_jti = extract_session_jti(fastapi_request)
+    if request.step_up_token:
+        verify_step_up_token(request.step_up_token, user_id=ctx.user_id, session_jti=session_jti)
+        step_up_token = request.step_up_token
+    else:
+        await verify_step_up_password(db=ctx.db, user_id=ctx.user_id, password=request.password)
+        # P1-3 (5.1): Mint a short-lived token so /register/verify does not resend
+        # the plaintext password or charge MFA_MUTATE a second time.
+        step_up_token = issue_step_up_token(
+            user_id=ctx.user_id,
+            session_jti=session_jti,
+            method="password",
+        )
     options, registration_id = await passkey_service.generate_registration_challenge(
         db=ctx.db,
         user=ctx.user,
         device_type=request.device_type,
         redis=redis,
     )
-    return PasskeyRegistrationOptionsResponse(publicKey=options, registration_id=registration_id)
+    return PasskeyRegistrationOptionsResponse(
+        publicKey=options,
+        registration_id=registration_id,
+        step_up_token=step_up_token,
+    )
 
 
 @router.post("/register/verify", response_model=PasskeyCredentialResponse)
 async def register_complete(
     request: PasskeyRegistrationVerifyRequest,
+    fastapi_request: Request,
     ctx: RequestContextDep,
     redis: Redis = Depends(async_get_redis),
 ):
     """Complete passkey registration (verify attestation)."""
-    # Re-verified here too: the challenge was minted under a step-up check, but
-    # completion is a separate request and must not inherit that trust.
-    await verify_step_up_password(db=ctx.db, user_id=ctx.user_id, password=request.password)
+    if request.step_up_token:
+        verify_step_up_token(
+            request.step_up_token,
+            user_id=ctx.user_id,
+            session_jti=extract_session_jti(fastapi_request),
+        )
+    else:
+        await verify_step_up_password(db=ctx.db, user_id=ctx.user_id, password=request.password)
     credential = await passkey_service.verify_registration(
         db=ctx.db,
         user=ctx.user,
@@ -113,19 +169,28 @@ async def list_credentials(
 @router.delete("/credentials/{credential_id}", status_code=204)
 async def delete_credential(
     credential_id: int,
+    fastapi_request: Request,
     ctx: RequestContextDep,
-    step_up: StepUpRequest,
+    step_up: StepUpRequest | None = Body(default=None),
+    x_step_up_token: str | None = Header(default=None, alias="X-Step-Up-Token"),
 ):
     """Delete a passkey credential.
 
-    Run-3: credential *removal* is also a factor mutation, so it requires the
-    same step-up re-authentication as enrollment. The step-up password travels in
-    the body for every step-up-protected route, never a header, so it is not
-    reconstructable from an intermediary access log.
+    Run-3 + P1-3 (5.1): Accepts a short-lived ``X-Step-Up-Token`` header (safe
+    through proxies that strip DELETE bodies, and usable by passwordless users)
+    or a JSON ``StepUpRequest`` body (``step_up_token`` or ``password``).
     """
-    await verify_step_up_password(
-        db=ctx.db, user_id=ctx.user_id, password=step_up.password
-    )
+    token = x_step_up_token or (step_up.step_up_token if step_up is not None else None)
+    if token:
+        verify_step_up_token(
+            token,
+            user_id=ctx.user_id,
+            session_jti=extract_session_jti(fastapi_request),
+        )
+    elif step_up is not None and step_up.password:
+        await verify_step_up_password(db=ctx.db, user_id=ctx.user_id, password=step_up.password)
+    else:
+        raise UnauthorizedError("Step-up authentication failed. Re-enter your password.", reason="step_up_missing")
     await passkey_service.delete_credential(db=ctx.db, user_id=ctx.user_id, credential_id=credential_id)
 
 

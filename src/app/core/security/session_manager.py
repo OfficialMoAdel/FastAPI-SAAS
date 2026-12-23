@@ -191,6 +191,61 @@ class SessionManager:
             "invalidated_sessions": invalidated_sessions,
         }
 
+    async def refresh_session(
+        self,
+        user_id: int | str,
+        session_id: str,
+        device_info: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically refresh an existing session in place (P1-3 14.1).
+
+        Replaces the delete-then-recreate pattern during refresh-token rotation
+        so concurrent requests using the same ``session_id`` never observe a
+        transient missing-session ``401 REVOKED_SESSION`` window.
+        """
+        client = self.redis_client
+        if not client:
+            logger.warning("Redis not configured for session management")
+            return {"registered": False, "reason": "redis_unavailable"}
+
+        hash_key = f"{self.SESSION_HASH_PREFIX}{user_id}"
+        zset_key = f"{self.SESSION_ORDER_PREFIX}{user_id}"
+        now = datetime.now(UTC)
+        timestamp = now.timestamp()
+        session_entry = {
+            "session_id": session_id,
+            "device_info": device_info,
+            "created_at": now.isoformat(),
+            "last_accessed": now.isoformat(),
+        }
+        from redis.exceptions import RedisError
+
+        try:
+            result = cast(
+                Any,
+                await get_lua_manager().execute(
+                    client,
+                    "session_refresh_in_place",
+                    keys=[zset_key, hash_key],
+                    args=[
+                        session_id,
+                        cast(str, json_dumps(session_entry, as_str=True)),
+                        str(timestamp),
+                        str(self._session_ttl_seconds),
+                    ],
+                ),
+            )
+            active_count = int(result[1]) if result and len(result) > 1 else 0
+        except (RedisError, OSError, TimeoutError, ValueError, TypeError, RuntimeError) as e:
+            logger.error("Session refresh failed", user_id=user_id, session_id=session_id, error=str(e))
+            return {"registered": False, "reason": "lua_error"}
+
+        return {
+            "registered": True,
+            "refreshed": True,
+            "active_sessions": active_count,
+        }
+
     async def is_session_valid(
         self,
         user_id: int | str,

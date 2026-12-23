@@ -273,7 +273,11 @@ import count_broad_excepts as counter  # noqa: E402
 #:     must record retry/DLQ bookkeeping instead of rolling back already-published
 #:     rows in the same commit.
 #: Re-measured with scripts/count_broad_excepts.py.
-BROAD_EXCEPT_BASELINE = 374
+#: 374 -> 373. Lowered deliberately after P1-3 (14.1) replaced the
+#: delete-then-recreate `invalidate_session` try/except block in
+#: `modules/auth/services/tokens.py::rotate_session` with atomic in-place
+#: `session_refresh_in_place`.
+BROAD_EXCEPT_BASELINE = 373
 
 #: The files muse 22 triaged. BLE001 is enforced on each (the per-file-ignores
 #: in pyproject.toml no longer blanket-exempt them), so these are also the

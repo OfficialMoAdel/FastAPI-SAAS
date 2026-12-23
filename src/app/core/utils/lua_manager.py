@@ -438,6 +438,28 @@ class LuaScriptManager:
             end
             return result
         """,
+        # P1-3 (14.1): Atomic in-place session refresh during token rotation.
+        # Updates metadata, score, and key TTLs in one atomic Lua operation
+        # without ever deleting the session entry — closing the 401 race window
+        # and preventing session loss if a failure occurs mid-rotation.
+        "session_refresh_in_place": """
+            -- KEYS[1]: order zset, KEYS[2]: session hash
+            -- ARGV[1]: session_id, ARGV[2]: session_data,
+            -- ARGV[3]: timestamp, ARGV[4]: ttl
+            local zset_key = KEYS[1]
+            local hash_key = KEYS[2]
+            local session_id = ARGV[1]
+            local session_data = ARGV[2]
+            local timestamp = ARGV[3]
+            local ttl = tonumber(ARGV[4])
+
+            redis.call('HSET', hash_key, session_id, session_data)
+            redis.call('ZADD', zset_key, timestamp, session_id)
+            redis.call('EXPIRE', zset_key, ttl)
+            redis.call('EXPIRE', hash_key, ttl)
+            local count = redis.call('HLEN', hash_key)
+            return {"refreshed", tostring(count)}
+        """,
         # Session invalidate: check-exists + HDEL + ZREM in a single atomic
         # operation so commandstats on Redis sees ONE EVALSHA per invalidate
         # call (S-1, dxra-adjacent). Returns 1 if the session existed and was

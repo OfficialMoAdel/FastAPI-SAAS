@@ -7,9 +7,10 @@ live in one unit. Behavior is identical to the original inline implementation.
 
 import asyncio
 import random
+import time
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
@@ -167,6 +168,9 @@ class PasswordLifecycleService:
 
         Always returns success to prevent email enumeration.
         """
+        started = time.monotonic()
+        min_duration_s = 0.20
+
         # BUG FIX: Also require is_active=True to prevent inactive accounts from
         # resetting their password without going through account reactivation.
         directory = UserDirectory(db)
@@ -179,6 +183,12 @@ class PasswordLifecycleService:
             if str(hashed_pw).startswith("!SSO_ONLY"):
                 # Treat SSO-only accounts same as non-existent (timing equalized below)
                 user = None
+
+        # P1-3 (14.3): Tenant-less superusers must not trigger a NOT NULL 500
+        # oracle on PasswordResetToken.tenant_id; fall through to uniform 200.
+        if user and user.get("tenant_id") is None:
+            logger.warning("password_reset_skipped_missing_tenant", user_id=user.get("id"))
+            user = None
 
         # Always return success to prevent email enumeration
         if user:
@@ -193,10 +203,6 @@ class PasswordLifecycleService:
             logger.info("Password reset token created", user_id=user["id"], token_id=reset_token.id)
 
             reset_link = f"{settings.app.FRONTEND_URL}/reset-password?token={raw_token}"
-            # BUG FIX: Previously published directly to "notification.send" with keys
-            # `template_name` and `context`. The only subscriber requires `notification_id`,
-            # `subject`, and `html_content` (pre-rendered). The mismatched payload caused the
-            # event to be silently dropped → password reset emails were NEVER sent.
             # Standardized notification dispatch via outbox seam
             from src.app.core.events.notifications import request_notification
 
@@ -211,21 +217,15 @@ class PasswordLifecycleService:
                 user_id=user["id"],
             )
         else:
-            # SECURITY FIX: Equalize timing for enumeration prevention
+            # Equalize CPU cost for token generation without emitting fake emails.
             raw_token = generate_reset_token()
             hashed_token = hash_token(raw_token)
 
-            # M6/N1: the old dummy `directory.by_id(-1)` SELECT is deleted — by_id
-            # returns None for missing rows (never raises), so the try/except
-            # was dead code and the real-branch cost never came from the DB
-            # round-trip anyway. Timing equalization is the sleep below alone.
-
-            # SECURITY FIX: Equalize timing for enumeration prevention.
-            # NOTE: Do NOT publish a real notification event here — the dummy path
-            # previously published "notification.request" to dummy@example.com,
-            # creating outbound-send attempts/log noise on every enumeration probe.
-            # A pure async delay matching the real branch's cost is sufficient.
-            await asyncio.sleep(random.uniform(0.1, 0.2))
+        # P1-3 (14.3): Shared monotonic minimum response-time floor across ALL
+        # branches (including success) prevents the inverted timing oracle.
+        remaining = (started + min_duration_s) - time.monotonic()
+        if remaining > 0:
+            await asyncio.sleep(remaining)
 
         return {"message": "If an account exists with that email, a reset link has been sent."}
 
@@ -311,10 +311,18 @@ class PasswordLifecycleService:
         except ValueError as e:
             raise ValidationError(str(e))
 
-        # Mark token as used AFTER successful validation
-        # SECURITY FIX: Prevents token reuse if password change fails later, but avoids burning on bad input
+        # Mark token as used AFTER successful validation, and revoke all open sibling
+        # reset tokens for this user within the same transaction (P1-3 14.3).
         reset_token.used = True
-        await db.flush()  # Ensure token is marked as used before proceeding
+        await db.execute(
+            update(PasswordResetToken)
+            .where(
+                PasswordResetToken.user_id == reset_token.user_id,
+                PasswordResetToken.used.is_(False),
+            )
+            .values(used=True)
+        )
+        await db.flush()  # Ensure tokens are marked as used before proceeding
 
         # Update password
         new_hashed = await get_password_hash(new_password)

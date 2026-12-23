@@ -260,19 +260,9 @@ class TokenIssuer:
                     # Bounded by ex=30, but log for incident diagnosis
                     logger.debug("Failed to release refresh lock key", lock_key=lock_key, error=str(e))
 
-        # Invalidate the old session entry to prevent session proliferation,
-        # keyed by the stable sid claim carried through rotation.
-        try:
-            from src.app.core.security.session_manager import session_manager as global_session_manager
-
-            carried_sid = old_refresh_payload.get("sid")
-            if isinstance(carried_sid, str) and carried_sid:
-                await global_session_manager.invalidate_session(user["id"], carried_sid)
-        except Exception as e:
-            logger.warning("failed_to_invalidate_old_session_on_refresh", error=str(e))
-
-        # Session re-registration under the carried sid (no token re-parse)
-        # and the single cookie write — same ownership as issue_session.
+        # P1-3 (14.1): Atomically refresh the existing session in place under
+        # the carried sid instead of delete-then-recreate, eliminating the 401
+        # race window for concurrent requests and session-loss risk mid-rotation.
         await register_login_session(
             user_id=user["id"],
             access_token=new_access_token,
@@ -280,6 +270,7 @@ class TokenIssuer:
             verify=False,
             device_label=device_label,
             session_id=old_refresh_payload.get("sid"),
+            refresh=True,
         )
         if response is not None:
             from src.app.core.security.login_helpers import set_refresh_cookie

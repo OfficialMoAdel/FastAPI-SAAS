@@ -18,7 +18,7 @@ from enum import StrEnum
 from typing import Annotated, Any
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from src.app.core.schemas import Token, TokenBlacklistBase, TokenBlacklistCreate, TokenBlacklistRead, TokenData
 from src.app.modules._base import BaseCreate, BaseList, BaseRead, BaseUpdate
@@ -365,34 +365,77 @@ BoundedPasskeyCredential = Annotated[
 class StepUpRequest(BaseModel):
     """Step-up credential for factor mutations that take no other body.
 
-    Run-3: kept in the body (never a header) so the password is not captured by
-    intermediaries that log request headers.
+    Run-3 + P1-3 (5.1): Accepts either a current password in the body OR a
+    short-lived ``step_up_token`` (which can also be supplied via the
+    ``X-Step-Up-Token`` header on DELETE routes to avoid proxy body stripping).
     """
 
-    password: str = Field(..., min_length=1, max_length=256)
+    password: str | None = Field(default=None, min_length=1, max_length=256)
+    step_up_token: str | None = Field(default=None, min_length=1, max_length=1024)
+
+    @model_validator(mode="after")
+    def _require_factor(self) -> StepUpRequest:
+        if not self.password and not self.step_up_token:
+            raise ValueError("Either password or step_up_token is required")
+        return self
+
+
+class StepUpIssueRequest(BaseModel):
+    """Request to mint a short-lived multi-factor step-up token (P1-3 5.1).
+
+    Supports password, TOTP/backup code, or fresh re-authentication (for
+    passwordless SSO / Magic Link / Passkey users within 5 minutes of login).
+    """
+
+    password: str | None = Field(default=None, min_length=1, max_length=256)
+    totp_token: str | None = Field(default=None, min_length=6, max_length=6, pattern=r"^\d{6}$")
+    backup_code: str | None = Field(default=None, min_length=8, max_length=16)
+
+
+class StepUpTokenResponse(BaseModel):
+    """Short-lived, single-purpose step-up token bound to ``user_id`` + ``jti``."""
+
+    step_up_token: str
+    expires_in: int
+    method: str
 
 
 class PasskeyRegistrationRequest(BaseModel):
     device_type: str = Field(..., min_length=1, max_length=100)
-    # Run-3 finding auth.mfa.passkey_enrollment_without_reauthentication:
-    # enrolling a durable credential requires re-proving possession of a
-    # credential a bearer-token thief does not have. Matches the convention
-    # disable_mfa / regenerate_backup_codes already use (password in body).
-    password: str = Field(..., min_length=1, max_length=256)
+    # Run-3 + P1-3 (5.1): Enrolling a durable credential requires step-up proof
+    # via either current password OR a short-lived step-up token (supporting
+    # passwordless SSO / Magic Link / TOTP users).
+    password: str | None = Field(default=None, min_length=1, max_length=256)
+    step_up_token: str | None = Field(default=None, min_length=1, max_length=1024)
+
+    @model_validator(mode="after")
+    def _require_step_up(self) -> PasskeyRegistrationRequest:
+        if not self.password and not self.step_up_token:
+            raise ValueError("Either password or step_up_token is required")
+        return self
 
 
 class PasskeyRegistrationVerifyRequest(BaseModel):
     # Bounded (entries + depth): see BoundedPasskeyCredential above.
     credential: BoundedPasskeyCredential
     registration_id: str
-    # Re-verified at commit time as well as at challenge time, so an
-    # intercepted challenge cannot be completed later without the password.
-    password: str = Field(..., min_length=1, max_length=256)
+    # Re-verified at commit time via either the step_up_token returned by
+    # /register (avoiding a second password send and second MFA_MUTATE charge)
+    # or the legacy password field.
+    password: str | None = Field(default=None, min_length=1, max_length=256)
+    step_up_token: str | None = Field(default=None, min_length=1, max_length=1024)
+
+    @model_validator(mode="after")
+    def _require_step_up(self) -> PasskeyRegistrationVerifyRequest:
+        if not self.password and not self.step_up_token:
+            raise ValueError("Either password or step_up_token is required")
+        return self
 
 
 class PasskeyRegistrationOptionsResponse(BaseModel):
     publicKey: dict[str, Any]
     registration_id: str
+    step_up_token: str | None = None
 
 
 class PasskeyCredentialResponse(BaseModel):
