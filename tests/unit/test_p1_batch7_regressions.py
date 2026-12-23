@@ -75,9 +75,9 @@ class TestP1793StreamRetryDeduplication:
 
         with (
             bound_tenant(TenantContext(tenant_id=uuid4(), tenant_slug="ai", tenant_name="AI", is_active=True)),
-            patch("src.app.modules.ai.completion.local_session", _session_ctx),
-            patch("src.app.modules.ai.completion.ChatMessageService", return_value=mock_msg_svc),
-            patch("src.app.modules.ai.completion.crud_chat_sessions", mock_sessions_crud),
+            patch("src.app.modules.ai.service.local_session", _session_ctx),
+            patch("src.app.modules.ai.service.ChatMessageService", return_value=mock_msg_svc),
+            patch("src.app.modules.ai.service.crud_chat_sessions", mock_sessions_crud),
         ):
             await svc._persist_assistant_message(1, "hello", 10, persist_message=True)
             await svc._persist_assistant_message(1, "hello", 10, persist_message=False)

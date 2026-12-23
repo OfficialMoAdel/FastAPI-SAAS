@@ -46,7 +46,14 @@ async def deliver_webhook_task(ctx: Worker, delivery_id: UUID | str, tenant_id: 
     # otherwise fall back to DB lookup for backward compatibility
     if tenant_id is not None:
         if isinstance(tenant_id, str):
-            tenant_id = UUID(tenant_id)
+            # P3 (4.3): Wrap UUID(tenant_id) with a clear error matching delivery_id.
+            try:
+                tenant_id = UUID(tenant_id)
+            except ValueError as e:
+                raise ValueError(
+                    f"Invalid UUID format for tenant_id: {tenant_id!r}. "
+                    "Expected a valid UUID string (e.g. '550e8400-e29b-41d4-a716-446655440000')."
+                ) from e
     else:
         # Fallback: lookup tenant_id from delivery record (legacy path)
         async with job_bypass_context("Fetching tenant_id for webhook delivery") as db:

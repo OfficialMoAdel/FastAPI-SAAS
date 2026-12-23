@@ -237,7 +237,7 @@ class TestRefreshInvalidatesBySid:
             patch(
                 "src.app.modules.auth.services.tokens.register_login_session",
                 new_callable=AsyncMock,
-            ),
+            ) as mock_register,
             patch("src.app.core.events.event_bus") as mock_bus,
             patch(
                 "src.app.core.security.session_manager.session_manager"
@@ -252,10 +252,14 @@ class TestRefreshInvalidatesBySid:
             )
 
             assert result["access_token"] == "new_access"
-            # The old session was invalidated under the STABLE sid...
-            mock_sm.invalidate_session.assert_awaited_once_with(1, old_sid)
-            # ...NOT under the refresh token's per-token jti.
-            assert all(call.args[1] != old_jti for call in mock_sm.invalidate_session.await_args_list)
+            # P1-3 (14.1): Refresh atomically updates the existing session in
+            # place under the STABLE sid (no delete-then-recreate 401 gap)...
+            mock_register.assert_awaited_once()
+            assert mock_register.await_args.kwargs["session_id"] == old_sid
+            assert mock_register.await_args.kwargs["refresh"] is True
+            # ...and NEVER uses the refresh token's per-token jti or deletes first.
+            assert mock_register.await_args.kwargs["session_id"] != old_jti
+            mock_sm.invalidate_session.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

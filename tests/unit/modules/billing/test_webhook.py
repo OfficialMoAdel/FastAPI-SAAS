@@ -218,15 +218,11 @@ async def test_handle_webhook_event_invoice_payment_succeeded():
 
         assert result == {"status": "success"}
 
-        # Verify bypass context used for lookup (B4 adds a second call for
-        # the durable processed-marker write after success).
-        assert mock_bypass_ctx.call_count == 2
-        # S-03: the second bypass context now issues an UPDATE that STAMPS
-        # completed_at on the claim row (it previously inserted a fresh row,
-        # so the claim row stayed un-stamped and read as abandoned). So the
-        # second execute is expected — assert both calls happened rather than
-        # pinning the old single-call shape.
-        assert mock_bypass_db.execute.call_count == 2
+        # P2-4 (7.4): webhook_events is a GLOBAL table, so mark_event_processed
+        # uses local_session() instead of job_bypass_context(); only the
+        # subscription lookup requires RLS bypass.
+        assert mock_bypass_ctx.call_count == 1
+        assert mock_bypass_db.execute.call_count == 1
 
         # Verify tenant context used for creation
         mock_tenant_ctx.assert_called_once_with(tenant_id)
@@ -361,11 +357,11 @@ async def test_handle_webhook_event_subscription_updated():
 
         assert result == {"status": "success"}
         mock_update.assert_called_once()
-        # P0-1: the CRUD update and the handler's explicit commit now run on
-        # the tenant-context session. The single remaining bypass-db commit
-        # is dispatch's durable processed-marker write (B4), not the handler.
+        # P0-1 + P2-4 (7.4): CRUD update and handler commit run on the
+        # tenant-context session; mark_event_processed now uses local_session()
+        # (not job_bypass_context) for the global webhook_events table.
         assert mock_tenant_db.commit.await_count == 1
-        assert mock_bypass_db.commit.await_count == 1
+        assert mock_bypass_db.commit.await_count == 0
 
 
 @pytest.mark.asyncio

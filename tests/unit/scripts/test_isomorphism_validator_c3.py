@@ -361,8 +361,8 @@ class TestNoHandlerReadsASession:
                 for line, what in ok:
                     permitted.setdefault(f"{rel}:{fname}", []).append(f"{line} {what}")
         assert permitted == {
-            "src/app/modules/audit_logs/service.py:flush_audit_log_buffer": ["736 .rollback"],
-            "src/app/modules/webhooks/delivery.py:recover_stuck_deliveries": ["836 .rollback"],
+            "src/app/modules/audit_logs/service.py:flush_audit_log_buffer": ["741 .rollback"],
+            "src/app/modules/webhooks/delivery.py:recover_stuck_deliveries": ["844 .rollback"],
         }
 
     def test_a_rollback_is_not_mistaken_for_a_read(self, validator: Any) -> None:

@@ -251,8 +251,11 @@ async def resolve_tenant_by_slug(
                         data = json_loads(cached)
                         if not isinstance(data, dict):
                             raise ValueError("Corrupt tenant cache payload: expected dict")
-                        # P2-1 (3.3): Validate payload and reject reserved tenants BEFORE
-                        # populating L1 so corrupt/reserved Redis data cannot poison L1.
+                        # P2-1 (3.3): Drop any stale parsed memo BEFORE validating the
+                        # fresh L2 payload so dict-expiry refills never return a stale
+                        # TenantContext, and validate/reject reserved tenants BEFORE
+                        # populating _L1_TENANT_CACHE or _L1_TENANT_PARSED.
+                        _L1_TENANT_PARSED.pop(slug, None)
                         context = _reject_if_reserved(tenant_context_from_cache_data(slug, data))
                         if context is None:
                             return None

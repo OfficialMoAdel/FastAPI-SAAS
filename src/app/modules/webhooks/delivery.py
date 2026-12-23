@@ -543,14 +543,16 @@ async def _record_delivery_outcome(
         return await _handle_failure(db, delivery)
 
     if circuit_error is not None:
-        # Circuit opened during delivery attempt
+        # P3 (6.3) + W4 FIX: Circuit-open deferral is NOT a delivery attempt —
+        # defer next_retry_at without incrementing attempt_count or marking FAILED.
         logger.warning("webhook_circuit_opened", error=str(circuit_error))
-        delivery.attempt_count += 1
+        raw_recovery = getattr(circuit_error, "recovery_in", None)
+        recovery_delay = max(1, jittered_delay(float(raw_recovery))) if raw_recovery is not None else 60
+        delivery.status = WebhookDeliveryStatus.PENDING
+        delivery.next_retry_at = datetime.now(UTC) + timedelta(seconds=recovery_delay)
         delivery.response_body = str(circuit_error)[:1000]
         delivery.error_message = str(circuit_error)[:1000]
-        return await _handle_failure(
-            db, delivery, override_delay=getattr(circuit_error, "recovery_in", None)
-        )
+        return (delivery.id, recovery_delay, delivery.tenant_id)
 
     if http_error is not None:
         # Network/timeout error - record failure and retry
@@ -822,7 +824,7 @@ async def recover_stuck_deliveries(ctx: dict[str, Any]) -> int:
                         job = await redis.enqueue_job(
                             "deliver_webhook_task",
                             delivery_id=str(delivery_id),
-                            tenant_id=str(delivery_tenant_id),
+                            tenant_id=str(delivery_tenant_id) if delivery_tenant_id is not None else None,
                             _job_id=f"recover_webhook_{delivery_id}_{bucket}",
                         )
                         if job is None:

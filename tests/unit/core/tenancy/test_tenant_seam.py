@@ -174,11 +174,14 @@ class TestTenantAwareWrites:
         )
         create = AsyncMock(return_value="created")
         monkeypatch.setattr(FastCRUD, "create", create)
-        payload = _WritePayload(tenant_id=uuid.uuid4())
+        orig_tid = uuid.uuid4()
+        payload = _WritePayload(tenant_id=orig_tid)
 
         assert await scoped_crud.create(AsyncMock(), payload) == "created"
-        assert payload.tenant_id == tenant_id
+        # P2-1 (2.2): Non-mutating model_copy — caller payload untouched, copy carries enforced tenant_id.
+        assert payload.tenant_id == orig_tid
         create.assert_awaited_once()
+        assert create.await_args.args[1].tenant_id == tenant_id
 
     @pytest.mark.asyncio
     async def test_create_context_wins_over_bound_scope(self, monkeypatch):
@@ -190,12 +193,14 @@ class TestTenantAwareWrites:
         )
         create = AsyncMock(return_value="created")
         monkeypatch.setattr(FastCRUD, "create", create)
-        payload = _WritePayload(tenant_id=uuid.uuid4())
+        orig_tid = uuid.uuid4()
+        payload = _WritePayload(tenant_id=orig_tid)
 
         await scoped_crud.create(AsyncMock(), payload)
 
-        assert payload.tenant_id == context.tenant_id
+        assert payload.tenant_id == orig_tid
         create.assert_awaited_once()
+        assert create.await_args.args[1].tenant_id == context.tenant_id
 
     @pytest.mark.asyncio
     async def test_create_rejects_missing_context_and_scope(self, monkeypatch):
@@ -226,12 +231,14 @@ class TestTenantAwareWrites:
         )
         update = AsyncMock()
         monkeypatch.setattr(FastCRUD, "update", update)
-        payload = _WritePayload(tenant_id=uuid.uuid4())
+        orig_tid = uuid.uuid4()
+        payload = _WritePayload(tenant_id=orig_tid)
 
         await scoped_crud.update(AsyncMock(), payload, id=1)
 
-        assert payload.tenant_id == tenant_id
+        assert payload.tenant_id == orig_tid
         update.assert_awaited_once()
+        assert update.await_args.args[1].tenant_id == tenant_id
         assert update.await_args.kwargs["tenant_id"] == tenant_id
 
 
