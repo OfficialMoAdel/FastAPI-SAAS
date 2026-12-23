@@ -33,6 +33,79 @@ def _matches_prefix(cache_key: str, prefix: str) -> bool:
     return f":{prefix}:" in f":{cache_key}:"
 
 
+_GLOBAL_DRAIN_CHUNK_SIZE = 200
+
+
+def _decode_redis_members(raw_members: object) -> list[str]:
+    """Decode bytes/str items returned by Redis SMEMBERS into sorted unique strings."""
+    if not raw_members or not isinstance(raw_members, set | list | tuple):
+        return []
+    return [
+        m.decode("utf-8", errors="replace") if isinstance(m, bytes) else str(m)
+        for m in raw_members
+    ]
+
+
+async def _drain_tenant_global_pipelined(client: object, tenant_id: int | str) -> int:
+    """Drain all tracked keys for ``tenant_id`` with bounded pipelined UNLINK/SREM (P1-1 20.3).
+
+    Replaces the former Lua ``SCAN`` + nested ``SREM`` loop (``cache_tenant_global_drain``),
+    which blocked single-threaded Redis, truncated at 1000 SCAN iterations, and violated
+    Redis Cluster key-declaration rules.
+
+    Pruning captured members via ``SREM`` (rather than blindly deleting the index sets)
+    preserves keys added by a concurrent writer during the drain. Empty sets are
+    automatically reclaimed by Redis, and empty shard names are pruned from
+    ``tenant_shards:{tid}``.
+    """
+    from typing import Any, cast
+
+    redis_client = cast(Any, client)
+    global_index_key = _state._tenant_index_key(tenant_id)
+    shards_index_key = _tenant_shards_index_key(tenant_id)
+
+    raw_members = await redis_client.smembers(global_index_key)
+    members = _decode_redis_members(raw_members)
+    if not members:
+        return 0
+
+    raw_shards = await redis_client.smembers(shards_index_key)
+    tracked_shards = _decode_redis_members(raw_shards)
+
+    deleted_total = 0
+    for start in range(0, len(members), _GLOBAL_DRAIN_CHUNK_SIZE):
+        chunk = members[start : start + _GLOBAL_DRAIN_CHUNK_SIZE]
+        async with redis_client.pipeline(transaction=False) as pipe:
+            if hasattr(pipe, "unlink"):
+                pipe.unlink(*chunk)
+            else:
+                pipe.delete(*chunk)
+            pipe.srem(global_index_key, *chunk)
+            for shard_key in tracked_shards:
+                pipe.srem(shard_key, *chunk)
+            results = await pipe.execute()
+        if isinstance(results, list) and results and isinstance(results[0], int):
+            deleted_total += results[0]
+        else:
+            deleted_total += len(chunk)
+
+    if tracked_shards:
+        async with redis_client.pipeline(transaction=False) as card_pipe:
+            for shard_key in tracked_shards:
+                card_pipe.scard(shard_key)
+            card_results = await card_pipe.execute()
+        if isinstance(card_results, list) and len(card_results) == len(tracked_shards):
+            empty_shards = [
+                shard
+                for shard, count in zip(tracked_shards, card_results, strict=True)
+                if isinstance(count, int) and count == 0
+            ]
+            if empty_shards:
+                await redis_client.srem(shards_index_key, *empty_shards)
+
+    return deleted_total
+
+
 async def invalidate_tenant_cache(tenant_id: int | str, prefix: str | None = None) -> int:
     """Invalidate all cache entries for a tenant using set-based indexing.
 
@@ -55,13 +128,10 @@ async def invalidate_tenant_cache(tenant_id: int | str, prefix: str | None = Non
         return 0
 
     # P1-1: Hierarchical Tenant Index Sharding
-    # If prefix is provided, use the sharded index instead of filtering the global index.
-    #
-    # Both drain paths are atomic Lua scripts. The previous Python shape
-    # (SMEMBERS -> pipeline delete) had a write-after-snapshot window: a writer
-    # could SADD a key after the snapshot but before the index deletion, leaving
-    # that live cache key unreachable. The scripts keep snapshot, index cleanup,
-    # and data-key deletion in one server-side step.
+    # Prefix drains use the bounded `cache_tenant_prefix_drain` Lua script;
+    # full-tenant drains (P1-1 20.3) use tracked shard sets (`tenant_shards:{tid}`)
+    # with bounded pipelined UNLINK/SREM outside Lua so Redis is never blocked by
+    # server-side SCAN loops.
     if prefix:
         index_key = _state._tenant_prefix_index_key(tenant_id, prefix)
         global_index_key = _state._tenant_index_key(tenant_id)
@@ -71,18 +141,9 @@ async def invalidate_tenant_cache(tenant_id: int | str, prefix: str | None = Non
             [index_key, global_index_key],
             [prefix],
         )
-    else:
-        index_key = _state._tenant_index_key(tenant_id)
-        # S-14: the script falls back to the global index when the requested
-        # shard is empty, matching the business prefix at colon boundaries.
-        deleted = await _state.get_lua_manager().execute(
-            client,
-            "cache_tenant_global_drain",
-            [index_key],
-            [f"tenant_index:{tenant_id}:*"],
-        )
+        return int(deleted or 0)
 
-    return int(deleted or 0)
+    return await _drain_tenant_global_pipelined(client, tenant_id)
 
 
 def _tenant_index_key(tenant_id: int | str) -> str:
@@ -110,6 +171,11 @@ def _tenant_prefix_index_key(tenant_id: int | str, prefix: str) -> str:
         Index set key like 'tenant_index:123:user'
     """
     return f"tenant_index:{tenant_id}:{prefix}"
+
+
+def _tenant_shards_index_key(tenant_id: int | str) -> str:
+    """Get the Redis Set key tracking active prefix-shard names for ``tenant_id`` (P1-1 20.3)."""
+    return f"tenant_shards:{tenant_id}"
 
 
 # P2-B: index sets default to a bounded expiry — a missing ttl must never
@@ -179,9 +245,12 @@ async def add_to_tenant_index(
             pipe.expire(index_key, index_expiry)
 
         if prefix_index_key:
+            shards_key = _tenant_shards_index_key(tenant_id)
             pipe.sadd(prefix_index_key, cache_key)
+            pipe.sadd(shards_key, prefix_index_key)
             if index_expiry:
                 pipe.expire(prefix_index_key, index_expiry)
+                pipe.expire(shards_key, index_expiry)
 
         await pipe.execute()
 
@@ -268,10 +337,13 @@ async def set_tenant_cache(
         pipe.sadd(_tenant_index_key(tenant_id), cache_key)
         pipe.expire(_tenant_index_key(tenant_id), index_ttl(ttl))
 
-        # Also add to prefix-sharded index
+        # Also add to prefix-sharded index and shard registry (P1-1 20.3)
         sharded_index_key = _tenant_prefix_index_key(tenant_id, prefix)
+        shards_key = _tenant_shards_index_key(tenant_id)
         pipe.sadd(sharded_index_key, cache_key)
-        pipe.expire(sharded_index_key, index_ttl(ttl))
+        pipe.expire(sharded_index_key, index_expiry := index_ttl(ttl))
+        pipe.sadd(shards_key, sharded_index_key)
+        pipe.expire(shards_key, index_expiry)
         await pipe.execute()
 
     return True
@@ -397,8 +469,10 @@ async def migrate_tenant_cache_index(tenant_id: int | str | None = None) -> dict
                         rest_parts = rest.split(":", 1)
                         prefix = rest_parts[0]
 
+                        shard_key = f"tenant_index:{tid}:{prefix}"
                         pipe.sadd(index_key, key_str)
-                        pipe.sadd(f"tenant_index:{tid}:{prefix}", key_str)
+                        pipe.sadd(shard_key, key_str)
+                        pipe.sadd(_tenant_shards_index_key(tid), shard_key)
                         keys_indexed += 1
                 await pipe.execute()
         if cursor == 0:

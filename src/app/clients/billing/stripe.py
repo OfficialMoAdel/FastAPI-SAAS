@@ -152,7 +152,7 @@ class StripeGateway:
             from sqlalchemy import select
 
             from src.app.core.db.scoped import execute_scoped
-            from src.app.core.security.encryption import CredentialEncryption
+            from src.app.core.security.encryption import get_encryption
             from src.app.core.tenancy.scope import ExplicitTenant
             from src.app.modules.billing.models import StripeSettings
 
@@ -198,7 +198,7 @@ class StripeGateway:
                 )
                 record = None
             if record and record.get("encrypted_secret_key"):
-                api_key = CredentialEncryption().decrypt_column(record["encrypted_secret_key"])
+                api_key = get_encryption().decrypt_column(record["encrypted_secret_key"])
             if cache_key is not None and not cache_lookup_done:
                 # Cache hits AND misses (None = no tenant key). Invalidation
                 # on update_settings is the correctness mechanism; TTL is backup.

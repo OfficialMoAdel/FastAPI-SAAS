@@ -922,8 +922,15 @@ async def handle_login_issued_event(data: dict[str, Any]) -> None:
     if data.get("provider"):
         details["provider"] = data["provider"]
 
+    if channel == "sso":
+        action = "auth.sso_login"
+    elif channel == "refresh":
+        action = "auth.token_refreshed"
+    else:
+        action = "auth.login"
+
     await audit(
-        action="auth.sso_login" if channel == "sso" else "auth.login",
+        action=action,
         tenant_id=data.get("tenant_id"),
         user_id=user_id,
         entity_type="user",
@@ -932,4 +939,5 @@ async def handle_login_issued_event(data: dict[str, Any]) -> None:
         ip_address=data.get("ip_address"),
         user_agent=data.get("user_agent"),
         guarantee=AuditGuarantee.BEST_EFFORT,
+        use_tenant_context=False,
     )

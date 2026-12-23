@@ -79,15 +79,32 @@ class InvalidationChannel:
             )
 
     def start(self) -> None:
-        """Start the background subscriber listener (idempotent)."""
-        redis_client = get_redis()
-        if redis_client is None or not hasattr(redis_client, "pubsub"):
-            self._logger.warning(
-                "l1_invalidation_listener_not_started", channel=self.channel, reason="redis_unavailable"
-            )
-            return
+        """Start the background subscriber listener (idempotent).
+
+        P1-1 (20.2): Always spawns the background listener loop whenever an
+        event loop is running, even if Redis is temporarily unavailable at
+        startup, so L1 invalidation channels self-heal when Redis comes online.
+        """
         if self._task is not None and not self._task.done():
             return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self._logger.warning(
+                "l1_invalidation_listener_not_started",
+                channel=self.channel,
+                reason="no_running_event_loop",
+            )
+            return
+
+        initial_client = get_redis()
+        initial_redis_unavailable = initial_client is None or not hasattr(initial_client, "pubsub")
+        if initial_redis_unavailable:
+            self._logger.warning(
+                "l1_invalidation_listener_waiting_for_redis",
+                channel=self.channel,
+                reason="redis_unavailable",
+            )
 
         async def _listen() -> None:
             backoff = 0.5
@@ -98,9 +115,11 @@ class InvalidationChannel:
                 return
 
         async def _listen_loop(backoff: float, max_backoff: float) -> None:
+            needs_reconnect_flush = initial_redis_unavailable
             while True:
-                client = get_redis() or redis_client
+                client = get_redis()
                 if client is None or not hasattr(client, "pubsub"):
+                    needs_reconnect_flush = True
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2, max_backoff)
                     continue
@@ -108,6 +127,18 @@ class InvalidationChannel:
                 try:
                     await pubsub.subscribe(self.channel)
                     backoff = 0.5
+                    if needs_reconnect_flush:
+                        try:
+                            self.on_message("*")
+                        except (ValueError, TypeError, KeyError, RuntimeError) as cb_err:
+                            self._logger.warning(
+                                "l1_invalidation_callback_failed",
+                                channel=self.channel,
+                                error=str(cb_err),
+                            )
+                        else:
+                            self._logger.info("l1_invalidation_reconnect_flushed", channel=self.channel)
+                    needs_reconnect_flush = True
                     async for msg in pubsub.listen():
                         if not isinstance(msg, dict) or msg.get("type") != "message":
                             continue
@@ -127,6 +158,7 @@ class InvalidationChannel:
                 except asyncio.CancelledError:
                     return
                 except Exception as e:  # noqa: BLE001 - deliberate: reconnect on any pub/sub transport error
+                    needs_reconnect_flush = True
                     self._logger.warning(
                         "l1_invalidation_listener_reconnecting",
                         channel=self.channel,

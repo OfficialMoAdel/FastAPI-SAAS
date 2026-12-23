@@ -28,6 +28,7 @@ Usage:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
 
@@ -94,8 +95,7 @@ def _get_previous_key_from_settings() -> bytes | None:
     try:
         return prev_key_value.encode() if isinstance(prev_key_value, str) else prev_key_value
     except Exception as e:
-        logger.warning("Invalid ENCRYPTION_KEY_OLD format", error=e)
-        return None
+        raise ValueError(f"Invalid ENCRYPTION_KEY_OLD format: {e}") from e
 
 
 class CredentialEncryption:
@@ -135,14 +135,15 @@ class CredentialEncryption:
         self._key = key
         self._fernet = Fernet(key)
 
-        # Setup MultiFernet for key rotation support
+        # Setup MultiFernet for key rotation support (P1-1 24.3: fail fast on invalid old key)
         fernets = [self._fernet]
         if previous_key:
             try:
                 fernets.append(Fernet(previous_key))
                 logger.info("Key rotation active: using previous key as fallback for decryption")
             except Exception as e:
-                logger.warning("Failed to initialize previous key", error=e)
+                logger.error("Invalid ENCRYPTION_KEY_OLD: failed to initialize previous key", error=e)
+                raise ValueError(f"Invalid ENCRYPTION_KEY_OLD: {e}") from e
 
         self._multi_fernet = MultiFernet(fernets)
         # Instance key state for diagnostics. Stored here because the Rust
@@ -344,6 +345,22 @@ def get_encryption() -> CredentialEncryption:
     return CredentialEncryption()
 
 
+_key_rotation_reset_hooks: list[Callable[[], None]] = []
+
+
+def register_encryption_reset_hook(hook: Callable[[], None]) -> None:
+    """Register a zero-arg cache-reset callback invoked by :func:`reset_encryption_caches` (P1-1 24.3)."""
+    if hook not in _key_rotation_reset_hooks:
+        _key_rotation_reset_hooks.append(hook)
+
+
+def reset_encryption_caches() -> None:
+    """Clear all process-local encryption/Fernet caches together during key rotation or tests (P1-1 24.3)."""
+    get_encryption.cache_clear()
+    for hook in tuple(_key_rotation_reset_hooks):
+        hook()
+
+
 def generate_fernet_key() -> bytes:
     """Generate a new Fernet encryption key.
 
@@ -380,7 +397,8 @@ def _get_multi_fernet() -> MultiFernet:
             fernets.append(Fernet(prev_key))
             logger.info("Key rotation active: using previous key as fallback")
         except Exception as e:
-            logger.warning("Invalid ENCRYPTION_KEY_PREVIOUS format", error=e)
+            logger.error("Invalid ENCRYPTION_KEY_OLD format", error=e)
+            raise ValueError(f"Invalid ENCRYPTION_KEY_OLD: {e}") from e
 
     return MultiFernet(fernets)
 

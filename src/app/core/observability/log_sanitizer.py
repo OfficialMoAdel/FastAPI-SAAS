@@ -67,10 +67,10 @@ class LogSanitizer:
             re.compile(r"mysql(\+[a-z]+)?://[^:]+:[^@]+@"),
             r"mysql\1://[USER]:[REDACTED]@",
         ),
-        # Redis URLs
+        # Redis URLs (P1-1 19.2: match both redis:// and rediss://, with or without username)
         (
-            re.compile(r"redis://[^:]*:[^@]+@"),
-            "redis://[USER]:[REDACTED]@",
+            re.compile(r"(rediss?)://[^:@]*:[^@]+@"),
+            r"\1://[USER]:[REDACTED]@",
         ),
         # MongoDB URLs
         (
@@ -215,6 +215,33 @@ class LogSanitizer:
         return sanitized
 
     @classmethod
+    def _redact_sensitive_value(cls, value: Any, _depth: int, _max_depth: int) -> Any:
+        """Recursively redact scalar leaves under a sensitive dict key (P1-1 19.2).
+
+        Preserves container shape and specific pattern masks (e.g. ``[JWT_TOKEN]``,
+        ``Bearer [REDACTED]``); any unchanged non-None scalar leaf falls back to
+        ``[REDACTED]`` so ``{"tokens": ["secret"]}`` or ``{"credentials": {"k": "raw"}}``
+        cannot leak plaintext secrets.
+        """
+        if _depth >= _max_depth:
+            return "[MAX_DEPTH_EXCEEDED]"
+        if value is None:
+            return None
+        if isinstance(value, dict):
+            return {
+                k: cls._redact_sensitive_value(v, _depth + 1, _max_depth)
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [cls._redact_sensitive_value(item, _depth + 1, _max_depth) for item in value]
+        if isinstance(value, tuple):
+            return tuple(cls._redact_sensitive_value(item, _depth + 1, _max_depth) for item in value)
+        if isinstance(value, set | frozenset):
+            return type(value)(cls._redact_sensitive_value(item, _depth + 1, _max_depth) for item in value)
+        cleaned = cls.sanitize_value(value, _depth, _max_depth)
+        return cleaned if cleaned != value else "[REDACTED]"
+
+    @classmethod
     def sanitize_dict(cls, data: dict[str, Any], _depth: int = 0, _max_depth: int = 10) -> dict[str, Any]:
         """
         Recursively sanitize dictionary values.
@@ -232,19 +259,17 @@ class LogSanitizer:
 
         sanitized = {}
         for key, value in data.items():
-            # P1 FIX (code-review): key-based masking — value-only patterns
-            # miss {"password": "hunter2"} since no `key=value` string exists.
-            # Dicts/lists recurse (structure + partial email masks survive).
-            # Scalars first run the value sanitizer so shaped secrets keep
-            # their specific masks ([JWT_TOKEN]); only unchanged values fall
-            # back to [REDACTED].
-            if (
-                isinstance(key, str)
-                and cls._SENSITIVE_KEY_RE.search(key)
-                and not isinstance(value, dict | list)
-            ):
-                cleaned = cls.sanitize_value(value, _depth, _max_depth)
-                sanitized[key] = cleaned if cleaned != value else "[REDACTED]"
+            # P1 FIX + P1-1 (19.2): key-based masking — value-only patterns
+            # miss {"password": "hunter2"}, {"tokens": ["raw"]}, and
+            # {"credentials": {"k": "raw"}} since no `key=value` string exists.
+            # Scalar leaves run sanitize_value first so shaped secrets keep
+            # specific masks ([JWT_TOKEN]); unchanged leaves fall back to [REDACTED].
+            if isinstance(key, str) and cls._SENSITIVE_KEY_RE.search(key):
+                if isinstance(value, dict | list | tuple | set | frozenset):
+                    sanitized[key] = cls._redact_sensitive_value(value, _depth + 1, _max_depth)
+                else:
+                    cleaned = cls.sanitize_value(value, _depth, _max_depth)
+                    sanitized[key] = cleaned if cleaned != value else "[REDACTED]"
                 continue
             sanitized[key] = cls.sanitize_value(value, _depth, _max_depth)
 
@@ -367,28 +392,27 @@ class SecureFormatter(logging.Formatter):
         Returns:
             Formatted and sanitized log message
         """
-        # Sanitize the message
+        # Save original fields so the shared LogRecord is never left mutated (P1-1 19.2).
         original_msg = record.msg
-        if isinstance(original_msg, str):
-            record.msg = LogSanitizer.sanitize_message(original_msg)
+        original_args = record.args
+        try:
+            if isinstance(original_msg, str):
+                record.msg = LogSanitizer.sanitize_message(original_msg)
 
-        # Sanitize args if present
-        if record.args:
-            if isinstance(record.args, dict):
-                record.args = LogSanitizer.sanitize_dict(record.args)
-            elif isinstance(record.args, list | tuple):
-                record.args = tuple(LogSanitizer.sanitize_value(arg) for arg in record.args)
-            else:
-                record.args = LogSanitizer.sanitize_value(record.args)
+            if record.args:
+                if isinstance(record.args, dict):
+                    record.args = LogSanitizer.sanitize_dict(record.args)
+                elif isinstance(record.args, list | tuple):
+                    record.args = tuple(LogSanitizer.sanitize_value(arg) for arg in record.args)
+                else:
+                    record.args = LogSanitizer.sanitize_value(record.args)
 
-
-        # Format with parent formatter
-        formatted = super().format(record)
-
-        # Restore original message (in case record is reused)
-        record.msg = original_msg
-
-        return formatted
+            # Format with parent formatter, then sanitize full output (covers exc_info/stack_info).
+            formatted = super().format(record)
+            return LogSanitizer.sanitize_message(formatted)
+        finally:
+            record.msg = original_msg
+            record.args = original_args
 
 
 # Standalone helper functions for convenience

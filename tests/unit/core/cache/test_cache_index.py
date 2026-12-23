@@ -79,11 +79,12 @@ class TestAddToTenantIndex:
             result = await add_to_tenant_index(1, "tenant:1:user:42")
 
             assert result is True
-            # Now called twice: main index and prefix index
-            assert mock_pipeline.sadd.call_count == 2
+            # Called 3 times: main index, prefix shard, and tenant_shards registry (P1-1 20.3)
+            assert mock_pipeline.sadd.call_count == 3
             calls = mock_pipeline.sadd.call_args_list
             assert calls[0].args == ("tenant_index:1", "tenant:1:user:42")
             assert calls[1].args == ("tenant_index:1:user", "tenant:1:user:42")
+            assert calls[2].args == ("tenant_shards:1", "tenant_index:1:user")
 
 
 class TestRemoveFromTenantIndex:
@@ -134,8 +135,8 @@ class TestSetTenantCache:
 
             # Verify setex called on pipeline
             mock_pipeline.setex.assert_called_once_with("tenant:1:user:42", 300, '{"data": 1}')
-            # sadd now called twice: main index and prefix index
-            assert mock_pipeline.sadd.call_count == 2
+            # sadd called 3 times: main index, prefix shard, and tenant_shards registry (P1-1 20.3)
+            assert mock_pipeline.sadd.call_count == 3
             mock_pipeline.execute.assert_called_once()
 
 
@@ -205,40 +206,55 @@ class TestInvalidateTenantCache:
     async def test_returns_zero_when_index_empty(self) -> None:
         """Should return 0 when no keys in index."""
         mock_redis = AsyncMock()
-        mock_redis.evalsha = AsyncMock(return_value=0)
+        mock_redis.smembers = AsyncMock(return_value=set())
 
         with patch("src.app.core.utils.cache.client", mock_redis):
             result = await invalidate_tenant_cache(1)
 
             assert result == 0
-            args = mock_redis.evalsha.await_args.args
-            assert args[1:] == (1, "tenant_index:1", "tenant_index:1:*")
+            mock_redis.smembers.assert_awaited_once_with("tenant_index:1")
 
     @pytest.mark.asyncio
-    async def test_uses_atomic_global_drain(self) -> None:
-        """Verify the global index drain is delegated to one atomic script."""
-        mock_redis, _ = create_mock_redis_with_pipeline()
-        mock_redis.evalsha.return_value = 2
+    async def test_uses_pipelined_global_drain_without_lua_scan(self) -> None:
+        """P1-1 (20.3): global drain uses tracked shard sets + pipelined UNLINK/SREM outside Lua."""
+        mock_redis, mock_pipeline = create_mock_redis_with_pipeline()
+        mock_redis.smembers = AsyncMock(
+            side_effect=[
+                {b"tenant:1:user:1", b"tenant:1:user:2"},
+                {b"tenant_index:1:user"},
+            ]
+        )
+        mock_pipeline.execute = AsyncMock(side_effect=[[2, 2, 2], [0]])
 
         with patch("src.app.core.utils.cache.client", mock_redis):
             result = await invalidate_tenant_cache(1)
 
             assert result == 2
-            args = mock_redis.evalsha.await_args.args
-            assert args[1:] == (1, "tenant_index:1", "tenant_index:1:*")
+            mock_redis.evalsha.assert_not_awaited()
+            mock_pipeline.unlink.assert_called_once()
+            mock_redis.srem.assert_awaited_once_with("tenant_shards:1", "tenant_index:1:user")
 
     @pytest.mark.asyncio
     async def test_deletes_all_keys_and_removes_from_index(self) -> None:
-        """Verify the script owns key and index deletion."""
-        mock_redis, _ = create_mock_redis_with_pipeline()
-        mock_redis.evalsha.return_value = 3
+        """Verify pipelined drain removes keys from data store, global index, and tracked shards."""
+        mock_redis, mock_pipeline = create_mock_redis_with_pipeline()
+        mock_redis.smembers = AsyncMock(
+            side_effect=[
+                {b"tenant:1:user:1", b"tenant:1:user:2", b"tenant:1:post:3"},
+                {b"tenant_index:1:user", b"tenant_index:1:post"},
+            ]
+        )
+        mock_pipeline.execute = AsyncMock(side_effect=[[3, 3, 2, 1], [0, 0]])
 
         with patch("src.app.core.utils.cache.client", mock_redis):
             result = await invalidate_tenant_cache(1)
 
             assert result == 3
-            args = mock_redis.evalsha.await_args.args
-            assert args[1:] == (1, "tenant_index:1", "tenant_index:1:*")
+            mock_pipeline.unlink.assert_called_once()
+            srem_targets = [c.args[0] for c in mock_pipeline.srem.call_args_list]
+            assert "tenant_index:1" in srem_targets
+            assert "tenant_index:1:user" in srem_targets
+            assert "tenant_index:1:post" in srem_targets
 
     @pytest.mark.asyncio
     async def test_prefix_filtering_works(self) -> None:
@@ -361,16 +377,17 @@ class TestTenantIsolation:
     @pytest.mark.asyncio
     async def test_invalidate_tenant_a_leaves_tenant_b_intact(self) -> None:
         """Invalidating tenant A should not affect tenant B's keys."""
-        mock_redis, _ = create_mock_redis_with_pipeline()
-        mock_redis.evalsha.return_value = 2
+        mock_redis, mock_pipeline = create_mock_redis_with_pipeline()
+        mock_redis.smembers = AsyncMock(side_effect=[{b"tenant:1:user:1", b"tenant:1:user:2"}, set()])
+        mock_pipeline.execute = AsyncMock(return_value=[2, 2])
 
         with patch("src.app.core.utils.cache.client", mock_redis):
             result = await invalidate_tenant_cache(1)
 
             assert result == 2
-            args = mock_redis.evalsha.await_args.args
-            assert args[1:] == (1, "tenant_index:1", "tenant_index:1:*")
-            assert "tenant_index:2" not in str(args)
+            queried_keys = [c.args[0] for c in mock_redis.smembers.await_args_list]
+            assert queried_keys == ["tenant_index:1", "tenant_shards:1"]
+            assert "tenant_index:2" not in str(queried_keys)
 
 
 class TestAtomicOperations:
@@ -401,13 +418,13 @@ class TestAtomicOperations:
             mock_pipeline.execute.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_invalidate_uses_atomic_script(self) -> None:
-        """Verify invalidation is one server-side atomic operation."""
+    async def test_invalidate_prefix_uses_atomic_script(self) -> None:
+        """Verify prefix invalidation still uses the bounded atomic Lua script."""
         mock_redis, mock_pipeline = create_mock_redis_with_pipeline()
         mock_redis.evalsha.return_value = 1
 
         with patch("src.app.core.utils.cache.client", mock_redis):
-            result = await invalidate_tenant_cache(1)
+            result = await invalidate_tenant_cache(1, prefix="user")
 
             assert result == 1
             mock_redis.evalsha.assert_awaited_once()
@@ -435,10 +452,11 @@ async def test_tenant_sharded_invalidation_logic() -> None:
 
     with patch("src.app.core.utils.cache.client", mock_client):
         await cache.set_tenant_cache(tenant_id=1, prefix="user", key_parts=("profile",), value="data")
-        assert mock_pipeline.sadd.call_count == 2
+        assert mock_pipeline.sadd.call_count == 3
         indices = [c[0][0] for c in mock_pipeline.sadd.call_args_list]
         assert "tenant_index:1" in indices
         assert "tenant_index:1:user" in indices
+        assert "tenant_shards:1" in indices
 
     mock_client.evalsha = AsyncMock(return_value=1)
     with patch("src.app.core.utils.cache.client", mock_client):
@@ -447,12 +465,12 @@ async def test_tenant_sharded_invalidation_logic() -> None:
         assert mock_client.evalsha.await_args is not None
         assert mock_client.evalsha.await_args.args[1:] == (2, "tenant_index:1:user", "tenant_index:1", "user")
 
-    mock_client.evalsha = AsyncMock(return_value=2)
+    mock_client.smembers = AsyncMock(side_effect=[{b"tenant:1:user:profile", b"tenant:1:other:x"}, set()])
+    mock_pipeline.execute = AsyncMock(return_value=[2, 2])
     with patch("src.app.core.utils.cache.client", mock_client):
         result = await cache.invalidate_tenant_cache(tenant_id=1)
         assert result == 2
-        assert mock_client.evalsha.await_args is not None
-        assert mock_client.evalsha.await_args.args[1:] == (1, "tenant_index:1", "tenant_index:1:*")
+        mock_pipeline.unlink.assert_called_once()
 
 
 @pytest.mark.asyncio

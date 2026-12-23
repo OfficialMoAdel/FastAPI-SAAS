@@ -41,7 +41,7 @@ async def test_matching_tenant_uses_record_key(monkeypatch: pytest.MonkeyPatch) 
     record = {"tenant_id": TENANT_A, "encrypted_secret_key": "enc-blob"}
     with (
         patch("src.app.core.db.scoped.execute_scoped", new_callable=AsyncMock) as mock_exec,
-        patch("src.app.core.security.encryption.CredentialEncryption") as mock_enc,
+        patch("src.app.core.security.encryption.get_encryption") as mock_enc,
     ):
         mock_exec.return_value = _scoped_result(record)
         mock_enc.return_value.decrypt_column.return_value = "sk_test_tenant_a"
@@ -59,7 +59,7 @@ async def test_mismatched_tenant_never_uses_foreign_key(monkeypatch: pytest.Monk
     record = {"tenant_id": TENANT_B, "encrypted_secret_key": "enc-blob"}
     with (
         patch("src.app.core.db.scoped.execute_scoped", new_callable=AsyncMock) as mock_exec,
-        patch("src.app.core.security.encryption.CredentialEncryption") as mock_enc,
+        patch("src.app.core.security.encryption.get_encryption") as mock_enc,
     ):
         mock_exec.return_value = _scoped_result(record)
         assert await _gateway().get_api_key(TENANT_A) is None
@@ -75,7 +75,7 @@ async def test_uuid_str_drift_still_matches(monkeypatch: pytest.MonkeyPatch) -> 
     record = {"tenant_id": str(TENANT_A), "encrypted_secret_key": "enc-blob"}
     with (
         patch("src.app.core.db.scoped.execute_scoped", new_callable=AsyncMock) as mock_exec,
-        patch("src.app.core.security.encryption.CredentialEncryption") as mock_enc,
+        patch("src.app.core.security.encryption.get_encryption") as mock_enc,
     ):
         mock_exec.return_value = _scoped_result(record)
         mock_enc.return_value.decrypt_column.return_value = "sk_test_tenant_a"
@@ -91,7 +91,7 @@ async def test_missing_record_tenant_id_fails_closed(monkeypatch: pytest.MonkeyP
     record = {"encrypted_secret_key": "enc-blob"}
     with (
         patch("src.app.core.db.scoped.execute_scoped", new_callable=AsyncMock) as mock_exec,
-        patch("src.app.core.security.encryption.CredentialEncryption") as mock_enc,
+        patch("src.app.core.security.encryption.get_encryption") as mock_enc,
     ):
         mock_exec.return_value = _scoped_result(record)
         assert await _gateway().get_api_key(TENANT_A) is None

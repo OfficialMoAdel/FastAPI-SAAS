@@ -352,7 +352,7 @@ class TestP0C1231StripeGatewayScopedAndDistributedInvalidation:
         with (
             bound_tenant(NO_TENANT),
             patch("src.app.core.db.scoped.execute_scoped", AsyncMock(return_value=res_mock)) as exec_spy,
-            patch("src.app.core.security.encryption.CredentialEncryption") as enc_cls,
+            patch("src.app.core.security.encryption.get_encryption") as enc_cls,
         ):
             enc_cls.return_value.decrypt_column.return_value = "sk_live_tenant_only"
             key = await StripeGateway(db=AsyncMock()).get_api_key(str(tenant_id))

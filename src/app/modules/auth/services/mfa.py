@@ -1133,3 +1133,8 @@ def get_mfa_service() -> MFAService:
         MFAService instance.
     """
     return MFAService()
+
+
+from src.app.core.security.encryption import register_encryption_reset_hook as _register_enc_reset  # noqa: E402
+
+_register_enc_reset(MFAService.reset_fernet_cache)

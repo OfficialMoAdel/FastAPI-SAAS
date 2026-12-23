@@ -107,21 +107,41 @@ async def _start_mfa_fernet_warm() -> None:
 
 
 async def _start_permission_catalog_reconcile() -> None:
-    """Reconcile the permissions table against the Permission enum (S-13)."""
+    """Reconcile the permissions table against the Permission enum (S-13).
+
+    P1-1 (24.2): Coordinates across multi-worker startup via a short-lived
+    Redis distributed lock when Redis is available, preventing concurrent
+    catalog-write races while still running directly when Redis is absent.
+    """
+    from src.app.core.cache.client import cache_client
     from src.app.core.db.database import local_session
     from src.app.modules.rbac.catalog import (
         migrate_successor_grants,
         reconcile_permission_catalog,
     )
 
+    lock_key = "system:startup:permission_catalog_reconcile_lock"
+    lock_token: str | None = None
     try:
+        if cache.client:
+            candidate_token = secrets.token_hex(16)
+            acquired = await cache.client.set(lock_key, candidate_token, nx=True, ex=120)
+            if not acquired:
+                logger.debug("permission_catalog_reconcile_skipped_lock_held")
+                return
+            lock_token = candidate_token
+
         async with local_session() as db:
             report = await reconcile_permission_catalog(db)
             if report.stale:
                 await migrate_successor_grants(db)
     except Exception as e:  # noqa: BLE001 - catalog sync must not block startup
-        logger.error("permission_catalog_reconcile_failed", error=str(e))
+        logger.error("permission_catalog_reconcile_failed", error=str(e), exc_info=True)
         return
+    finally:
+        if lock_token is not None:
+            await asyncio.shield(cache_client.release_lock_if_owned(lock_key, lock_token))
+
     if report.stale:
         logger.info(
             "permission_catalog_stale_slugs_retained",
@@ -165,7 +185,7 @@ async def _start_cache_warmer(done: asyncio.Event) -> None:
                         await warm_caches()
                         bg_logger.info("Startup cache warmup complete.")
                     finally:
-                        await cache_client.release_lock_if_owned(lock_key, lock_token)
+                        await asyncio.shield(cache_client.release_lock_if_owned(lock_key, lock_token))
                 else:
                     bg_logger.debug("Another worker is handling cache warmup, skipping.")
             else:
@@ -185,16 +205,26 @@ async def _remove_init_event(app: FastAPI) -> None:
 
 
 async def _dispose_engine() -> None:
-    """Dispose main and dedicated RLS audit engines to release connection pools."""
+    """Dispose main and dedicated RLS audit engines to release connection pools.
+
+    P1-1 (24.2): Checks ``_async_engine`` / ``_audit_engine`` directly instead
+    of calling ``get_async_engine()`` (which would create a brand-new pool
+    during shutdown after an early startup failure), and disposes each engine
+    independently so a failure on one cannot skip the other.
+    """
     import src.app.core.db.database as db_module
 
-    try:
-        engine = db_module.get_async_engine()
-        await engine.dispose()
-        if db_module._audit_engine is not None:
-            await db_module._audit_engine.dispose()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("engine_dispose_failed", error=str(exc))
+    engines = (
+        ("main", db_module._async_engine),
+        ("audit", db_module._audit_engine),
+    )
+    for label, engine in engines:
+        if engine is None:
+            continue
+        try:
+            await engine.dispose()
+        except Exception as exc:  # noqa: BLE001 - shutdown teardown must dispose remaining pools
+            logger.warning("engine_dispose_failed", engine=label, error=str(exc))
     db_module._async_engine = None
     db_module._audit_engine = None
 
