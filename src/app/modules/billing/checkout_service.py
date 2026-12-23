@@ -5,7 +5,7 @@ Business logic for creating checkout sessions and customer portal sessions.
 
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +22,48 @@ from src.app.shared.exceptions import (
 )
 
 logger = get_logger(__name__)
+
+
+def validate_portal_return_url(return_url: str, frontend_url: str) -> str:
+    """Validate and resolve a Stripe Customer Portal ``return_url`` (P1-5 23.2).
+
+    Prevents open redirects, backslash authority bypasses (``/\\evil.com``),
+    scheme downgrades / non-HTTP schemes (``javascript://...``), and embedded
+    userinfo (``https://user@frontend/...``).
+    """
+    if not return_url:
+        return return_url
+
+    if "\\" in return_url or any(ch in return_url for ch in ("\r", "\n", "\t")):
+        raise ValidationError("Invalid return_url form: Must be relative or match allowed origins.")
+
+    normalized_frontend = frontend_url.strip().rstrip("/") if frontend_url else ""
+    is_relative = return_url.startswith("/") and not return_url.startswith("//")
+
+    if is_relative:
+        if not normalized_frontend:
+            raise StripeError(
+                "Server misconfiguration: Need FRONTEND_URL to resolve relative return_url.",
+                status_code=500,
+            )
+        return f"{normalized_frontend}{return_url}"
+
+    if not normalized_frontend:
+        raise ValidationError("Invalid return_url form: Must be relative or match allowed origins.")
+
+    parsed_return = urlsplit(return_url)
+    parsed_frontend = urlsplit(normalized_frontend)
+
+    if (
+        parsed_return.scheme.lower() not in ("http", "https")
+        or parsed_return.username is not None
+        or parsed_return.password is not None
+        or parsed_return.scheme.lower() != parsed_frontend.scheme.lower()
+        or parsed_return.netloc.lower() != parsed_frontend.netloc.lower()
+    ):
+        raise ValidationError("Invalid return_url form: Must be relative or match allowed origins.")
+
+    return return_url
 
 
 class CheckoutService:
@@ -156,40 +198,15 @@ class CheckoutService:
         """Create a Stripe Customer Portal session."""
         tenant = require_active_tenant()
 
-        # Validate return_url to prevent open redirects (M-01)
+        # P1-5 (23.2): Strict return_url validation against open redirects,
+        # backslash URLs, scheme mismatches, and embedded userinfo.
         if return_url:
-            # Allow relative URLs or URLs matching FRONTEND_URL
-            is_relative = return_url.startswith("/") and not return_url.startswith("//")
-
-            frontend_url = settings.app.FRONTEND_URL.rstrip("/") if settings.app.FRONTEND_URL else ""
-            is_allowed_origin = False
-
-            if frontend_url:
-                parsed_return = urlparse(return_url)
-                parsed_frontend = urlparse(frontend_url)
-
-                # Exact netloc match (subdomains rejected by design).
-                if parsed_return.netloc == parsed_frontend.netloc:
-                    is_allowed_origin = True
-
-            if not (is_relative or is_allowed_origin):
-                raise ValidationError("Invalid return_url form: Must be relative or match allowed origins.")
-
-            # Stripe requires absolute URLs
-            if is_relative:
-                if not frontend_url:
-                    raise StripeError(
-                        "Server misconfiguration: Need FRONTEND_URL to resolve relative return_url.",
-                        status_code=500
-                    )
-                return_url = f"{frontend_url}{return_url}"
+            return_url = validate_portal_return_url(return_url, settings.app.FRONTEND_URL or "")
 
         gateway = self._gateway()
-        # B5: tenant-bound adapter owns credentials — resolved inside the
-        # gateway from tenant.id; callers never handle api_key directly.
-        # Get Customer ID
-        settings_service = StripeSettingsService(self.db)
-        stripe_settings = await settings_service.get_settings()
+        # B5 + P1-5 (23.2): Reuse injected self.settings_service rather than
+        # constructing a throwaway StripeSettingsService(self.db).
+        stripe_settings = await self.settings_service.get_settings()
 
         if not stripe_settings or not stripe_settings.get("stripe_customer_id"):
             raise ValidationError("No Stripe customer ID found for this tenant")

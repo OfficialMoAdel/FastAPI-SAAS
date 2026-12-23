@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import quote
 from uuid import UUID
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,7 +26,7 @@ from src.app.core.tenancy.resolver import is_reserved_tenant
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.modules.audit_logs import AuditGuarantee, audit
 from src.app.modules.rbac import Role, UserRole, crud_permissions
-from src.app.modules.tenants.models import Tenant, TenantInvitation
+from src.app.modules.tenants.models import Tenant, TenantInvitation, TenantMembership
 from src.app.modules.tenants.schemas import (
     InvitationStatus,
     TenantInvitationAccept,
@@ -164,6 +164,23 @@ class TenantInvitationService:
         if existing_invite is not None:
             raise DuplicateError("email", message="An active invitation already exists for this email.")
 
+        # P1-5 (11.3): Close out any expired open invitations for this (tenant, email)
+        # before inserting the replacement so uq_tenant_invitations_pending_tenant_email
+        # permits clean re-invitations after expiry.
+        await execute_scoped(
+            update(TenantInvitation)
+            .where(
+                func.lower(TenantInvitation.email) == email,
+                TenantInvitation.accepted_at.is_(None),
+                TenantInvitation.revoked_at.is_(None),
+                TenantInvitation.expires_at <= now,
+            )
+            .values(revoked_at=now),
+            db=self.db,
+            model=TenantInvitation,
+            scope=ExplicitTenant(tenant_id=tenant_id, reason="invitations:expire_stale_pending"),
+        )
+
         raw_token = secrets.token_urlsafe(32)
         token_hash = hash_token(raw_token)
         expires_at = now + timedelta(hours=data.expires_in_hours)
@@ -177,23 +194,47 @@ class TenantInvitationService:
             expires_at=expires_at,
         )
         self.db.add(invitation)
-        await self.db.commit()
-        await self.db.refresh(invitation)
+        try:
+            await self.db.flush()
+        except IntegrityError as exc:
+            await self.db.rollback()
+            raise DuplicateError(
+                "email", message="An active invitation already exists for this email."
+            ) from exc
 
+        # P1-5 (11.3): Stage the invitation email inside the SAME ACID
+        # transaction via the transactional outbox (`db=self.db`) BEFORE commit
+        # so a notification staging failure rolls back the invitation instead of
+        # stranding an undelivered pending invite.
         frontend_url = (settings.app.FRONTEND_URL or "").rstrip("/")
         invite_url = f"{frontend_url}/accept-invitation?token={quote(raw_token, safe='')}"
-        await request_notification(
-            to_email=email,
-            template_name="invitation",
-            context={
-                "tenant_name": tenant_name,
-                "invite_url": invite_url,
-                "expires_hours": data.expires_in_hours,
-                "role_name": role_name or "",
-            },
-            tenant_id=str(tenant_id),
-            user_id=inviter_user_id,
-        )
+        committed = False
+        try:
+            await request_notification(
+                to_email=email,
+                template_name="invitation",
+                context={
+                    "tenant_name": tenant_name,
+                    "invite_url": invite_url,
+                    "expires_hours": data.expires_in_hours,
+                    "role_name": role_name or "",
+                },
+                tenant_id=str(tenant_id),
+                user_id=inviter_user_id,
+                db=self.db,
+                idempotency_key=f"invitation:{invitation.id}",
+            )
+            await self.db.commit()
+            committed = True
+        except IntegrityError as exc:
+            await self.db.rollback()
+            raise DuplicateError(
+                "email", message="An active invitation already exists for this email."
+            ) from exc
+        finally:
+            if not committed:
+                await self.db.rollback()
+        await self.db.refresh(invitation)
 
         await audit(
             action="tenant.invitation.created",
@@ -413,6 +454,19 @@ class TenantInvitationService:
                             )
                         )
                         assigned_role_id = locked_inv.role_id
+
+                # P1-5 (11.3): Provision an explicit active TenantMembership row
+                # alongside User + UserRole so list_user_workspaces and multi-org
+                # workspace switching reflect the invited user's assigned role.
+                self.db.add(
+                    TenantMembership(
+                        tenant_id=tenant_ctx.tenant_id,
+                        user_id=new_user.id,
+                        role_id=assigned_role_id,
+                        status="active",
+                        is_default=True,
+                    )
+                )
 
                 locked_inv.accepted_at = datetime.now(UTC)
                 await self.db.commit()

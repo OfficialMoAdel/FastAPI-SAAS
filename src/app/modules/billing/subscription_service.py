@@ -108,7 +108,7 @@ class SubscriptionPlanService(BaseService[SubscriptionPlan], TenantScopedService
         return cast(dict[str, Any], plan)
 
     async def get_plans(self, page: int = 1, limit: int = 20, is_active: bool | None = None) -> dict[str, Any]:
-        """Get paginated subscription plans (global catalog — preserved behavior)."""
+        """Get paginated subscription plans scoped to the active tenant (RLS + TenantAwareCRUD)."""
         offset = (page - 1) * limit
         filters: dict[str, Any] = {}
         if is_active is not None:
@@ -307,7 +307,10 @@ class UserSubscriptionService(BaseService[UserSubscription], TenantScopedService
             require_resource_ownership(sub_user_id, user_id, is_superuser)
         except ForbiddenError:
             raise ForbiddenError("Not authorized to cancel this subscription") from None
-        return await self.cancel_subscription(subscription_id, user_id=user_id)
+        # P1-5 (23.3): Superusers can cancel another user's subscription inside
+        # the tenant; pass user_id=None so cancel_subscription does not reject
+        # with 404 on subscription["user_id"] != superuser_id.
+        return await self.cancel_subscription(subscription_id, user_id=None if is_superuser else user_id)
 
     async def cancel_subscription(self, subscription_id: int, user_id: int | None = None) -> dict[str, Any]:
         """Cancel a subscription at period end."""
@@ -335,10 +338,16 @@ class UserSubscriptionService(BaseService[UserSubscription], TenantScopedService
             from src.app.clients.billing.stripe import get_payment_gateway
 
             gateway = get_payment_gateway(self.db)
+            # P1-5 (23.3): Resolve the tenant's Stripe key and release the DB
+            # connection BEFORE the Stripe network call (up to 8s of retries)
+            # so a pooled connection is never held across external HTTP I/O.
+            resolved_api_key = await gateway.get_api_key(tenant_id)
+            await self.db.commit()
             try:
                 await gateway.modify_subscription(
                     stripe_subscription_id,
                     tenant_id=tenant_id,
+                    api_key=resolved_api_key,
                     cancel_at_period_end=True,
                 )
                 logger.info(

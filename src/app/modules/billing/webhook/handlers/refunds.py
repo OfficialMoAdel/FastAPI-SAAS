@@ -17,7 +17,11 @@ from src.app.modules.billing.models import BillingRecord
 from src.app.modules.billing.schemas import (
     BillingRecordCreateInternal,
 )
-from src.app.modules.billing.webhook.locks import find_subscription_by_stripe_id
+from src.app.modules.billing.webhook.locks import (
+    find_refund_owner_by_billing_record,
+    find_subscription_by_stripe_id,
+    retrieve_invoice_with_optional_tenant,
+)
 from src.app.shared.exceptions import StripeError
 
 
@@ -43,46 +47,47 @@ async def handle_charge_refunded(event: StripeEvent) -> None:
         _pkg.logger.info("Charge has no invoice or payment_intent, skipping", val=charge["id"])
         return
 
-    # Try to find the subscription through the invoice
-    tenant_id = None
-    user_id = None
-    subscription_id = None
+    # P1-5 (7.3): Resolve tenant/subscription locally via billing_records first
+    # (routed through webhook.locks per P2-#12) so tenant-owned Stripe accounts
+    # do not fail on a platform-key invoice lookup.
+    subscription_ref, tenant_hint = await find_refund_owner_by_billing_record(
+        stripe_invoice_id,
+        stripe_payment_intent_id,
+    )
+    if tenant_hint is None:
+        raw_meta = charge.get("metadata")
+        if isinstance(raw_meta, dict) and raw_meta.get("tenant_id"):
+            tenant_hint = raw_meta["tenant_id"]
 
-    stripe_subscription_id = None
-    if stripe_invoice_id:
-        try:
-            from src.app.clients.billing.stripe import get_payment_gateway
+    if subscription_ref is None:
+        stripe_subscription_id = None
+        if stripe_invoice_id:
+            try:
+                invoice = await retrieve_invoice_with_optional_tenant(
+                    stripe_invoice_id,
+                    tenant_hint=tenant_hint,
+                )
+                stripe_subscription_id = extract_invoice_subscription_id(cast(dict[str, Any], invoice))
+            except StripeError as e:
+                _pkg.logger.error("Error retrieving invoice", error=e)
+                raise ValueError(f"Failed to retrieve invoice {stripe_invoice_id} from Stripe") from e
 
-            # P1-9: route through the PaymentGateway seam (B15 pattern from
-            # handlers/checkout.py) — with_retry on transient Stripe
-            # failures. The tenant is still unknown here (this lookup is
-            # what discovers it), so no tenant_id is passed and the gateway
-            # falls back to the platform key. Item 10: deliberately NOT via
-            # CheckoutService.resolve_api_key — that seam adds a key-resolve
-            # round-trip the gateway already performs internally in
-            # retrieve_invoice, and this tenant-less read needs exactly the
-            # platform fallback, nothing more.
-            invoice = await get_payment_gateway().retrieve_invoice(stripe_invoice_id)
-            stripe_subscription_id = extract_invoice_subscription_id(cast(dict[str, Any], invoice))
-        except StripeError as e:
-            _pkg.logger.error("Error retrieving invoice", error=e)
-            raise ValueError(f"Failed to retrieve invoice {stripe_invoice_id} from Stripe") from e
+        if not stripe_subscription_id:
+            _pkg.logger.warning("Could not determine subscription for charge", val=charge["id"])
+            return
 
-    if not stripe_subscription_id:
-        _pkg.logger.warning("Could not determine subscription for charge", val=charge["id"])
-        return
+        # P2-#12: the lock dance lives in webhook.locks (refunds has no Phase-2
+        # re-lock by design — it never mutates the subscription row).
+        subscription_ref = await find_subscription_by_stripe_id(stripe_subscription_id)
 
-    # P2-#12: the lock dance lives in webhook.locks (refunds has no Phase-2
-    # re-lock by design — it never mutates the subscription row).
-    subscription_ref = await find_subscription_by_stripe_id(stripe_subscription_id)
     tenant_id = subscription_ref.tenant_id
     user_id = subscription_ref.user_id
     subscription_id = subscription_ref.subscription_id
 
     async with _pkg.job_tenant_context(tenant_id) as db:
-        refunds = charge.get("refunds", {}).get("data", [])
+        raw_refunds = charge.get("refunds", {}).get("data", [])
 
-        if not refunds:
+        if not raw_refunds:
             # B9 FIX: charge.amount_refunded is CUMULATIVE across all refunds
             # of the charge. Record only the delta vs refund amounts already persisted.
             if stripe_payment_intent_id is None and stripe_invoice_id is None:
@@ -150,6 +155,17 @@ async def handle_charge_refunded(event: StripeEvent) -> None:
                 )
                 return
         else:
+            # P1-5 (7.3): Only record refunds that actually succeeded — never
+            # persist failed, canceled, or pending refunds as financial credits.
+            refunds = [r for r in raw_refunds if isinstance(r, dict) and r.get("status") == "succeeded"]
+            if not refunds:
+                _pkg.logger.info(
+                    "No succeeded refunds in charge.refunded payload, skipping",
+                    val=charge["id"],
+                    raw_count=len(raw_refunds),
+                )
+                return
+
             # P1-11: bulk dedup — one SELECT ... WHERE stripe_refund_id IN
             # (...) replaces N per-refund exists() round-trips, and a single
             # add_all + flush replaces N INSERT round-trips. Set membership

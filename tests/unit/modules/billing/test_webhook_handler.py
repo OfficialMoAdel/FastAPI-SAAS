@@ -992,7 +992,7 @@ async def test_charge_refunded_itemized_never_writes_invoice_id(
     in_result.scalars.return_value.all.return_value = []
     tenant_db.execute = AsyncMock(return_value=in_result)
 
-    event = _make_charge_refunded_event(refunds={"data": [{"id": "re_1", "amount": 200}]})
+    event = _make_charge_refunded_event(refunds={"data": [{"id": "re_1", "amount": 200, "status": "succeeded"}]})
     await handle_charge_refunded(event)
 
     tenant_db.execute.assert_awaited_once()
@@ -1135,7 +1135,12 @@ async def test_charge_refunded_bulk_skips_already_recorded(
     mock_crud_billing.create = AsyncMock()
 
     event = _make_charge_refunded_event(
-        refunds={"data": [{"id": "re_1", "amount": 200}, {"id": "re_2", "amount": 300}]}
+        refunds={
+            "data": [
+                {"id": "re_1", "amount": 200, "status": "succeeded"},
+                {"id": "re_2", "amount": 300, "status": "succeeded"},
+            ]
+        }
     )
     await handle_charge_refunded(event)
 
@@ -1181,7 +1186,12 @@ async def test_charge_refunded_bulk_race_falls_back_to_per_row(
     mock_crud_billing.create = AsyncMock()
 
     event = _make_charge_refunded_event(
-        refunds={"data": [{"id": "re_1", "amount": 200}, {"id": "re_2", "amount": 300}]}
+        refunds={
+            "data": [
+                {"id": "re_1", "amount": 200, "status": "succeeded"},
+                {"id": "re_2", "amount": 300, "status": "succeeded"},
+            ]
+        }
     )
     await handle_charge_refunded(event)
 

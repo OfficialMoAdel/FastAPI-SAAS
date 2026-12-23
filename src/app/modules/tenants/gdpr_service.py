@@ -23,7 +23,7 @@ from src.app.core.events import EventPriority, enqueue_outbox_event
 from src.app.core.logger import get_logger
 from src.app.core.rbac.dependencies import invalidate_user_permissions_cache
 from src.app.core.tenancy.scope import ExplicitTenant
-from src.app.modules.ai.models import AIChatSession, AISettings
+from src.app.modules.ai.models import AIChatMessage, AIChatSession, AISettings
 from src.app.modules.api_keys.models import APIKey
 from src.app.modules.audit_logs import AuditGuarantee, AuditLog, audit
 from src.app.modules.auth.models import (
@@ -50,6 +50,8 @@ from src.app.shared.exceptions import ModelNotFoundError
 logger = get_logger(__name__)
 
 _AUDIT_EXPORT_LIMIT = 1000
+_USER_EXPORT_COLLECTION_LIMIT = 1000
+_USER_EXPORT_MESSAGES_LIMIT = 5000
 _PII_AUDIT_DETAIL_KEYS: frozenset[str] = frozenset(
     {
         "email",
@@ -136,10 +138,15 @@ class GDPRService:
             await self.db.execute(select(UserPreferences).where(UserPreferences.user_id == user_id))
         ).scalar_one_or_none()
 
+        # P1-5 (12.3): Bound every GDPR user export collection so large accounts
+        # cannot OOM the worker, and include AIChatMessage content per session.
         subs = list(
             (
                 await execute_scoped(
-                    select(UserSubscription).where(UserSubscription.user_id == user_id),
+                    select(UserSubscription)
+                    .where(UserSubscription.user_id == user_id)
+                    .order_by(UserSubscription.id.desc())
+                    .limit(_USER_EXPORT_COLLECTION_LIMIT),
                     db=self.db,
                     model=UserSubscription,
                     scope=scope,
@@ -151,7 +158,10 @@ class GDPRService:
         records = list(
             (
                 await execute_scoped(
-                    select(BillingRecord).where(BillingRecord.user_id == user_id),
+                    select(BillingRecord)
+                    .where(BillingRecord.user_id == user_id)
+                    .order_by(BillingRecord.created_at.desc())
+                    .limit(_USER_EXPORT_COLLECTION_LIMIT),
                     db=self.db,
                     model=BillingRecord,
                     scope=scope,
@@ -163,7 +173,10 @@ class GDPRService:
         notifs = list(
             (
                 await execute_scoped(
-                    select(Notification).where(Notification.user_id == user_id),
+                    select(Notification)
+                    .where(Notification.user_id == user_id)
+                    .order_by(Notification.created_at.desc())
+                    .limit(_USER_EXPORT_COLLECTION_LIMIT),
                     db=self.db,
                     model=Notification,
                     scope=scope,
@@ -175,7 +188,10 @@ class GDPRService:
         files = list(
             (
                 await execute_scoped(
-                    select(File).where(File.user_id == user_id),
+                    select(File)
+                    .where(File.user_id == user_id)
+                    .order_by(File.created_at.desc())
+                    .limit(_USER_EXPORT_COLLECTION_LIMIT),
                     db=self.db,
                     model=File,
                     scope=scope,
@@ -187,7 +203,10 @@ class GDPRService:
         sessions = list(
             (
                 await execute_scoped(
-                    select(AIChatSession).where(AIChatSession.user_id == user_id),
+                    select(AIChatSession)
+                    .where(AIChatSession.user_id == user_id)
+                    .order_by(AIChatSession.created_at.desc())
+                    .limit(_USER_EXPORT_COLLECTION_LIMIT),
                     db=self.db,
                     model=AIChatSession,
                     scope=scope,
@@ -196,6 +215,34 @@ class GDPRService:
             .scalars()
             .all()
         )
+        messages_by_session: dict[int, list[dict[str, Any]]] = {}
+        session_ids = [s.id for s in sessions]
+        if session_ids:
+            chat_messages = list(
+                (
+                    await execute_scoped(
+                        select(AIChatMessage)
+                        .where(AIChatMessage.session_id.in_(session_ids))
+                        .order_by(AIChatMessage.created_at.asc())
+                        .limit(_USER_EXPORT_MESSAGES_LIMIT),
+                        db=self.db,
+                        model=AIChatMessage,
+                        scope=scope,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for msg in chat_messages:
+                messages_by_session.setdefault(msg.session_id, []).append(
+                    {
+                        "id": msg.id,
+                        "role": msg.role,
+                        "content": msg.content,
+                        "token_count": msg.token_count,
+                        "created_at": _iso(msg.created_at),
+                    }
+                )
         audits = list(
             (
                 await execute_scoped(
@@ -294,6 +341,7 @@ class GDPRService:
                     "title": s.title,
                     "model": s.model,
                     "created_at": _iso(s.created_at),
+                    "messages": messages_by_session.get(s.id, []),
                 }
                 for s in sessions
             ],
@@ -478,8 +526,14 @@ class GDPRService:
         _deferred_side_effects: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Irreversibly scrub a user's PII & credentials while retaining financial/audit ledgers."""
-        user_res = await self.db.execute(
-            select(User).where(User.id == user_id, User.tenant_id == tenant_id)
+        # P1-5 (12.3): Route tenant-scoped queries in anonymize_user through
+        # execute_scoped() so db_circuit_guard() and ExplicitTenant scoping apply.
+        scope = ExplicitTenant(tenant_id=tenant_id, reason="gdpr:anonymize_user")
+        user_res = await execute_scoped(
+            select(User).where(User.id == user_id),
+            db=self.db,
+            model=User,
+            scope=scope,
         )
         user = user_res.scalar_one_or_none()
         if user is None:
@@ -510,25 +564,25 @@ class GDPRService:
 
         # P0-C2 (12.1): Delete user's File rows and collect storage_paths for post-commit
         # physical object deletion, reconciling denormalized tenant quota counters.
-        user_files = list(
+        user_files: list[Any] = list(
             (
-                await self.db.execute(
-                    select(File.id, File.storage_path, File.size_bytes).where(
-                        File.tenant_id == tenant_id,
-                        File.user_id == user_id,
-                    )
+                await execute_scoped(
+                    select(File.id, File.storage_path, File.size_bytes).where(File.user_id == user_id),
+                    db=self.db,
+                    model=File,
+                    scope=scope,
                 )
             ).all()
         )
-        user_storage_paths = [row[1] for row in user_files if row[1]]
+        user_storage_paths = [str(row[1]) for row in user_files if row[1]]
         user_files_bytes = sum(int(row[2] or 0) for row in user_files)
         files_deleted = len(user_files)
         if files_deleted > 0:
-            await self.db.execute(
-                delete(File).where(
-                    File.tenant_id == tenant_id,
-                    File.user_id == user_id,
-                )
+            await execute_scoped(
+                delete(File).where(File.user_id == user_id),
+                db=self.db,
+                model=File,
+                scope=scope,
             )
             await self._reconcile_tenant_storage_quota(
                 tenant_id,
@@ -568,23 +622,23 @@ class GDPRService:
             await self.db.execute(delete(TenantMembership).where(TenantMembership.user_id == user_id))
             api_key_res = await self.db.execute(delete(APIKey).where(APIKey.user_id == user_id))
 
-        await self.db.execute(
-            delete(AIChatSession).where(
-                AIChatSession.tenant_id == tenant_id,
-                AIChatSession.user_id == user_id,
-            )
+        await execute_scoped(
+            delete(AIChatSession).where(AIChatSession.user_id == user_id),
+            db=self.db,
+            model=AIChatSession,
+            scope=scope,
         )
-        await self.db.execute(
-            delete(AISettings).where(
-                AISettings.tenant_id == tenant_id,
-                AISettings.user_id == user_id,
-            )
+        await execute_scoped(
+            delete(AISettings).where(AISettings.user_id == user_id),
+            db=self.db,
+            model=AISettings,
+            scope=scope,
         )
-        await self.db.execute(
-            delete(TenantInvitation).where(
-                TenantInvitation.tenant_id == tenant_id,
-                func.lower(TenantInvitation.email) == old_email.lower(),
-            )
+        await execute_scoped(
+            delete(TenantInvitation).where(func.lower(TenantInvitation.email) == old_email.lower()),
+            db=self.db,
+            model=TenantInvitation,
+            scope=scope,
         )
 
         credentials_revoked = int(getattr(api_key_res, "rowcount", 0) or 0)
@@ -596,19 +650,20 @@ class GDPRService:
             EmailVerificationToken,
             UserSSOConnection,
         ):
-            res = await self.db.execute(
-                delete(cred_model).where(
-                    cred_model.tenant_id == tenant_id,
-                    cred_model.user_id == user_id,
-                )
+            res = await execute_scoped(
+                delete(cred_model).where(cred_model.user_id == user_id),
+                db=self.db,
+                model=cred_model,
+                scope=scope,
             )
             credentials_revoked += int(getattr(res, "rowcount", 0) or 0)
 
         # 3. Scrub recipient email & body from notifications while keeping delivery history.
-        notif_res = await self.db.execute(
-            update(Notification)
-            .where(Notification.tenant_id == tenant_id, Notification.user_id == user_id)
-            .values(to_email=anon_email, body=None)
+        notif_res = await execute_scoped(
+            update(Notification).where(Notification.user_id == user_id).values(to_email=anon_email, body=None),
+            db=self.db,
+            model=Notification,
+            scope=scope,
         )
         notifications_scrubbed = int(getattr(notif_res, "rowcount", 0) or 0)
 
@@ -616,8 +671,11 @@ class GDPRService:
         known_pii = frozenset(v.lower() for v in (old_email, old_username) if v)
         audit_rows = list(
             (
-                await self.db.execute(
-                    select(AuditLog).where(AuditLog.tenant_id == tenant_id, AuditLog.user_id == user_id)
+                await execute_scoped(
+                    select(AuditLog).where(AuditLog.user_id == user_id),
+                    db=self.db,
+                    model=AuditLog,
+                    scope=scope,
                 )
             )
             .scalars()
@@ -635,19 +693,21 @@ class GDPRService:
         # 5. Count retained financial ledgers (BillingRecord & UserSubscription stay untouched).
         billing_retained = int(
             (
-                await self.db.execute(
-                    select(func.count())
-                    .select_from(BillingRecord)
-                    .where(BillingRecord.tenant_id == tenant_id, BillingRecord.user_id == user_id)
+                await execute_scoped(
+                    select(func.count()).select_from(BillingRecord).where(BillingRecord.user_id == user_id),
+                    db=self.db,
+                    model=BillingRecord,
+                    scope=scope,
                 )
             ).scalar_one()
         )
         subs_retained = int(
             (
-                await self.db.execute(
-                    select(func.count())
-                    .select_from(UserSubscription)
-                    .where(UserSubscription.tenant_id == tenant_id, UserSubscription.user_id == user_id)
+                await execute_scoped(
+                    select(func.count()).select_from(UserSubscription).where(UserSubscription.user_id == user_id),
+                    db=self.db,
+                    model=UserSubscription,
+                    scope=scope,
                 )
             ).scalar_one()
         )
@@ -989,7 +1049,9 @@ class GDPRService:
                 },
                 tenant_id=tenant_id,
                 priority=EventPriority.CRITICAL,
-                idempotency_key=f"tenant:offboard:{tenant_id}:{int(now.timestamp())}",
+                # P1-5 (12.3): Deterministic idempotency_key (no per-second timestamp)
+                # so retries >1s apart deduplicate cleanly on the outbox unique index.
+                idempotency_key=f"tenant:offboard:{tenant_id}",
             )
             await self.db.commit()
 

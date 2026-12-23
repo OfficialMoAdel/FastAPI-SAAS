@@ -16,10 +16,11 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.modules.billing import webhook as _pkg
+from src.app.modules.billing.models import BillingRecord
 
 
 class SubscriptionRef(NamedTuple):
@@ -84,4 +85,77 @@ async def lock_subscription_by_id(db: AsyncSession, subscription_id: Any) -> Any
     return lock_result.scalar_one_or_none()
 
 
-__all__ = ["SubscriptionRef", "find_subscription_by_stripe_id", "lock_subscription_by_id"]
+async def find_refund_owner_by_billing_record(
+    stripe_invoice_id: str | None,
+    stripe_payment_intent_id: str | None,
+) -> tuple[SubscriptionRef | None, Any | None]:
+    """Resolve ``(SubscriptionRef, tenant_hint)`` from local ``billing_records`` (P1-5 7.3).
+
+    Lives in ``webhook.locks`` (P2-#12) so webhook handlers never open
+    ``job_bypass_context`` directly. Checking already-persisted invoice or
+    payment_intent rows avoids platform-key Stripe API lookups for tenants that
+    own their own Stripe accounts.
+    """
+    from uuid import UUID
+
+    filters = []
+    if stripe_invoice_id:
+        filters.append(BillingRecord.stripe_invoice_id == stripe_invoice_id)
+    if stripe_payment_intent_id:
+        filters.append(BillingRecord.stripe_payment_intent_id == stripe_payment_intent_id)
+    if not filters:
+        return None, None
+
+    async with _pkg.job_bypass_context("Webhook refund billing record lookup") as db:
+        res = await db.execute(
+            select(
+                BillingRecord.tenant_id,
+                BillingRecord.user_id,
+                BillingRecord.user_subscription_id,
+            )
+            .where(or_(*filters), BillingRecord.status != "refunded")
+            .limit(1)
+        )
+        row = res.first()
+        if row is None or not hasattr(row, "__getitem__"):
+            return None, None
+        try:
+            rec_tenant_id, rec_user_id, rec_sub_id = row[0], row[1], row[2]
+        except (IndexError, KeyError, TypeError):
+            return None, None
+        if not isinstance(rec_tenant_id, UUID | str):
+            return None, None
+        if isinstance(rec_user_id, int) and isinstance(rec_sub_id, int):
+            return (
+                SubscriptionRef(
+                    tenant_id=rec_tenant_id,
+                    user_id=rec_user_id,
+                    subscription_id=rec_sub_id,
+                ),
+                rec_tenant_id,
+            )
+        return None, rec_tenant_id
+
+
+async def retrieve_invoice_with_optional_tenant(
+    stripe_invoice_id: str,
+    tenant_hint: Any | None = None,
+) -> Any:
+    """Retrieve a Stripe invoice using tenant-owned key when ``tenant_hint`` is known (P1-5 7.3)."""
+    from src.app.clients.billing.stripe import get_payment_gateway
+
+    if tenant_hint is not None:
+        async with _pkg.job_bypass_context("Webhook tenant Stripe key lookup") as key_db:
+            return await get_payment_gateway(key_db).retrieve_invoice(
+                stripe_invoice_id, tenant_id=tenant_hint
+            )
+    return await get_payment_gateway().retrieve_invoice(stripe_invoice_id)
+
+
+__all__ = [
+    "SubscriptionRef",
+    "find_refund_owner_by_billing_record",
+    "find_subscription_by_stripe_id",
+    "lock_subscription_by_id",
+    "retrieve_invoice_with_optional_tenant",
+]

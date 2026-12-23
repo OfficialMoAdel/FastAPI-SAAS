@@ -84,14 +84,36 @@ async def handle_invoice_payment_succeeded(event: StripeEvent) -> None:
                     commit=False,
                 )
             except IntegrityError:
-                # Concurrent redelivery inside the dedup window already inserted the
-                # record (unique constraint on stripe_invoice_id). Skip duplicate.
+                # P1-5 (7.2): Concurrent payment_failed / payment_succeeded race
+                # may have inserted a "failed" row first. Roll back, re-read the
+                # colliding row, skip only if already "succeeded", and promote
+                # "failed" -> "succeeded" so past_due -> active recovery still runs.
                 await db.rollback()
-                _pkg.logger.info(
-                    "Billing record with stripe_invoice_id already exists (race), skipping duplicate insert",
+                existing_record = await _pkg.crud_billing_records.get(
+                    db=db,
                     stripe_invoice_id=invoice_id,
                 )
-                return
+                if existing_record is None or existing_record["status"] == "succeeded":
+                    _pkg.logger.info(
+                        "Billing record with stripe_invoice_id already succeeded (race), skipping duplicate insert",
+                        stripe_invoice_id=invoice_id,
+                    )
+                    return
+                await _pkg.crud_billing_records.update(
+                    db=db,
+                    object={
+                        "status": "succeeded",
+                        "amount_cents": invoice["amount_paid"],
+                        "stripe_payment_intent_id": stripe_payment_intent_id,
+                        "description": "Invoice payment for subscription",
+                    },
+                    id=existing_record["id"],
+                    commit=False,
+                )
+                _pkg.logger.info(
+                    "Promoted concurrently inserted failed billing record to succeeded",
+                    stripe_invoice_id=invoice_id,
+                )
         elif existing_record["status"] == "succeeded":
             _pkg.logger.info(
                 "Billing record with stripe_invoice_id already succeeded, skipping duplicate insert",

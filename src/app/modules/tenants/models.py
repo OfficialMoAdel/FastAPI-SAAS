@@ -111,7 +111,19 @@ class TenantInvitation(Base, kw_only=True):
     """Signed single-use invitation for a teammate to join a tenant workspace (P1.7.1)."""
 
     __tablename__ = "tenant_invitations"
-    __table_args__ = (Index("idx_tenant_invitations_tenant_email", "tenant_id", "email"),)
+    __table_args__ = (
+        Index("idx_tenant_invitations_tenant_email", "tenant_id", "email"),
+        # P1-5 (11.3): Prevent concurrent duplicate pending invitations for the
+        # same (tenant, lower(email)) pair at the database level.
+        Index(
+            "uq_tenant_invitations_pending_tenant_email",
+            "tenant_id",
+            text("lower(email)"),
+            unique=True,
+            postgresql_where=text("accepted_at IS NULL AND revoked_at IS NULL"),
+            sqlite_where=text("accepted_at IS NULL AND revoked_at IS NULL"),
+        ),
+    )
 
     id: Mapped[uuid_pkg.UUID] = mapped_column(
         UUID(as_uuid=True),

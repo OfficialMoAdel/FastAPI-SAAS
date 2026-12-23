@@ -175,20 +175,12 @@ async def list_subscription_plans(
     pagination: Annotated[PaginationParams, Depends(get_pagination_params)],
     is_active: bool | None = Query(None, description="Filter by active status"),
 ) -> Any:
-    """List subscription plans.
+    """List subscription plans for the authenticated tenant workspace.
 
-    Public global plan catalog — no tenant scoping BY DESIGN. The rows are the
-    Free / Pro / Enterprise tier definitions shown to every visitor, not a
-    tenant's own billing data, so `SubscriptionPlanService.get_plans` applies
-    no tenant filter and that is correct. See the sibling `/products` routes,
-    which ARE tenant-scoped because a product belongs to the tenant.
-
-    Authentication is still required (Run-3 N-2,
-    `billing.catalog_reads_scope_from_unauthenticated_header`): an
-    authenticated principal is required so the request carries a tenant-bound
-    identity and a caller-supplied `X-Tenant-ID` header cannot select the
-    context. "Authenticated" is NOT the same as "tenant-scoped" here, and the
-    two must not be conflated when this route is next read.
+    P1-5 (23.3): ``subscription_plans`` is tenant-scoped via both
+    ``TenantAwareCRUD`` and PostgreSQL ``FORCE ROW LEVEL SECURITY``
+    (``08_enable_rls_policies``). Authentication is required so every read is
+    bound to a verified tenant context.
     """
     service = get_subscription_plan_service(ctx.db)
     result = await service.get_plans(page=pagination.page, limit=pagination.limit, is_active=is_active)
@@ -202,7 +194,7 @@ async def get_subscription_plan(
     plan_id: int,
     ctx: RequestContextDep,
 ) -> Any:
-    """Get a subscription plan by ID (authenticated; global catalog)."""
+    """Get a subscription plan by ID for the authenticated tenant workspace."""
     service = get_subscription_plan_service(ctx.db)
     return await service.get_plan(plan_id)
 
