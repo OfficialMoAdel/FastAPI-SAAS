@@ -336,7 +336,13 @@ class DeadLetterQueue:
             if not raw:
                 return None
             await self._publish_size(client)
-            return self.decode(raw)
+            # P2-3 (13.4): Decode legacy pipe-delimited rows too, and never
+            # silently drop a popped entry whose payload fails decoding.
+            decoded = self.decode(raw, include_legacy=True)
+            if decoded is not None:
+                return decoded
+            raw_text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+            return {"raw": raw_text, "source": "unknown"}
 
         raw = await get_lua_manager().execute_or_fallback(
             client,
@@ -399,8 +405,9 @@ class DeadLetterQueue:
         for raw in raw_entries:
             parsed = self.decode(raw)
             if parsed is not None and parsed.get("source") == source:
-                await client.lrem(self.key, 1, raw)
-                cleared += 1
+                removed = await client.lrem(self.key, 1, raw)
+                if removed:
+                    cleared += 1
         return cleared
 
     async def drain_legacy(self) -> int:

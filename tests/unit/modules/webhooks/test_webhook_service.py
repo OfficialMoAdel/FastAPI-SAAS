@@ -627,7 +627,7 @@ class TestWebhookServiceDelivery:
         assert result.attempt_count == 0
         # R1-RETRY: the old failure message must not describe the new attempt.
         assert result.error_message is None
-        mock_enqueue.assert_called_once_with(mock_webhook_delivery.id)
+        mock_enqueue.assert_called_once_with(mock_webhook_delivery.id, tenant_id=mock_webhook_delivery.tenant_id)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

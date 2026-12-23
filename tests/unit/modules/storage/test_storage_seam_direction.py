@@ -43,6 +43,7 @@ FEATURE_PACKAGE = "src.app.modules"
 EXPECTED_CLIENTS_STORAGE_MODULES = {
     "__init__.py",
     "azure_storage.py",
+    "errors.py",
     "interfaces.py",
     "local_storage.py",
     "provider_type.py",
@@ -50,15 +51,9 @@ EXPECTED_CLIENTS_STORAGE_MODULES = {
     "s3_storage.py",
 }
 
-# The ONE edge that survives card 16, named here so it cannot grow quietly.
-# ``S3Storage.get_url`` raises ``StorageBackendError``, which lives in the
-# feature's error family (``StorageBackendError(StorageError)`` beside
-# ``QuotaExceededError`` etc.) — splitting that family to move one class is a
-# separate decision from provider construction, so the import stays deferred
-# inside the ``except`` block. ``clients/billing/stripe.py`` has the same shape.
-ALLOWED_DEFERRED_FEATURE_IMPORTS = {
-    ("s3_storage.py", "src.app.modules.storage.errors"): "StorageBackendError, feature error family",
-}
+# P2-3 (10.4): Zero clients -> modules edges remain now that StorageError and
+# StorageBackendError live in src/app/clients/storage/errors.py.
+ALLOWED_DEFERRED_FEATURE_IMPORTS: dict[tuple[str, str], str] = {}
 
 
 def _imported_module_names(path: Path) -> set[str]:

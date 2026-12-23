@@ -11,17 +11,8 @@ provider internals (bucket names, keys, S3 error bodies) to the client.
 
 from __future__ import annotations
 
+from src.app.clients.storage.errors import StorageBackendError, StorageError
 from src.app.shared.error_codes import ErrorCode
-from src.app.shared.exceptions import AppException
-
-
-class StorageError(AppException):
-    """Base exception for all storage-related errors."""
-
-    http_status = 500
-    response_code = ErrorCode.INTERNAL_ERROR
-    log_message = "Storage operation failed"
-    log_error = True
 
 
 class StorageNotConfiguredError(StorageError):
@@ -72,16 +63,6 @@ class QuotaExceededError(StorageError):
     public_message = "Storage quota exceeded."
     log_message = "Storage quota exceeded"
     log_error = False
-
-
-class StorageBackendError(StorageError):
-    """Raised when underlying storage provider I/O fails."""
-
-    http_status = 502
-    response_code = ErrorCode.STORAGE_BACKEND_ERROR
-    public_message = "Storage provider error during file operation."
-    log_message = "Storage backend error"
-    log_error = True
 
 
 __all__ = [

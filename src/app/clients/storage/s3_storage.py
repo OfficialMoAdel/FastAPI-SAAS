@@ -301,8 +301,8 @@ class S3Storage(StorageProvider):
             return str(url)
 
         except Exception as e:
+            from src.app.clients.storage.errors import StorageBackendError
             from src.app.core.logger import get_logger
-            from src.app.modules.storage.errors import StorageBackendError
 
             get_logger(__name__).error("S3 get_url failed", error=e)
             raise StorageBackendError(f"Failed to generate presigned URL: {e}") from e

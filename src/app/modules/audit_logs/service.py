@@ -608,15 +608,20 @@ async def _direct_insert_log(log_data: dict[str, Any]) -> None:
                 user_id = int(log_data["user_id"]) if log_data.get("user_id") is not None else None
             except (ValueError, TypeError):
                 user_id = None
+            action_val = log_data.get("action")
+            if not action_val:
+                raise ValueError("audit payload missing required 'action'")
+            raw_entity_id = log_data.get("entity_id")
+            raw_details = log_data.get("details")
             log_entry = AuditLog(
                 tenant_id=UUID(str(tenant_id_val)),
                 user_id=user_id,
-                action=log_data["action"],
-                entity_type=log_data["entity_type"],
-                entity_id=log_data["entity_id"],
-                details=log_data["details"],
-                ip_address=log_data["ip_address"],
-                user_agent=log_data["user_agent"],
+                action=str(action_val),
+                entity_type=log_data.get("entity_type"),
+                entity_id=str(raw_entity_id) if raw_entity_id is not None else None,
+                details=raw_details if raw_details is not None else {},
+                ip_address=log_data.get("ip_address"),
+                user_agent=log_data.get("user_agent"),
             )
             # F14 (cont.): created_at is stamped by trail.audit(), but a direct caller
             # must not KeyError — fall back to now instead of crashing REQUIRED.

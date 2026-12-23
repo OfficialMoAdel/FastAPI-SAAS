@@ -459,14 +459,14 @@ class StorageService:
         """List files for a tenant with pagination."""
         query = select(File)
         filters = []
-        if user_id:
+        if user_id is not None:
             filters.append(File.user_id == user_id)
         if mime_type:
             filters.append(File.mime_type == mime_type)
         if filters:
             query = query.where(*filters)
 
-        if not user_id and not mime_type:
+        if user_id is None and not mime_type:
             file_count, _ = await self._get_quota_stats(tenant_id)
             total_count = file_count
             query = query.order_by(File.created_at.desc()).offset(offset).limit(limit)

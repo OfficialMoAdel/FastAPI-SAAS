@@ -701,7 +701,7 @@ class WebhookService:
         delivery.error_message = None
 
         await self.db.commit()
-        await delivery_module.enqueue(delivery.id)
+        await delivery_module.enqueue(delivery.id, tenant_id=delivery.tenant_id)
         return delivery
 
     async def get_delivery_history(
@@ -845,17 +845,19 @@ class WebhookService:
         if not endpoint:
             raise ModelNotFoundError("WebhookEndpoint", endpoint_id)
 
-        # Preserve the old signing secret
-        endpoint.old_signing_secret = endpoint.signing_secret
-
-        # Generate new signing secret
+        # P2-3 (1.3): Preserve signing_secret or legacy secret during grace-period
+        # rotation; clear old_signing_secret and old_secret_expires_at immediately
+        # when grace_period_seconds == 0.
         new_secret = generate_signing_secret()
-
-        # Record rotation timestamp
         rotated_at = datetime.now(UTC)
-        # Calculate expiration with grace period
-        expires_at = rotated_at + timedelta(seconds=grace_period_seconds)
-        endpoint.old_secret_expires_at = expires_at
+        if grace_period_seconds > 0:
+            endpoint.old_signing_secret = endpoint.signing_secret or endpoint.secret
+            expires_at = rotated_at + timedelta(seconds=grace_period_seconds)
+            endpoint.old_secret_expires_at = expires_at
+        else:
+            endpoint.old_signing_secret = None
+            expires_at = rotated_at
+            endpoint.old_secret_expires_at = None
 
         # Update endpoint with new secret
         endpoint.signing_secret = encrypt_data(new_secret)

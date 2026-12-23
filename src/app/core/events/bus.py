@@ -306,7 +306,8 @@ class EventBus:
             _pkg.record_event_idempotency(is_duplicate=True)
             return True
 
-        # Key was just set -> new event
+        # Key was just set -> new event (P2-3 13.4: emit metric on fallback path too)
+        _pkg.record_event_idempotency(is_duplicate=False)
         return False
 
     async def _peek_idempotency(self, event_id: str) -> bool:
