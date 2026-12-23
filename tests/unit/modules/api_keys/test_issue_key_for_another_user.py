@@ -82,6 +82,9 @@ async def _create(service: APIKeyService, body: APIKeyCreate) -> Any:
             "src.app.modules.api_keys.service.execute_scoped",
             AsyncMock(return_value=_user_result(None)),
         ),
+        # Isolate from global Redis state left initialized by earlier e2e tests
+        # so P0-B (15.2) eager cache warming does not consume mocked db.execute calls.
+        patch("src.app.modules.api_keys.service.cache_client", MagicMock(client=None)),
         patch.object(APIKeyService, "_generate_key", return_value=(RAW_KEY, KEY_PREFIX, "hashed")),
         patch("src.app.modules.api_keys.service.audit", AsyncMock()) as audit_spy,
     ):

@@ -213,7 +213,13 @@ def _statement_recorder(session: AsyncSession) -> Iterator[list[str]]:
 
 
 def _rollback_statements(statements: list[str]) -> list[str]:
-    return [statement for statement in statements if statement.strip().upper().startswith("ROLLBACK")]
+    """Return transaction-wide ROLLBACK statements (excluding savepoint rollbacks)."""
+    result: list[str] = []
+    for statement in statements:
+        normalised = " ".join(statement.split()).upper()
+        if normalised.startswith("ROLLBACK") and not normalised.startswith("ROLLBACK TO"):
+            result.append(statement)
+    return result
 
 
 def _savepoint_statements(statements: list[str]) -> list[str]:

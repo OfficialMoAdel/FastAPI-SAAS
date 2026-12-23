@@ -287,7 +287,8 @@ class TestConnectionReleasePattern:
         added to one path only would have passed both scans.
         """
         signature = inspect.signature(ChatCompletionService._persist_assistant_message)
-        assert list(signature.parameters) == ["self", "session_id", "content", "token_count"]
+        assert list(signature.parameters) == ["self", "session_id", "content", "token_count", "persist_message"]
+        assert signature.parameters["persist_message"].default is True
         assert inspect.iscoroutinefunction(ChatCompletionService._persist_assistant_message)
 
     @pytest.mark.asyncio

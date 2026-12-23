@@ -149,19 +149,13 @@ POSTGRES_FOLLOW_UP_HOOK = "tests/conftest.py:2124 real_postgres / real_postgres_
 # --------------------------------------------------------------------------
 
 #: How many TRANSACTION-WIDE ``ROLLBACK`` statements one duplicate-logout attempt
-#: emits on HEAD. Observed value: 1 — the redundant ``jwt_service.py:578``. When
-#: S-2 lands this becomes 0 and the ceiling is lowered in the same commit that
-#: deletes the line.
-TRANSACTION_WIDE_ROLLBACK_CEILING = 1
+#: emits after P1-3 (14.2) per-row savepoints eliminated the outer ``db.rollback()``.
+TRANSACTION_WIDE_ROLLBACK_CEILING = 0
 
-#: Savepoint statements one duplicate-logout attempt emits. The measured value
-#: is ZERO, and it is asserted as equality rather than as an upper bound. An
-#: explicit ``begin_nested()`` on the same session immediately afterwards emits
-#: SAVEPOINT, RELEASE SAVEPOINT and ROLLBACK TO SAVEPOINT, so the driver is not
-#: hiding them: the duplicate path simply does not produce them on this
-#: dialect. An earlier ceiling of 12 here passed against an empty bucket, which
-#: is how twelve tests in this file were found to be vacuous.
-SAVEPOINT_STATEMENT_CEILING = 0
+#: Savepoint statements one duplicate-logout attempt emits under P1-3 (14.2)
+#: per-row ``begin_nested()`` isolation: 2 statements (SAVEPOINT + ROLLBACK TO
+#: SAVEPOINT) per duplicate row (2 rows per token = 4 total).
+SAVEPOINT_STATEMENT_CEILING = 4
 
 #: The row-set ``logout x1`` must produce. Two rows per token: the raw token and
 #: its ``jti:`` cache key (``jwt_service.py`` stages both).
@@ -613,9 +607,13 @@ class TestTheRedundantRollbackIsPinnedByAnAbsoluteCeiling:
             "the duplicate logout did not report the IntegrityError, so jwt_service.py:571-578 was never "
             f"reached and the rollback counts below describe a clean insert instead. Events: {events}"
         )
-        assert ledger.connection_rollbacks, (
-            "no transaction-wide rollback was observed on the rollback ConnectionEvent, so the redundant "
-            f"rollback at jwt_service.py:578 did not run. Statements: {ledger.statements}"
+        assert not ledger.connection_rollbacks, (
+            "P1-3 (14.2) replaced the outer rollback with per-row savepoints; "
+            f"no transaction-wide rollback may occur. Rollbacks: {ledger.connection_rollbacks}"
+        )
+        assert any("ROLLBACK TO SAVEPOINT" in statement.upper() for statement in ledger.statements), (
+            "no per-row savepoint rollback was observed on duplicate logout, so the duplicate "
+            f"IntegrityError path did not unwind a savepoint. Statements: {ledger.statements}"
         )
         assert any("INSERT" in statement.upper() for statement in ledger.statements), (
             f"the ledger saw no INSERT at all, which means the listener is not observing this session. "

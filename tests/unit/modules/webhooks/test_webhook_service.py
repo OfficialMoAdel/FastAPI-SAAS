@@ -450,8 +450,12 @@ class TestWebhookServiceDelivery:
 
                 await deliver(mock_db, mock_webhook_delivery.id)
 
-                patch_handle.assert_called_once()
-                assert mock_webhook_delivery.attempt_count == 1
+                # P3 (6.3) + W4 FIX: Circuit-open deferral does NOT count as a
+                # delivery attempt and defers directly without invoking _handle_failure.
+                patch_handle.assert_not_called()
+                assert mock_webhook_delivery.attempt_count == 0
+                assert mock_webhook_delivery.status == WebhookDeliveryStatus.PENDING
+                assert mock_webhook_delivery.next_retry_at is not None
                 assert "Circuit open" in mock_webhook_delivery.response_body
 
     @pytest.mark.asyncio
