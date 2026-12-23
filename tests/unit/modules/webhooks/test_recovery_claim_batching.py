@@ -226,7 +226,9 @@ class TestOrderingInvariantsSurvive:
         assert released_keys.count("webhook:deliver_lock:2") == 1
         assert len(released_keys) == 2, "one release per claimed row, no more"
         assert db.rollback.await_count == 1
-        assert db.commit.await_count == 1
+        # P1-4 (1.2): Each row's guarded UPDATE commits BEFORE enqueue_job so a
+        # fast worker cannot have its DELIVERED/FAILED status clobbered.
+        assert db.commit.await_count == 2
 
 
 class _ExpiringDelivery:
@@ -305,7 +307,8 @@ class TestARollbackDoesNotPoisonTheNextRow:
         update_calls = [
             call for call in db.execute.await_args_list if call.args and getattr(call.args[0], "is_update", False)
         ]
-        assert len(update_calls) == 1, "the retry window is written with an UPDATE statement"
+        # P1-4 (1.2): Claim UPDATE runs for each row BEFORE enqueue_job (2 rows -> 2 Core UPDATEs).
+        assert len(update_calls) == 2, "the retry window is written with a Core UPDATE statement"
 
 
 class TestAClaimOnlyMeansSomethingWhileItIsFresh:

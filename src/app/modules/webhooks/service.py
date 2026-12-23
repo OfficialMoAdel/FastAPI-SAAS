@@ -911,11 +911,14 @@ async def handle_webhook_trigger_event(data: dict[str, Any]) -> None:
         )
         return
 
-    from src.app.core.db.database import async_session_maker
+    from src.app.core.worker.rls_context import job_tenant_context
 
     try:
         tenant_id = UUID(tenant_id_str)
-        async with async_session_maker() as db:
+        # P1-4 (4.1): Bind PostgreSQL RLS tenant context explicitly via
+        # job_tenant_context so billing/system-originated webhooks (emitted
+        # from NO_TENANT routes) see tenant-scoped webhook_endpoints rows.
+        async with job_tenant_context(tenant_id) as db:
             service = WebhookService(db)
             await service.trigger_webhooks(tenant_id, str(event_type), cast(dict[str, Any], payload))
     except Exception as e:

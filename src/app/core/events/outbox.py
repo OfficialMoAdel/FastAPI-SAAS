@@ -10,6 +10,7 @@ even if Redis was unreachable at commit time.
 
 from __future__ import annotations
 
+import time
 import uuid as uuid_pkg
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -38,7 +39,11 @@ logger = get_logger(__name__)
 SYSTEM_TENANT_UUID = UUID("00000000-0000-0000-0000-000000000000")
 
 OUTBOX_DEFAULT_MAX_ATTEMPTS = 5
-OUTBOX_DEFAULT_BATCH_SIZE = 100
+# P1-4 (13.3): Smaller default batch size (20 vs 100) + wall-clock budget
+# (< 60s ARQ timeout) prevents holding FOR UPDATE SKIP LOCKED across slow
+# dispatches until the worker times out and rolls back published rows.
+OUTBOX_DEFAULT_BATCH_SIZE = 20
+OUTBOX_DEFAULT_MAX_DURATION_SECONDS = 40.0
 OUTBOX_BASE_RETRY_DELAY_SECONDS = 30
 OUTBOX_MAX_RETRY_DELAY_SECONDS = 3600
 
@@ -212,14 +217,18 @@ async def drain_outbox_batch(
     batch_size: int = OUTBOX_DEFAULT_BATCH_SIZE,
     publisher: OutboxPublisher | None = None,
     now: datetime | None = None,
+    max_duration_seconds: float = OUTBOX_DEFAULT_MAX_DURATION_SECONDS,
 ) -> OutboxDrainResult:
     """Claim due ``pending`` outbox rows with ``FOR UPDATE SKIP LOCKED`` and relay them.
 
     Intended to run inside an audited RLS bypass context (ARQ relay cron).
-    Commits once per batch after updating row statuses and retry schedules.
+    Commits once per batch after updating row statuses and retry schedules,
+    stopping cleanly before ``max_duration_seconds`` so ARQ timeouts never
+    roll back already-published rows.
     """
     current_time = now or datetime.now(UTC)
     publish_fn = publisher or _default_publish
+    deadline = time.monotonic() + max_duration_seconds if max_duration_seconds > 0 else None
 
     stmt = (
         select(OutboxEvent)
@@ -235,11 +244,22 @@ async def drain_outbox_batch(
     if not rows:
         return OutboxDrainResult()
 
+    processed = 0
     published = 0
     retried = 0
     dead_lettered = 0
 
     for row in rows:
+        if processed > 0 and deadline is not None and time.monotonic() >= deadline:
+            logger.warning(
+                "outbox_drain_time_budget_reached",
+                claimed=len(rows),
+                processed=processed,
+                max_duration_seconds=max_duration_seconds,
+            )
+            break
+
+        processed += 1
         row.attempts += 1
         try:
             priority_enum = EventPriority(str(row.priority).upper())
@@ -248,6 +268,8 @@ async def drain_outbox_batch(
 
         envelope_payload = dict(row.payload or {})
         envelope_payload.setdefault("_outbox_id", str(row.id))
+        if row.idempotency_key:
+            envelope_payload.setdefault("_idempotency_key", row.idempotency_key)
         if row.tenant_id != SYSTEM_TENANT_UUID and not envelope_payload.get("tenant_id"):
             envelope_payload["tenant_id"] = str(row.tenant_id)
 
@@ -287,7 +309,7 @@ async def drain_outbox_batch(
 
     await db.commit()
     return OutboxDrainResult(
-        claimed=len(rows),
+        claimed=processed,
         published=published,
         retried=retried,
         dead_lettered=dead_lettered,
@@ -298,6 +320,7 @@ __all__ = [
     "OUTBOX_BASE_RETRY_DELAY_SECONDS",
     "OUTBOX_DEFAULT_BATCH_SIZE",
     "OUTBOX_DEFAULT_MAX_ATTEMPTS",
+    "OUTBOX_DEFAULT_MAX_DURATION_SECONDS",
     "OUTBOX_MAX_RETRY_DELAY_SECONDS",
     "OutboxDrainResult",
     "OutboxEvent",

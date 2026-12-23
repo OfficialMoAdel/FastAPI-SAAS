@@ -288,24 +288,39 @@ async def _load_delivery_for_attempt(
 
 
 def _defer_for_open_circuit(delivery: WebhookDelivery, breaker: Any, delivery_id: UUID) -> int:
-    """Update delivery for a circuit-open deferral and return the delay in seconds."""
+    """Update delivery for a circuit-open or half-open probe deferral and return delay in seconds."""
     import time
+
+    from src.app.core.utils.circuit_breaker import CircuitState
 
     current_time = time.time()
     # Clamp at 0: a breaker opened without a recorded failure time
     # (or clock adjustments) otherwise yields a hugely negative window,
     # scheduling next_retry_at in the past.
     recovery_time = max(0.0, breaker.recovery_timeout - (current_time - breaker.last_failure_time))
+    is_half_open = getattr(breaker, "state", None) == CircuitState.HALF_OPEN or recovery_time <= 0.0
+
+    # W4 FIX + P1-4 (6.1): a circuit-open or half-open probe-wait skip is NOT a
+    # delivery attempt. When a HALF_OPEN probe is in flight (recovery_time == 0),
+    # defer with a jittered 5-15s probe wait instead of a 1-second hot retry loop.
+    if is_half_open:
+        webhook_timeout = float(getattr(settings.webhooks, "WEBHOOK_TIMEOUT_SECONDS", 30.0) or 30.0)
+        base_wait = min(15.0, max(5.0, webhook_timeout / 2.0))
+        recovery_delay = max(5, int(jittered_delay(base_wait)))
+        logger.warning(
+            "webhook_circuit_half_open_probe_wait",
+            delivery_id=delivery_id,
+            defer_s=recovery_delay,
+        )
+        delivery.next_retry_at = datetime.now(UTC) + timedelta(seconds=recovery_delay)
+        delivery.response_body = f"Circuit breaker half-open; probe in flight. Deferred {recovery_delay}s"
+        return recovery_delay
+
     logger.warning(
         "webhook_circuit_open_delivery_skipped",
         delivery_id=delivery_id,
         recovery_in_s=recovery_time,
     )
-    # W4 FIX: a circuit-open skip is NOT a delivery attempt. Previously
-    # attempt_count was incremented here, so ~6 consecutive open ticks
-    # exhausted WEBHOOK_RETRY_DELAYS and pushed the delivery to
-    # permanent FAILED with zero HTTP attempts ever made. Now we only
-    # defer until the breaker recovers, keeping the retry budget intact.
     recovery_delay = max(1, int(recovery_time))
     delivery.next_retry_at = datetime.now(UTC) + timedelta(seconds=recovery_delay)
     delivery.response_body = f"Circuit breaker open. Skipped. Recovery in {recovery_time:.1f}s"
@@ -766,51 +781,51 @@ async def recover_stuck_deliveries(ctx: dict[str, Any]) -> int:
                         continue
                     released = False
                     try:
-                        # E6: release the claim BEFORE the enqueue.
-                        #
-                        # The claim on the DELIVERY lock is the atomic "is a
-                        # delivery in flight?" check — that is why it takes that
-                        # key. But holding it while the job was enqueued made
-                        # the job find the lock held, log "already in progress"
-                        # and skip the delivery: the recovered row was never
-                        # sent, and was only re-harvested ~10 minutes later.
-                        # Releasing first lets the enqueued job take the lock
-                        # itself; the ARQ job id (`recover_webhook_{id}`) keeps a
-                        # second tick from enqueueing the same row twice.
-                        #
-                        # NOTE: this release is NOT pipelined with the enqueue of
-                        # the same row (the ordering above is the point), and it
-                        # is NOT batched across rows (each release has to happen
-                        # before ITS OWN enqueue).
+                        # P1-4 (1.2): Claim and bump next_retry_at atomically in
+                        # PostgreSQL BEFORE releasing the Redis claim and calling
+                        # enqueue_job. Guarding on status == PENDING and the cutoff
+                        # predicate prevents clobbering a fast worker's DELIVERED/
+                        # FAILED update and protects rows 2..N after row 1's commit
+                        # releases FOR UPDATE SKIP LOCKED.
+                        now_utc = datetime.now(UTC)
+                        claim_result = await db.execute(
+                            update(WebhookDelivery)
+                            .where(
+                                WebhookDelivery.id == delivery_id,
+                                WebhookDelivery.status == WebhookDeliveryStatus.PENDING,
+                                func.coalesce(WebhookDelivery.next_retry_at, WebhookDelivery.created_at)
+                                < cutoff_time,
+                            )
+                            .values(next_retry_at=now_utc + timedelta(minutes=10))
+                            .execution_options(synchronize_session=False)
+                        )
+                        rowcount = getattr(claim_result, "rowcount", None)
+                        if isinstance(rowcount, int) and rowcount == 0:
+                            continue
+                        await db.commit()
+
+                        # E6: release the claim BEFORE the enqueue so the newly
+                        # enqueued job can acquire the delivery lock immediately.
                         if _cc.client is not None:
-                            # ``released`` is the RESULT, never an assumption:
-                            # ``release_lock_if_owned`` swallows Redis errors and
-                            # returns False, so setting the flag unconditionally
-                            # skipped the ``finally`` safety net and left the
-                            # claim held for the full TTL — during which the job
-                            # we are about to enqueue finds the lock taken and
-                            # skips the delivery.
                             released = await _cc.release_lock_if_owned(row_lock_key, recovery_token)
-                        # NOTE: explicit _job_id (ARQ dedup) — two recovery ticks
-                        # must not double-enqueue the same row.
-                        await redis.enqueue_job(
+
+                        # P1-4 (1.2): 5-minute bucketed _job_id avoids 1-hour ARQ
+                        # keep_result=3600 collisions on a second stall within the
+                        # hour while deduplicating overlapping recovery ticks.
+                        bucket = int(now_utc.timestamp()) // 300
+                        job = await redis.enqueue_job(
                             "deliver_webhook_task",
                             delivery_id=str(delivery_id),
                             tenant_id=str(delivery_tenant_id),
-                            _job_id=f"recover_webhook_{delivery_id}",
+                            _job_id=f"recover_webhook_{delivery_id}_{bucket}",
                         )
-                        # Update next_retry_at to prevent immediate re-selection if
-                        # job takes a while. A Core UPDATE (not an ORM mutation) so
-                        # the write never depends on this instance's load state: a
-                        # previous row's rollback may have expired it, and the
-                        # flush-time PK read would be an implicit IO inside commit.
-                        await db.execute(
-                            update(WebhookDelivery)
-                            .where(WebhookDelivery.id == delivery_id)
-                            .values(next_retry_at=datetime.now(UTC) + timedelta(minutes=10))
-                            .execution_options(synchronize_session=False)
-                        )
-                        await db.commit()
+                        if job is None:
+                            logger.info(
+                                "webhook_recovery_already_queued",
+                                delivery_id=str(delivery_id),
+                                bucket=bucket,
+                            )
+                            continue
                         recovered += 1
                     except Exception as row_exc:  # noqa: BLE001
                         logger.error(

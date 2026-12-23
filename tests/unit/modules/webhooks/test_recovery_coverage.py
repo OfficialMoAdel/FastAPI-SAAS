@@ -59,10 +59,10 @@ async def test_recover_reenqueues_stuck_deliveries() -> None:
         recovered = await recover_stuck_deliveries(ctx)
 
     assert recovered == 1
-    redis.enqueue_job.assert_awaited_once_with(
-        "deliver_webhook_task",
-        delivery_id="42",
-        tenant_id="tenant-xyz",
-        _job_id="recover_webhook_42",
-    )
+    redis.enqueue_job.assert_awaited_once()
+    call_args, call_kwargs = redis.enqueue_job.await_args
+    assert call_args == ("deliver_webhook_task",)
+    assert call_kwargs["delivery_id"] == "42"
+    assert call_kwargs["tenant_id"] == "tenant-xyz"
+    assert call_kwargs["_job_id"].startswith("recover_webhook_42_")
     db.commit.assert_awaited_once()

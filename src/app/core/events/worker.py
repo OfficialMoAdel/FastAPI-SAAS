@@ -69,13 +69,34 @@ async def process_event_handler(
             return
         _pkg.logger.debug("Tenant context restored for background task")
 
+        # P1-4 (4.2): Isolate dynamic import/attribute resolution from handler
+        # execution so a transient AttributeError inside handler(data) retries
+        # with backoff instead of dead-lettering immediately with 0 retries.
         try:
-            # Dynamically import and execute handler
             import importlib
 
             module = importlib.import_module(handler_module)
             handler = getattr(module, handler_name)
+        except (ImportError, AttributeError) as e:
+            # ISSUE 10 FIX: Do not retry on permanent configuration/import errors
+            handler_full_name = f"{handler_module}.{handler_name}"
+            _pkg.logger.error(
+                "Critical configuration error in ARQ handler - will not retry",
+                event_name=event_name,
+                handler=handler_full_name,
+                error=str(e),
+            )
+            # Move to DLQ immediately
+            await _pkg.event_bus.add_to_dlq(
+                event_name=event_name,
+                handler_name=handler_full_name,
+                data=data,
+                error=f"Permanent Error: {e}",
+                attempt_count=job_try,
+            )
+            return
 
+        try:
             # A1: read the timeout BEFORE the inner try, so the TimeoutError
             # handler below can never reference an unbound name. A settings
             # read that raised TimeoutError used to surface as
@@ -103,25 +124,6 @@ async def process_event_handler(
                 event_name=event_name,
                 handler=f"{handler_module}.{handler_name}",
             )
-        except (ImportError, AttributeError) as e:
-            # ISSUE 10 FIX: Do not retry on permanent configuration/import errors
-            handler_full_name = f"{handler_module}.{handler_name}"
-            _pkg.logger.error(
-                "Critical configuration error in ARQ handler - will not retry",
-                event_name=event_name,
-                handler=handler_full_name,
-                error=str(e),
-            )
-            # Move to DLQ immediately
-            await _pkg.event_bus.add_to_dlq(
-                event_name=event_name,
-                handler_name=handler_full_name,
-                data=data,
-                error=f"Permanent Error: {e}",
-                attempt_count=job_try,
-            )
-            return
-
         except Exception as e:
             handler_full_name = f"{handler_module}.{handler_name}"
 

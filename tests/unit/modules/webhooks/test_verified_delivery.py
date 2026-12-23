@@ -124,7 +124,8 @@ async def test_f7_recovery_row_failure_isolated() -> None:
         _ctx_managers(mock_ctx, mock_bypass, db)
         assert await recover_stuck_deliveries(ctx) == 1
 
-    assert db.commit.await_count == 1
+    # P1-4 (1.2): Each row's guarded claim UPDATE commits before enqueue_job.
+    assert db.commit.await_count == 2
     assert db.rollback.await_count == 1
     assert good.next_retry_at is not None
 
