@@ -243,10 +243,16 @@ class UserService:
             # for the payload and `-> User` contract.
             await self.crud.create(db=self.db, object=user_internal, commit=False)
             await self.db.commit()
-            read_stmt = select(User).where(
-                or_(User.email == user.email, User.username == user.username),
+            # P2-4 (22.4): Match BOTH email AND username (and tenant_id IS NULL
+            # when unscoped) so unscoped user creation never hits MultipleResultsFound.
+            read_conditions = [
+                User.email == user.email,
+                User.username == user.username,
                 User.is_deleted.is_(False),
-            )
+            ]
+            if tenant is None:
+                read_conditions.append(User.tenant_id.is_(None))
+            read_stmt = select(User).where(*read_conditions)
             scope = (
                 ExplicitTenant(tenant_id=tenant.id, reason="legacy-criterion:User")
                 if tenant is not None

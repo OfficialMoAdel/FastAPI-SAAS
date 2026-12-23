@@ -86,7 +86,11 @@ async def stripe_webhook(
             client_ip=client_ip,
             event_id=inflight.event_id,
         )
-        return Response(status_code=status.HTTP_409_CONFLICT, content=b'{"status":"in_flight"}')
+        return Response(
+            status_code=status.HTTP_409_CONFLICT,
+            content=b'{"status":"in_flight"}',
+            media_type="application/json",
+        )
     except WebhookVerificationError:
         # S1 (SEC-08): per-IP invalid-signature meter via the auto-ban seam.
         # Repeated failures escalate to a ban (the ip_filter guard then blocks

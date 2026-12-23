@@ -20,6 +20,7 @@ Redis client is read at call time through
 """
 
 from src.app.core.config import settings
+from src.app.core.db.database import local_session  # noqa: F401
 from src.app.core.logger import get_logger
 from src.app.core.worker.rls_context import job_bypass_context, job_tenant_context
 from src.app.modules.billing.crud import (

@@ -75,13 +75,13 @@ class TestS03ClaimVsCompletion:
     @pytest.mark.asyncio
     async def test_abandoned_claim_is_not_processed(self) -> None:
         with patch.object(idem.cache_client, "get", AsyncMock(return_value=None)):
-            with patch.object(idem._pkg, "job_bypass_context", return_value=_db_ctx([_event_row(completed=False)])):
+            with patch.object(idem._pkg, "local_session", return_value=_db_ctx([_event_row(completed=False)])):
                 assert await idem._is_event_processed("evt_1") is False
 
     @pytest.mark.asyncio
     async def test_completed_row_is_processed(self) -> None:
         with patch.object(idem.cache_client, "get", AsyncMock(return_value=None)):
-            with patch.object(idem._pkg, "job_bypass_context", return_value=_db_ctx([_event_row(completed=True)])):
+            with patch.object(idem._pkg, "local_session", return_value=_db_ctx([_event_row(completed=True)])):
                 assert await idem._is_event_processed("evt_1") is True
 
     @pytest.mark.asyncio
@@ -95,7 +95,7 @@ class TestS03ClaimVsCompletion:
             ctx = MagicMock()
             ctx.__aenter__ = AsyncMock(side_effect=RuntimeError("db down"))
             ctx.__aexit__ = AsyncMock(return_value=False)
-            with patch.object(idem._pkg, "job_bypass_context", return_value=ctx):
+            with patch.object(idem._pkg, "local_session", return_value=ctx):
                 with pytest.raises(RuntimeError):
                     await idem._is_event_processed("evt_1")
 
@@ -108,7 +108,7 @@ class TestS04CompareAndDelete:
         """The Redis leg goes through compare-and-delete, never a raw DEL."""
         with patch.object(type(idem.cache_client), "client", MagicMock()):
             with patch.object(idem, "_release_if_owned", AsyncMock(return_value=True)) as owned:
-                with patch.object(idem._pkg, "job_bypass_context", return_value=_db_ctx([])):
+                with patch.object(idem._pkg, "local_session", return_value=_db_ctx([])):
                     await idem._release_webhook_event_lock("evt_1", lock_token="mine")
 
         owned.assert_awaited_once()
@@ -120,7 +120,7 @@ class TestS04CompareAndDelete:
         with patch.object(type(idem.cache_client), "client", MagicMock()):
             with patch.object(idem, "_release_if_owned", AsyncMock()) as owned:
                 with patch.object(idem, "get_redis", MagicMock(return_value=None)):
-                    with patch.object(idem._pkg, "job_bypass_context", return_value=_db_ctx([])):
+                    with patch.object(idem._pkg, "local_session", return_value=_db_ctx([])):
                         await idem._release_webhook_event_lock("evt_1", lock_token=None)
 
         owned.assert_not_awaited()
@@ -132,7 +132,7 @@ class TestS04CompareAndDelete:
 
         with patch.object(type(idem.cache_client), "client", MagicMock()):
             with patch.object(idem, "_release_if_owned", AsyncMock(return_value=True)):
-                with patch.object(idem._pkg, "job_bypass_context", return_value=_db_ctx([])) as ctx:
+                with patch.object(idem._pkg, "local_session", return_value=_db_ctx([])) as ctx:
                     await idem._release_webhook_event_lock("evt_1", lock_token="mine")
 
         db = ctx.return_value.__aenter__.return_value

@@ -382,6 +382,7 @@ def import_l1_core_owner_modules() -> None:
     """
     from src.app.core.guard import ip_rules as _ip_rules  # noqa: F401
     from src.app.core.rbac import dependencies as _rbac_deps  # noqa: F401
+    from src.app.core.resilience import registry as _cb_registry  # noqa: F401
     from src.app.core.security import auto_ban as _auto_ban  # noqa: F401
     from src.app.core.security import rate_limit_cache as _rate_limit_cache  # noqa: F401
     from src.app.core.tenancy import cache as _tenancy_cache  # noqa: F401

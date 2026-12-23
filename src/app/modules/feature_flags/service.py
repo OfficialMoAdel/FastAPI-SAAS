@@ -722,9 +722,19 @@ class FeatureFlagService(BaseService[FeatureFlag]):
                     if cursor == 0:
                         break
             if keys_to_purge:
-                async with client.pipeline(transaction=False) as pipe:
-                    pipe.delete(*keys_to_purge)
-                    await pipe.execute()
+                # P2-4 (21.4): Issue pipelined per-key UNLINK in bounded batches
+                # instead of a single multi-key DEL for Redis Cluster slot safety.
+                batch_size = 200
+                for start in range(0, len(keys_to_purge), batch_size):
+                    batch = keys_to_purge[start : start + batch_size]
+                    async with client.pipeline(transaction=False) as pipe:
+                        use_unlink = hasattr(pipe, "unlink")
+                        for key in batch:
+                            if use_unlink:
+                                pipe.unlink(key)
+                            else:
+                                pipe.delete(key)
+                        await pipe.execute()
         except Exception as e:
             logger.warning(
                 "Feature flag registry purge failed",

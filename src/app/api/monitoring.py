@@ -194,7 +194,9 @@ async def check_worker_queue(request: Request | None = None) -> dict[str, str | 
         }
 
     try:
-        queue_size = await get_queue_size()
+        # P2-4 (23.4): Bound queue-size Redis probe so a hung Redis connection
+        # cannot stall health/readiness checks indefinitely.
+        queue_size = await asyncio.wait_for(get_queue_size(), timeout=5.0)
         return {
             "status": "healthy",
             "queue_size": queue_size,

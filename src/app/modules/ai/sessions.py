@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
 from fastcrud.crud.validation import validate_pagination_params
 from pydantic import BaseModel
@@ -32,6 +35,40 @@ from src.app.shared.exceptions import ForbiddenError, ModelNotFoundError
 
 _PAGE_TOTAL_LABEL = "__page_total"
 
+# P2-4 (9.4): Per-(tenant, user) in-process lock fallback when Redis is absent,
+# paired with a short-lived Redis NX lock across workers to prevent concurrent
+# create_session requests from racing past the tier session quota.
+_SESSION_CREATE_LOCKS: dict[tuple[str, int], asyncio.Lock] = {}
+_SESSION_LOCK_TTL_SECONDS = 10
+
+
+@asynccontextmanager
+async def _session_quota_lock(tenant_id: Any, user_id: int):
+    from src.app.core.cache.client import cache_client
+
+    local_key = (str(tenant_id), int(user_id))
+    local_lock = _SESSION_CREATE_LOCKS.setdefault(local_key, asyncio.Lock())
+    async with local_lock:
+        redis_lock_key = f"ai:session_create_lock:{tenant_id}:{user_id}"
+        token: str | None = None
+        if cache_client.client is not None:
+            candidate = uuid4().hex
+            for _ in range(10):
+                try:
+                    acquired = await cache_client.set_nx(redis_lock_key, candidate, _SESSION_LOCK_TTL_SECONDS)
+                except Exception:  # noqa: BLE001 - best-effort distributed guard
+                    acquired = None
+                    break
+                if acquired:
+                    token = candidate
+                    break
+                await asyncio.sleep(0.05)
+        try:
+            yield
+        finally:
+            if token is not None:
+                await asyncio.shield(cache_client.release_lock_if_owned(redis_lock_key, token))
+
 
 class ChatSessionService(BaseService[AIChatSession]):
     """Service for managing owner- and tenant-scoped AI chat sessions."""
@@ -55,19 +92,22 @@ class ChatSessionService(BaseService[AIChatSession]):
             raise ModelNotFoundError("Tenant", "current")
 
         session_limit = resolve_session_limit(tier_name)
-        current_count = await sessions_crud.count(db=self.db, tenant_id=tenant.id)
-        if current_count >= session_limit:
-            raise SessionLimitExceededError(
-                tenant_id=tenant.id,
-                limit=session_limit,
-                current_count=current_count,
-            )
+        async with _session_quota_lock(tenant.id, user_id):
+            # P2-4 (9.4): Count sessions scoped to (tenant_id, user_id) to match
+            # the user's tier entitlement under concurrency protection.
+            current_count = await sessions_crud.count(db=self.db, tenant_id=tenant.id, user_id=user_id)
+            if current_count >= session_limit:
+                raise SessionLimitExceededError(
+                    tenant_id=tenant.id,
+                    limit=session_limit,
+                    current_count=current_count,
+                )
 
-        session_data = data.model_dump()
-        session_data["tenant_id"] = tenant.id
-        session_data["user_id"] = user_id
-        created = await sessions_crud.create(db=self.db, object=session_data)
-        await self.db.commit()
+            session_data = data.model_dump()
+            session_data["tenant_id"] = tenant.id
+            session_data["user_id"] = user_id
+            created = await sessions_crud.create(db=self.db, object=session_data)
+            await self.db.commit()
 
         session_id = created["id"] if isinstance(created, dict) else getattr(created, "id", None)
         if session_id is None:

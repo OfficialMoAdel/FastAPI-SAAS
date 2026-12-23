@@ -467,9 +467,6 @@ class UserCacheInvalidator:
                     tenant_id = getattr(user, "tenant_id", user[3] if len(user) > 3 else None)
                     current_version = getattr(user, "token_version", user[4] if len(user) > 4 else 0)
 
-                if tenant_id is not None:
-                    batch_ids.append(user_id)
-
                 if tenant_id is None and tenant_context is not None:
                     tenant_id = tenant_context.tenant_id
 
@@ -481,6 +478,9 @@ class UserCacheInvalidator:
                 if user_id is None:
                     logger.warning("Skipping batch-invalidation entry without user id")
                     continue
+
+                # P2-4 (22.4): Include tenant_id=None users (e.g. superusers) in batch_ids.
+                batch_ids.append(user_id)
 
                 u_del_keys, u_tok_keys = build_user_invalidation_keys(user_id, norm_username, norm_email, tenant_id)
                 delete_keys.extend(u_del_keys)

@@ -132,11 +132,29 @@ async def resolve_path_limit(
         default = (DEFAULT_ENTITLEMENT.webhook_test_limit, DEFAULT_ENTITLEMENT.webhook_test_period)
     if tier_id is None:
         return default
+
+    # P2-4 (21.4): Check the tier rate-limit policy cache first, and guard DB
+    # fallback queries with db_circuit_guard() so DB outages fail fast.
+    from src.app.core.cache.client import cache_client
+    from src.app.core.resilience.db_circuit_breaker import db_circuit_guard
+
+    if cache_client.client is not None:
+        try:
+            cached = await cache_client.get_json(f"rate_limits:tier:{tier_id}")
+        except Exception:  # noqa: BLE001 - fall through to DB on cache read failure
+            cached = None
+        if isinstance(cached, dict) and isinstance(cached.get("data"), list):
+            for entry in cached["data"]:
+                if isinstance(entry, dict) and entry.get("path") == path:
+                    return (int(entry["limit"]), int(entry["period"]))
+            return default
+
     stmt = select(RateLimit).where(
         RateLimit.tier_id == tier_id,
         RateLimit.path == path,
     )
-    result = await db.execute(stmt)
+    async with db_circuit_guard():
+        result = await db.execute(stmt)
     row: Any = result.scalar_one_or_none()
     if row is None:
         return default

@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -253,6 +253,7 @@ async def chat_completion(
 async def chat_completion_stream(
     session_id: int,
     request: ChatCompletionRequest,
+    response: Response,
     current_user: RateLimitedUser,
     db: AsyncSession = Depends(async_get_db),
 ) -> StreamingResponse:
@@ -292,11 +293,18 @@ async def chat_completion_stream(
             data = str(json_dumps(error, as_str=True))
             yield f"data: {data}\n\n"
 
+    # P2-4 (9.4): Forward X-RateLimit-* headers populated on ``response`` by
+    # RateLimitedUser onto the StreamingResponse (returning a custom Response
+    # subclass otherwise discards dependency-mutated response.headers).
+    stream_headers = dict(response.headers)
+    stream_headers.update(
+        {
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+        }
+    )
     return StreamingResponse(
         generate(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-        },
+        headers=stream_headers,
     )

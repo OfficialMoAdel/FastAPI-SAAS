@@ -236,12 +236,30 @@ class CircuitBreakerRegistry:
         """
         return [spec.breaker for spec in self._breakers.values() if spec.service_type == service_type]
 
-    async def reset(self, name: str) -> bool:
-        """Reset a circuit breaker to closed state.
+    def reset_local(self, name: str) -> bool:
+        """Reset a circuit breaker in this worker without broadcasting."""
+        spec = self._breakers.get(name)
+        if not spec:
+            return False
+        spec.breaker.reset()
+        logger.info("circuit_breaker_reset", name=name)
+        return True
+
+    def reset_all_local(self) -> int:
+        """Reset all circuit breakers in this worker without broadcasting."""
+        for spec in self._breakers.values():
+            spec.breaker.reset()
+        count = len(self._breakers)
+        logger.info("circuit_breakers_reset_all", count=count)
+        return count
+
+    async def reset(self, name: str, *, broadcast: bool = True) -> bool:
+        """Reset a circuit breaker to closed state and optionally broadcast to sibling workers.
 
         Parameters
         ----------
             name: The circuit breaker identifier
+            broadcast: Publish reset over Redis Pub/Sub so peer workers reset too (P2-4 23.4)
 
         Returns
         -------
@@ -255,10 +273,12 @@ class CircuitBreakerRegistry:
             spec.breaker.reset()
 
         logger.info("circuit_breaker_reset", name=name)
+        if broadcast:
+            await _circuit_breaker_reset_channel.publish(name)
         return True
 
-    async def reset_all(self) -> int:
-        """Reset all circuit breakers to closed state.
+    async def reset_all(self, *, broadcast: bool = True) -> int:
+        """Reset all circuit breakers to closed state and optionally broadcast to sibling workers.
 
         Returns
         -------
@@ -270,6 +290,8 @@ class CircuitBreakerRegistry:
 
         count = len(self._breakers)
         logger.info("circuit_breakers_reset_all", count=count)
+        if broadcast:
+            await _circuit_breaker_reset_channel.publish("*")
         return count
 
     def get_stats(self) -> dict[str, Any]:
@@ -335,6 +357,31 @@ class CircuitBreakerRegistry:
 
 # Global singleton registry instance
 _registry: CircuitBreakerRegistry | None = None
+
+# P2-4 (23.4): Cross-worker Pub/Sub channel for administrative circuit-breaker resets.
+_CIRCUIT_BREAKER_RESET_CHANNEL = "circuit_breaker:reset"
+
+
+def _on_circuit_breaker_reset_message(payload: str) -> None:
+    """Handle a cross-worker circuit breaker reset message."""
+    registry = get_registry()
+    if not payload or payload == "*":
+        registry.reset_all_local()
+    else:
+        registry.reset_local(payload)
+
+
+from src.app.core.cache.invalidation_channel import InvalidationChannel  # noqa: E402
+from src.app.core.cache.l1 import register_l1_channel  # noqa: E402
+
+_circuit_breaker_reset_channel = register_l1_channel(
+    "circuit_breaker_reset",
+    InvalidationChannel(
+        channel=_CIRCUIT_BREAKER_RESET_CHANNEL,
+        on_message=_on_circuit_breaker_reset_message,
+        logger_name="circuit_breaker_reset",
+    ),
+)
 
 
 def get_registry() -> CircuitBreakerRegistry:

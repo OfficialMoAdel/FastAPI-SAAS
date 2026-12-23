@@ -340,7 +340,7 @@ async def test_db_idempotency_check_success():
     mock_db = AsyncMock()
     mock_db.commit = AsyncMock()
 
-    with patch("src.app.modules.billing.webhook.job_bypass_context") as mock_ctx:
+    with patch("src.app.modules.billing.webhook.local_session") as mock_ctx:
         mock_ctx.return_value.__aenter__ = AsyncMock(return_value=mock_db)
         mock_ctx.return_value.__aexit__ = AsyncMock(return_value=None)
 
@@ -411,7 +411,7 @@ async def test_db_idempotency_check_duplicate():
         claimed_by="someone-else",
         claimed_at=now - timedelta(seconds=5),
     )
-    with patch("src.app.modules.billing.webhook.job_bypass_context", return_value=_ctx(_db(0, live))):
+    with patch("src.app.modules.billing.webhook.local_session", return_value=_ctx(_db(0, live))):
         result = await _db_idempotency_check("evt_dup", "me")
 
     assert result is EventLockResult.IN_FLIGHT, "a live claim must not be stolen from a running handler"
@@ -423,7 +423,7 @@ async def test_db_idempotency_check_duplicate():
         claimed_by="dead-process",
         claimed_at=now - timedelta(hours=1),
     )
-    with patch("src.app.modules.billing.webhook.job_bypass_context", return_value=_ctx(_db(1, stale))):
+    with patch("src.app.modules.billing.webhook.local_session", return_value=_ctx(_db(1, stale))):
         result = await _db_idempotency_check("evt_dup", "me")
 
     assert result is EventLockResult.ACQUIRED, "an aged-out claim must be reclaimable"
@@ -460,7 +460,7 @@ async def test_db_idempotency_check_completed_is_already_done():
     ctx.__aenter__ = AsyncMock(return_value=db)
     ctx.__aexit__ = AsyncMock(return_value=False)
 
-    with patch("src.app.modules.billing.webhook.job_bypass_context", return_value=ctx):
+    with patch("src.app.modules.billing.webhook.local_session", return_value=ctx):
         result = await _db_idempotency_check("evt_done", "me")
 
     assert result is EventLockResult.ALREADY_DONE
@@ -494,7 +494,7 @@ async def test_db_idempotency_check_vanished_row_is_claimable():
     ctx.__aenter__ = AsyncMock(return_value=db)
     ctx.__aexit__ = AsyncMock(return_value=False)
 
-    with patch("src.app.modules.billing.webhook.job_bypass_context", return_value=ctx):
+    with patch("src.app.modules.billing.webhook.local_session", return_value=ctx):
         result = await _db_idempotency_check("evt_gone", "me")
 
     assert result is EventLockResult.ACQUIRED
@@ -508,7 +508,7 @@ async def test_db_idempotency_check_failure_fails_closed():
     mock_db = AsyncMock()
     mock_db.commit = AsyncMock(side_effect=Exception("DB connection failed"))
 
-    with patch("src.app.modules.billing.webhook.job_bypass_context") as mock_ctx:
+    with patch("src.app.modules.billing.webhook.local_session") as mock_ctx:
         mock_ctx.return_value.__aenter__ = AsyncMock(return_value=mock_db)
         mock_ctx.return_value.__aexit__ = AsyncMock(return_value=None)
 

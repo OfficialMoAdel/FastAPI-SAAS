@@ -67,8 +67,11 @@ async def _is_event_processed(event_id: str) -> bool:
 
     from src.app.modules.billing.models import WebhookEvent
 
+    # P2-4 (7.4): webhook_events is a GLOBAL table (no RLS policy), so use
+    # local_session() directly instead of job_bypass_context() to avoid flooding
+    # rls_audit_log on every Stripe webhook redelivery check.
     try:
-        async with _pkg.job_bypass_context("Webhook processed marker lookup") as db:
+        async with _pkg.local_session() as db:
             result = await db.execute(select(WebhookEvent).where(WebhookEvent.event_id == event_id))
             row = result.scalar_one_or_none()
             if not row:
@@ -168,7 +171,7 @@ async def _db_idempotency_check(event_id: str, lock_token: str) -> EventLockResu
     stale_before = now - timedelta(seconds=ttl)
 
     try:
-        async with _pkg.job_bypass_context("Webhook DB idempotency check") as db:
+        async with _pkg.local_session() as db:
             # Fast path: nobody has seen this event. The PK still elects a
             # single winner, so a duplicate insert is a lost race, not a bug.
             db.add(
@@ -231,8 +234,14 @@ async def _db_idempotency_check(event_id: str, lock_token: str) -> EventLockResu
                         claimed_at=now,
                     )
                 )
-                await db.commit()
-                return EventLockResult.ACQUIRED
+                try:
+                    await db.commit()
+                    return EventLockResult.ACQUIRED
+                except IntegrityError:
+                    # P2-4 (7.4): Another delivery raced and inserted first after
+                    # the row vanished — report IN_FLIGHT so Stripe retries safely.
+                    await db.rollback()
+                    return EventLockResult.IN_FLIGHT
 
             if getattr(existing, "completed_at", None) is not None:
                 _pkg.logger.info(
@@ -286,7 +295,7 @@ async def mark_event_processed(event_id: str, lock_token: str | None = None) -> 
         _pkg.logger.error("Failed to write terminal webhook idempotency marker", event_id=event_id, error=str(e))
 
     try:
-        async with _pkg.job_bypass_context("Webhook processed marker insert") as db:
+        async with _pkg.local_session() as db:
             now = datetime.now(UTC)
             # Prefer stamping the existing claim in place. Scoping on
             # `claimed_by` when we hold a token means we can never stamp a row
@@ -404,7 +413,7 @@ async def _release_webhook_event_lock(
 
     db_attempted = True
     try:
-        async with _pkg.job_bypass_context("Webhook DB unlock on error") as db:
+        async with _pkg.local_session() as db:
             stmt = delete(WebhookEvent).where(
                 WebhookEvent.event_id == event_id,
                 WebhookEvent.completed_at.is_(None),

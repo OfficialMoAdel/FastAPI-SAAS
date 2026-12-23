@@ -35,6 +35,7 @@ _EXPECTED_CHANNELS = frozenset(
         "auth_info_l1",
         "ban_l1",
         "bitmask_l1",
+        "circuit_breaker_reset",
         "ip_status_l1",
         "rate_limit_policy_l1",
         "rbac_roles_l1",

@@ -4,11 +4,14 @@ Provides admin-level access to circuit breaker monitoring and control,
 including health summaries, state inspection, and reset operations.
 """
 
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
+from src.app.api.deps import get_current_superuser
 from src.app.core.resilience.registry import get_registry
+from src.app.core.utils.ip_utils import get_client_ip
+from src.app.modules.audit_logs.trail import SYSTEM_TENANT_ID, AuditGuarantee, audit
 from src.app.schemas.responses import (
     CircuitBreakerResetAllResponse,
     CircuitBreakerResetResponse,
@@ -78,8 +81,17 @@ async def get_circuit_breaker(name: str) -> dict[str, Any]:
     }
 
 
+def _extract_actor_user_id(current_user: Any) -> int | None:
+    raw_id = current_user.get("id") if isinstance(current_user, dict) else getattr(current_user, "id", None)
+    return raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
+
+
 @router.post("/{name}/reset", response_model=CircuitBreakerResetResponse)
-async def reset_circuit_breaker(name: str) -> CircuitBreakerResetResponse:
+async def reset_circuit_breaker(
+    name: str,
+    request: Request,
+    current_user: Annotated[Any, Depends(get_current_superuser)],
+) -> CircuitBreakerResetResponse:
     """Reset a specific circuit breaker to closed state.
 
     Parameters
@@ -103,11 +115,27 @@ async def reset_circuit_breaker(name: str) -> CircuitBreakerResetResponse:
             detail=f"Circuit breaker '{name}' not found",
         )
 
+    # P2-4 (23.4): Audit destructive admin circuit-breaker reset.
+    await audit(
+        action="admin.circuit_breaker_reset",
+        entity_type="circuit_breaker",
+        entity_id=name,
+        tenant_id=SYSTEM_TENANT_ID,
+        user_id=_extract_actor_user_id(current_user),
+        ip_address=get_client_ip(request),
+        details={"name": name, "broadcast": True},
+        guarantee=AuditGuarantee.BEST_EFFORT,
+        use_tenant_context=False,
+    )
+
     return CircuitBreakerResetResponse(status="reset", name=name)
 
 
 @router.post("/reset-all", response_model=CircuitBreakerResetAllResponse)
-async def reset_all_circuit_breakers() -> CircuitBreakerResetAllResponse:
+async def reset_all_circuit_breakers(
+    request: Request,
+    current_user: Annotated[Any, Depends(get_current_superuser)],
+) -> CircuitBreakerResetAllResponse:
     """Reset all circuit breakers to closed state.
 
     Useful for incident response and recovery operations.
@@ -119,5 +147,17 @@ async def reset_all_circuit_breakers() -> CircuitBreakerResetAllResponse:
     """
     registry = get_registry()
     count = await registry.reset_all()
+
+    # P2-4 (23.4): Audit destructive admin reset-all operation.
+    await audit(
+        action="admin.circuit_breakers_reset_all",
+        entity_type="circuit_breaker",
+        tenant_id=SYSTEM_TENANT_ID,
+        user_id=_extract_actor_user_id(current_user),
+        ip_address=get_client_ip(request),
+        details={"count": count, "broadcast": True},
+        guarantee=AuditGuarantee.BEST_EFFORT,
+        use_tenant_context=False,
+    )
 
     return CircuitBreakerResetAllResponse(status="reset", count=count)
