@@ -428,6 +428,23 @@ async def invalidate_user_sessions(
         fresh_token_versions,
     )
 
+    # 5. P1-6 (22.3): Clear active device session records in SessionManager on
+    # security/lifecycle revocations (DEACTIVATION, DELETION, CREDENTIAL_CHANGE).
+    if reason in (
+        InvalidationReason.DEACTIVATION,
+        InvalidationReason.DELETION,
+        InvalidationReason.CREDENTIAL_CHANGE,
+    ) and affected_ids:
+        from redis.exceptions import RedisError
+
+        from src.app.core.security.session_manager import session_manager
+
+        for uid in affected_ids:
+            try:
+                await session_manager.invalidate_all_sessions(uid)
+            except (RedisError, OSError, TimeoutError, RuntimeError) as exc:
+                logger.warning("session_manager_invalidate_all_failed", user_id=uid, error=str(exc))
+
 __all__ = [
     "InvalidationReason",
     "build_user_invalidation_keys",

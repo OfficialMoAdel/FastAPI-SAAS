@@ -43,10 +43,12 @@ from src.app.modules.feature_flags.schemas import (
     FeatureFlagRead,
     FeatureFlagUpdate,
 )
+from src.app.shared.exceptions import DuplicateError
 
 logger = get_logger(__name__)
 
 CACHE_TTL = 300  # 5 minutes
+_flag_invalidation_epoch: int = 0
 
 
 def parse_flag_bool(value: Any) -> bool:
@@ -201,6 +203,23 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         if result is None:
             return None
         flag: FeatureFlag = result  # type: ignore[assignment]
+        # P1-6 (21.1): Write DB miss back to Redis with CACHE_TTL so global
+        # feature_flag:{key} cache stays warm beyond 5 minutes after boot.
+        from redis.exceptions import RedisError
+
+        try:
+            flag_data = {
+                "id": get_user_attr(flag, "id"),
+                "key": get_user_attr(flag, "key"),
+                "description": get_user_attr(flag, "description"),
+                "default_value": get_user_attr(flag, "default_value"),
+                "value_type": get_user_attr(flag, "value_type"),
+                "flag_metadata": get_user_attr(flag, "flag_metadata") or {},
+                "is_system": get_user_attr(flag, "is_system", False),
+            }
+            await cache_client.set(f"feature_flag:{key}", json_dumps(flag_data, as_str=True), ttl=CACHE_TTL)
+        except (RedisError, OSError, TimeoutError, ValueError, TypeError) as e:
+            logger.warning("Feature flag cache backfill failed", key=key, error=str(e))
         return flag
 
     async def create_flag(self, data: FeatureFlagCreate) -> FeatureFlag:
@@ -213,10 +232,12 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         Returns:
             Created FeatureFlag entity
         """
-        # C-4/B8: FastCRUD.create returns None unless schema_to_select is
-        # passed (verified against fastcrud 0.20.1) — re-read the row to
-        # honor the FeatureFlag return contract.
-        await self.create(**data.model_dump())
+        # C-4/B8 + P1-6 (21.3): Convert concurrent unique-key IntegrityError into 409 DuplicateError.
+        try:
+            await self.create(**data.model_dump())
+        except IntegrityError as exc:
+            await self.db.rollback()
+            raise DuplicateError("key", data.key) from exc
         result = await self.crud.get(db=self.db, key=data.key)
         if result is None:
             raise ModelNotFoundError("FeatureFlag", data.key)
@@ -275,23 +296,19 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         """
         Delete a feature flag.
 
-        Args:
-            flag_id: ID of the flag to delete
+        P1-6 (21.2): Delete from PostgreSQL FIRST, then invalidate Redis caches
+        so concurrent readers cannot repopulate the deleted flag before commit
+        and a failed DB delete never drops live cache entries.
         """
         result = await self.crud.get(db=self.db, id=flag_id)
-        if result:
-            flag_key = result.key if not isinstance(result, dict) else result.get("key")
-            if flag_key:
-                try:
-                    await cache_client.delete(f"feature_flag:{flag_key}")
-                    # F1: see update_flag — a deleted registry row must also
-                    # stop serving per-tenant decisions.
-                    await self._purge_registry_caches(flag_key)
-                except Exception as e:
-                    # Q-M3: failed invalidation leaves the deleted flag served
-                    # from cache until TTL — warn with the flag key.
-                    logger.warning("Feature flag cache invalidation failed", flag_key=flag_key, error=str(e))
+        flag_key = (result.key if not isinstance(result, dict) else result.get("key")) if result else None
         await self.delete(flag_id)
+        if flag_key:
+            try:
+                await cache_client.delete(f"feature_flag:{flag_key}")
+                await self._purge_registry_caches(flag_key)
+            except Exception as e:
+                logger.warning("Feature flag cache invalidation failed", flag_key=flag_key, error=str(e))
 
     # =========================================================================
     # Override Operations
@@ -352,19 +369,20 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         return override
 
     async def delete_override(self, override_id: int) -> None:
-        """Delete a feature flag override."""
-        # Need to fetch the override to get its tenant_id and feature_flag_id before deletion
+        """Delete a feature flag override (P1-6 21.2: invalidate AFTER DB deletion)."""
         override = await self.override_crud.get(db=self.db, id=override_id)
+        ff_id = None
+        t_id = None
         if override:
             ff_id = override.get("feature_flag_id") if isinstance(override, dict) else override.feature_flag_id
             t_id = override.get("tenant_id") if isinstance(override, dict) else override.tenant_id
 
-            if ff_id and t_id:
-                flag = await self.db.get(FeatureFlag, ff_id)
-                if flag and flag.key:
-                    await self._invalidate_cache(t_id, flag.key)
-
         await self.override_crud.delete(db=self.db, id=override_id)
+
+        if ff_id and t_id:
+            flag = await self.db.get(FeatureFlag, ff_id)
+            if flag and flag.key:
+                await self._invalidate_cache(t_id, flag.key)
 
     # =========================================================================
     # Tenant Feature Flags (Relational Override Store — P3.2.3)
@@ -529,9 +547,10 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             except Exception as e:
                 logger.warning("Feature flag value cache get failed", cache_key=cache_key, error=str(e))
 
+            epoch_before = _flag_invalidation_epoch
             value, cacheable = await self._resolve_flag_value(tenant_id, feature_name, default)
 
-            if cacheable:
+            if cacheable and _flag_invalidation_epoch == epoch_before:
                 try:
                     await cache_client.set(cache_key, json_dumps(value, as_str=True), ttl=CACHE_TTL)
                 except Exception as e:
@@ -570,6 +589,7 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             except Exception as e:
                 logger.warning("Feature flag enabled-state cache get failed", cache_key=cache_key, error=str(e))
 
+            epoch_before = _flag_invalidation_epoch
             enabled = default
             cacheable = False
 
@@ -586,7 +606,7 @@ class FeatureFlagService(BaseService[FeatureFlag]):
                 else:
                     enabled = flag_default
 
-            if cacheable:
+            if cacheable and _flag_invalidation_epoch == epoch_before:
                 try:
                     await cache_client.set(cache_key, str(enabled).lower(), ttl=CACHE_TTL)
                 except Exception as e:
@@ -657,16 +677,9 @@ class FeatureFlagService(BaseService[FeatureFlag]):
     # =========================================================================
 
     async def _invalidate_decision_keys(self, tenant_id: UUID, feature_names: Sequence[str]) -> None:
-        """Evict every decision key a tenant-JSONB write can leave stale.
-
-        ONE varargs delete per call (a single round trip, P2). The three
-        shapes are exactly what the accessors read: the whole map
-        (``features``), the boolean decision (``feature:{name}``) and the
-        typed decision (``feature_value:{name}``, F27). The single-flag and
-        bulk paths both come through here so they cannot drift apart again
-        — the bulk path previously omitted ``feature_value:`` and left
-        ``get_flag_value`` serving the pre-bulk value for CACHE_TTL.
-        """
+        """Evict every decision key a tenant-JSONB write can leave stale."""
+        global _flag_invalidation_epoch
+        _flag_invalidation_epoch += 1
         try:
             keys = [build_tenant_key("features", tenant_id)]
             for name in feature_names:
@@ -689,24 +702,9 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         await self._invalidate_decision_keys(tenant_id, [feature_name] if feature_name else [])
 
     async def _purge_registry_caches(self, flag_key: str) -> None:
-        """Purge one registry row's per-tenant decisions fleet-wide (F1).
-
-        ``update_flag``/``delete_flag`` change what every tenant resolves,
-        but decisions are cached under ``tenant:{tid}:...`` keys this
-        service cannot enumerate from the adapter. SCAN the three key
-        shapes directly on the raw client; a down Redis no-ops (fail-open,
-        entries expire via TTL).
-
-        P2-2: SCAN stays — it is the correctness source of truth. The
-        decision keys are written by ``cache_client.set`` and are never
-        registered into the ``idx_pattern:*`` sets that
-        ``invalidate_by_pattern`` reads (only ``core/utils/cache/decorator.py``
-        registers), so an index-based purge would delete nothing and serve
-        stale decisions for the full ``CACHE_TTL``. What this does remove is
-        the ROUND TRIPS: every page is collected first and all keys are
-        deleted in ONE pipelined command, instead of a ``delete`` per SCAN
-        page.
-        """
+        """Purge one registry row's per-tenant decisions fleet-wide (F1)."""
+        global _flag_invalidation_epoch
+        _flag_invalidation_epoch += 1
         client = cache_client.client
         if client is None:
             return

@@ -27,11 +27,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.app.core.db.scoped import execute_scoped
 from src.app.core.logger import get_logger
 from src.app.core.security.jwt_service import subject_log_ref
-from src.app.modules.users.cache import UserCacheInvalidator
+from src.app.modules.users.cache import UserCacheInvalidator, get_auth_info_epoch
 from src.app.modules.users.cache_keys import (
     _user_auth_cache_key,
     _user_cache_key,
@@ -39,6 +41,7 @@ from src.app.modules.users.cache_keys import (
     _user_username_cache_key,
 )
 from src.app.modules.users.crud import crud_users
+from src.app.modules.users.models import User
 from src.app.modules.users.schemas import UserAuthInfo, UserRead
 from src.app.shared.exceptions import ModelNotFoundError
 
@@ -84,13 +87,21 @@ class UserDirectory:
         if cached:
             return cached
 
+        # P1-6 (22.3): Snapshot the invalidation epoch BEFORE the DB query so a
+        # concurrent deactivation/deletion/credential-change invalidation cannot
+        # be overwritten by this in-flight read.
+        epoch_before = get_auth_info_epoch()
         user_with_tier = await crud_users.get_user_with_tier_eager(
             db=self.db, username=username, email=email, tenant_id=tenant_id
         )
         if not user_with_tier:
             return None
 
-        await UserCacheInvalidator.cache_user_auth_info(cache_key, user_with_tier)
+        await UserCacheInvalidator.cache_user_auth_info(
+            cache_key,
+            user_with_tier,
+            expected_epoch=epoch_before,
+        )
         return user_with_tier
 
     async def auth_info(
@@ -160,14 +171,19 @@ class UserDirectory:
         return None
 
     async def by_username(self, username: str) -> UserRead:
-        """Cached lookup by username, raises when missing (moved from
-        ``UserService.get_by_username``)."""
-        cached = await UserCacheInvalidator.get_cached_user(_user_username_cache_key(username))
+        """Cached lookup by username, raises when missing (case-insensitive, P1-6 22.2)."""
+        normalized = username.strip().lower()
+        cached = await UserCacheInvalidator.get_cached_user(_user_username_cache_key(normalized))
         if cached:
-            logger.debug("user_lookup_cache_hit", lookup="by_username", user_ref=subject_log_ref(username))
+            logger.debug("user_lookup_cache_hit", lookup="by_username", user_ref=subject_log_ref(normalized))
             return UserRead.model_validate(cached)
 
-        db_user = await crud_users.get(db=self.db, username=username, is_deleted=False)
+        res = await execute_scoped(
+            select(User).where(func.lower(User.username) == normalized, User.is_deleted.is_(False)).limit(1),
+            db=self.db,
+            model=User,
+        )
+        db_user = res.scalar_one_or_none()
         if db_user is None:
             raise ModelNotFoundError("User", username)
 
@@ -175,15 +191,19 @@ class UserDirectory:
         return UserRead.model_validate(db_user)
 
     async def by_email(self, email: str) -> UserRead:
-        """Cached lookup by email, raises when missing (the raise-semantic
-        half of the old ``UserService.get_by_email``; enumeration-safe
-        callers catch ``ModelNotFoundError``)."""
-        cached = await UserCacheInvalidator.get_cached_user(_user_email_cache_key(email))
+        """Cached lookup by email, raises when missing (case-insensitive, P1-6 22.2)."""
+        normalized = email.strip().lower()
+        cached = await UserCacheInvalidator.get_cached_user(_user_email_cache_key(normalized))
         if cached:
-            logger.debug("user_lookup_cache_hit", lookup="by_email", user_ref=subject_log_ref(email))
+            logger.debug("user_lookup_cache_hit", lookup="by_email", user_ref=subject_log_ref(normalized))
             return UserRead.model_validate(cached)
 
-        db_user = await crud_users.get(db=self.db, email=email, is_deleted=False)
+        res = await execute_scoped(
+            select(User).where(func.lower(User.email) == normalized, User.is_deleted.is_(False)).limit(1),
+            db=self.db,
+            model=User,
+        )
+        db_user = res.scalar_one_or_none()
         if db_user is None:
             raise ModelNotFoundError("User", email)
 

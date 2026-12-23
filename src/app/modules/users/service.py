@@ -531,7 +531,10 @@ class UserService:
         # UserUpdate.normalize_email normalises email on update (already
         # lowercase); ``lower()`` also covers rows that predate that validator.
         reason = InvalidationReason.PROFILE_EDIT
-        if values.email is not None and values.email != db_email:
+        email_changed = values.email is not None and values.email.lower() != (db_email or "").lower()
+        username_changed = values.username is not None and values.username.lower() != (db_username or "").lower()
+
+        if email_changed and values.email is not None:
             reason = InvalidationReason.CREDENTIAL_CHANGE
             tenant_id_val = get_user_attr(db_user, "tenant_id")
             if await self._email_taken(
@@ -542,7 +545,7 @@ class UserService:
                 raise DuplicateError("email", values.email)
 
         # Check duplicate username if changing (exclude soft-deleted users)
-        if values.username is not None and values.username != db_username:
+        if username_changed and values.username is not None:
             reason = InvalidationReason.CREDENTIAL_CHANGE
             tenant_id_val = get_user_attr(db_user, "tenant_id")
             if await self._username_taken(
@@ -552,22 +555,39 @@ class UserService:
             ):
                 raise DuplicateError("username", values.username)
 
-        # P1-1: write by PK, not username. FastCRUD's pre-flight COUNT doesn't
-        # filter ``is_deleted``, while ``uq_user_username_tenant`` is a partial
-        # index ``(username, tenant_id) WHERE is_deleted = false`` (username
-        # recycling — documented feature, see 01_foundation.py). A soft-deleted
-        # row still counts, so a recycled username raised
-        # ``MultipleResultsFound`` and 500'd. The row above is already
-        # resolved (is_deleted=False, tenant-matched, ownership-checked), so
-        # its PK identifies exactly one row and the ambiguity disappears —
-        # no extra query.
+        # P1-1: write by PK, not username.
+        # P1-6 (22.1): Reset is_email_verified=False on email change, catch
+        # concurrent IntegrityError -> DuplicateError, and invalidate BOTH old
+        # and new email/username identity caches.
         db_user_id = get_user_attr(db_user, "id")
-        await self.crud.update(db=self.db, object=values, id=db_user_id, commit=False)
+        update_payload: dict[str, Any] = values.model_dump(exclude_unset=True)
+        if email_changed:
+            update_payload["is_email_verified"] = False
+
+        try:
+            await self.crud.update(db=self.db, object=values if not email_changed else update_payload, id=db_user_id, commit=False)
+        except IntegrityError as exc:
+            await self.db.rollback()
+            raise DuplicateError("user", "A user with this email or username already exists.") from exc
 
         # 1B: seam owns SQL bump + commit + cache — a credential change
         # can never bump twice or diverge Redis from the DB.
         tenant_id_val = get_user_attr(db_user, "tenant_id")
         await self.invalidate_sessions(db_user, reason, tenant_id=tenant_id_val, commit=True)
+
+        if email_changed or username_changed:
+            updated_identity = {
+                "id": db_user_id,
+                "email": values.email if email_changed else db_email,
+                "username": values.username if username_changed else db_username,
+                "tenant_id": tenant_id_val,
+                "token_version": get_user_attr(db_user, "token_version", 0),
+            }
+            await self._invalidate_user_cache(
+                updated_identity,
+                bump_token_version=False,
+                reason=InvalidationReason.PROFILE_EDIT,
+            )
         return {"message": "User updated"}
 
     async def update_password_hash(self, user_id: int, hashed_password: str) -> None:

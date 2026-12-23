@@ -3,6 +3,7 @@
 from typing import Any, cast
 
 from fastcrud import compute_offset, paginated_response
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.cache.client import cache_client
@@ -132,7 +133,9 @@ class RateLimitService(BaseService[RateLimit]):
         # the claim's TTL and the waiter's patience, so a waiter gave up at the
         # exact moment the claim became claimable by someone else.
         async def _fetch() -> dict[str, Any]:
-            data = await self.get_page_with_total(tier_id=tier_id)
+            # P1-6 (21.3): Pass limit=None so tiers with >100 custom rules are
+            # not silently truncated by BaseService's default limit=100.
+            data = await self.get_page_with_total(tier_id=tier_id, limit=None)
             return cast(dict[str, Any], data)
 
         return cast(
@@ -191,9 +194,13 @@ class RateLimitService(BaseService[RateLimit]):
             raise DuplicateError("path", f"Rate limit for path '{rate_limit_dict['path']}' already exists in this tier")
 
         rate_limit_internal = RateLimitCreateInternal(**rate_limit_dict)
-        created_rate_limit = await self.crud.create(
-            db=self.db, object=rate_limit_internal, schema_to_select=RateLimitRead
-        )
+        try:
+            created_rate_limit = await self.crud.create(
+                db=self.db, object=rate_limit_internal, schema_to_select=RateLimitRead
+            )
+        except IntegrityError as exc:
+            await self.db.rollback()
+            raise DuplicateError("rate_limit", rate_limit_dict["name"]) from exc
 
         if created_rate_limit is None:
             raise ModelNotFoundError("RateLimit", "new")
@@ -307,7 +314,20 @@ class RateLimitService(BaseService[RateLimit]):
             if name_exists:
                 raise DuplicateError("name", values.name)
 
-        await self.crud.update(db=self.db, object=values, id=rate_limit_id, tier_id=db_tier.id)
+        # P1-6 (21.3): Guard duplicate (tier_id, path) on update as well as create.
+        current_path = (
+            db_rate_limit.get("path") if isinstance(db_rate_limit, dict) else getattr(db_rate_limit, "path", None)
+        )
+        if values.path and values.path != current_path:
+            path_exists = await self.crud.exists(db=self.db, tier_id=db_tier.id, path=values.path)
+            if path_exists:
+                raise DuplicateError("path", f"Rate limit for path '{values.path}' already exists in this tier")
+
+        try:
+            await self.crud.update(db=self.db, object=values, id=rate_limit_id, tier_id=db_tier.id)
+        except IntegrityError as exc:
+            await self.db.rollback()
+            raise DuplicateError("rate_limit", values.name or values.path or str(rate_limit_id)) from exc
 
         # Invalidate cache for this tier
         await self._invalidate_tier_rate_limits_cache(db_tier.id)

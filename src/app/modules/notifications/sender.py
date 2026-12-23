@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, time
@@ -73,16 +72,19 @@ async def check_email_rate_limit(
         rate_limit_key_min = f"notif:min:{bucket}:{tenant_id}"
         rate_limit_key_hour = f"notif:hour:{bucket}:{tenant_id}"
     else:
-        rate_limit_key_min = f"notif:min:{bucket}:global:{to_email}"
-        rate_limit_key_hour = f"notif:hour:{bucket}:global:{to_email}"
+        # P1-6 (18.4): Normalize email to lowercase so case variations share one bucket.
+        normalized_email = to_email.strip().lower()
+        rate_limit_key_min = f"notif:min:{bucket}:global:{normalized_email}"
+        rate_limit_key_hour = f"notif:hour:{bucket}:global:{normalized_email}"
 
-    (is_limited_min, _, retry_after_min, _), (is_limited_hour, _, retry_after_hour, _) = await asyncio.gather(
-        consume_fn(rate_limit_key_min, per_min, min_window),
-        consume_fn(rate_limit_key_hour, per_hour, hour_window),
-    )
+    # P1-6 (18.4): Check minute quota BEFORE hourly quota so rejected retries
+    # during a per-minute throttle do not drain the hourly budget.
+    is_limited_min, _, retry_after_min, _ = await consume_fn(rate_limit_key_min, per_min, min_window)
     if is_limited_min:
         log.warning("notification_rate_limit_exceeded_min", tenant_id=str(tenant_id), bucket=bucket)
         return (f"{per_min} emails per minute", _refusal_wait(retry_after_min, min_window))
+
+    is_limited_hour, _, retry_after_hour, _ = await consume_fn(rate_limit_key_hour, per_hour, hour_window)
     if is_limited_hour:
         log.warning("notification_rate_limit_exceeded_hour", tenant_id=str(tenant_id), bucket=bucket)
         return (f"{per_hour} emails per hour", _refusal_wait(retry_after_hour, hour_window))
@@ -183,8 +185,30 @@ async def should_send_notification(
         try:
             start_time = time.fromisoformat(prefs.quiet_hours_start)
             end_time = time.fromisoformat(prefs.quiet_hours_end)
-            current_time_only = now.time()
-            if start_time < end_time:
+            # P1-6 (18.3): Convert current timestamp to the user's configured
+            # timezone (stored in prefs.preferences["timezone"] or prefs.timezone).
+            eval_now = now
+            raw_prefs = getattr(prefs, "preferences", None)
+            tz_name = getattr(prefs, "timezone", None) or (
+                raw_prefs.get("timezone") if isinstance(raw_prefs, dict) else None
+            )
+            if isinstance(tz_name, str) and tz_name.strip() and tz_name.strip().upper() != "UTC":
+                from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+                try:
+                    tz_obj = ZoneInfo(tz_name.strip())
+                    if eval_now.tzinfo is None:
+                        eval_now = eval_now.replace(tzinfo=UTC)
+                    eval_now = eval_now.astimezone(tz_obj)
+                except (ZoneInfoNotFoundError, ValueError):
+                    log.warning("invalid_quiet_hours_timezone", user_id=user_id, timezone=tz_name)
+
+            current_time_only = eval_now.time()
+            # P1-6 (18.3): Equal start/end means a zero-length window (never
+            # block 100% of notifications via the overnight else-branch).
+            if start_time == end_time:
+                in_quiet_hours = False
+            elif start_time < end_time:
                 in_quiet_hours = start_time <= current_time_only < end_time
             else:
                 in_quiet_hours = current_time_only >= start_time or current_time_only < end_time

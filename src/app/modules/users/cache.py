@@ -83,7 +83,38 @@ async def _write_batch_poison_marker(client: Any, marker_key: str) -> None:
 _AUTH_INFO_L1_TTL = 8.0
 _AUTH_INFO_L1_MAXSIZE = 2048
 _AUTH_INFO_L1_INVALIDATION_CHANNEL = "user_auth:l1_invalidate"
-_auth_info_l1: TTLCache[str, dict[str, Any]] = TTLCache(maxsize=_AUTH_INFO_L1_MAXSIZE, ttl=_AUTH_INFO_L1_TTL)
+_auth_info_epoch: int = 0
+
+
+class _EpochTrackingAuthTTLCache(TTLCache[str, dict[str, Any]]):
+    """TTLCache that bumps ``_auth_info_epoch`` on every pop/clear (local or Pub/Sub, P1-6 22.3)."""
+
+    def pop(self, key: str, *args: Any) -> Any:  # type: ignore[override]
+        global _auth_info_epoch
+        _auth_info_epoch += 1
+        return super().pop(key, *args)
+
+    def clear(self) -> None:
+        global _auth_info_epoch
+        _auth_info_epoch += 1
+        super().clear()
+
+
+def get_auth_info_epoch() -> int:
+    """Return the current process-local auth-info invalidation epoch (P1-6 22.3)."""
+    return _auth_info_epoch
+
+
+def bump_auth_info_epoch() -> int:
+    """Advance the auth-info invalidation epoch so in-flight fills skip write-back."""
+    global _auth_info_epoch
+    _auth_info_epoch += 1
+    return _auth_info_epoch
+
+
+_auth_info_l1: TTLCache[str, dict[str, Any]] = _EpochTrackingAuthTTLCache(
+    maxsize=_AUTH_INFO_L1_MAXSIZE, ttl=_AUTH_INFO_L1_TTL
+)
 
 # I11: seam self-registers with the central L1 registry, so the lifespan
 # starts/stops all listeners without per-module imports. The drop-everything
@@ -176,12 +207,14 @@ class UserCacheInvalidator:
             return None
 
         with cache_guard("user_get", cache_key=cache_key):
+            epoch_before = _auth_info_epoch
             cached = await client.get(cache_key)
             if cached:
                 result: dict[str, Any] = json_loads(cached)
                 if cache_key.startswith(f"{AUTH_INFO_CACHE_PREFIX}:"):
                     assert_user_payload_shape(result)
-                    _auth_info_l1[cache_key] = _two_level_copy(result)
+                    if _auth_info_epoch == epoch_before:
+                        _auth_info_l1[cache_key] = _two_level_copy(result)
                 return result
         return None
 
@@ -233,13 +266,23 @@ class UserCacheInvalidator:
                 await pipe.execute()
 
     @staticmethod
-    async def cache_user_auth_info(cache_key: str, user_with_tier: dict[str, Any]) -> None:
-        """Cache user auth info in Redis (and refresh the L1 entry)."""
-        # Writer-process visibility: populate L1 synchronously so this
-        # process never serves a stale entry it just wrote. S-4 oracle:
-        # shape-checked before storage, so non-conforming payloads fail at
-        # the writer.
+    async def cache_user_auth_info(
+        cache_key: str,
+        user_with_tier: dict[str, Any],
+        *,
+        expected_epoch: int | None = None,
+    ) -> None:
+        """Cache user auth info in Redis (and refresh the L1 entry).
+
+        P1-6 (22.3): When ``expected_epoch`` is provided and an invalidation
+        advanced ``_auth_info_epoch`` while the caller's DB read was in flight,
+        skip writing back to both L1 and Redis so a stale payload cannot
+        resurrect a deactivated or deleted user for up to 1 hour.
+        """
         assert_user_payload_shape(user_with_tier)
+        if expected_epoch is not None and _auth_info_epoch != expected_epoch:
+            logger.debug("auth_info_cache_fill_skipped_stale_epoch", cache_key=cache_key)
+            return
         _auth_info_l1[cache_key] = _two_level_copy(user_with_tier)
         client = get_redis()
         if client is None:
@@ -247,6 +290,9 @@ class UserCacheInvalidator:
 
         with cache_guard("auth_info_write", cache_key=cache_key):
             serialized = json_dumps(user_with_tier)
+            if expected_epoch is not None and _auth_info_epoch != expected_epoch:
+                _auth_info_l1.pop(cache_key, None)
+                return
             await client.setex(cache_key, AUTH_INFO_CACHE_TTL, serialized)
 
     @staticmethod

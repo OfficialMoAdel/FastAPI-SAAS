@@ -301,10 +301,17 @@ class TestUserServiceGet:
             patch("src.app.modules.users.service.get_current_tenant") as mock_tenant,
             patch.object(user_service.crud, "get", new_callable=AsyncMock) as mock_get,
         ):
-            mock_tenant.return_value = MagicMock(id=uuid.uuid4())
-            mock_get.return_value = None
+            from src.app.core.tenancy.context import TenantContext
+            from src.app.core.tenancy.lifecycle import bound_tenant
 
-            with pytest.raises(ModelNotFoundError):
+            user_service.db.execute = AsyncMock(return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=None)))
+            ctx = TenantContext(
+                tenant_id=uuid.uuid4(),
+                tenant_slug="test",
+                tenant_name="Test",
+                is_active=True,
+            )
+            with bound_tenant(ctx), pytest.raises(ModelNotFoundError):
                 await UserDirectory(user_service.db).by_username("nonexistent")
 
 
