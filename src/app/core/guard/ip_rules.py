@@ -78,12 +78,10 @@ _ip_status_epoch = 0
 class _EpochTrackingIPTTLCache(TTLCache[str, tuple[bool, bool]]):
     """TTLCache that bumps ``_ip_status_epoch`` on every drop/clear (including Pub/Sub)."""
 
-    def pop(self, key: str, default: Any = ...) -> Any:  # type: ignore[override]
+    def pop(self, *args: Any, **kwargs: Any) -> Any:
         global _ip_status_epoch
         _ip_status_epoch += 1
-        if default is ...:
-            return super().pop(key)
-        return super().pop(key, default)
+        return super().pop(*args, **kwargs)
 
     def clear(self) -> None:
         global _ip_status_epoch

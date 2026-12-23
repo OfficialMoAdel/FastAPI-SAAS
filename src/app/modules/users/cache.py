@@ -89,10 +89,10 @@ _auth_info_epoch: int = 0
 class _EpochTrackingAuthTTLCache(TTLCache[str, dict[str, Any]]):
     """TTLCache that bumps ``_auth_info_epoch`` on every pop/clear (local or Pub/Sub, P1-6 22.3)."""
 
-    def pop(self, key: str, *args: Any) -> Any:  # type: ignore[override]
+    def pop(self, *args: Any, **kwargs: Any) -> Any:
         global _auth_info_epoch
         _auth_info_epoch += 1
-        return super().pop(key, *args)
+        return super().pop(*args, **kwargs)
 
     def clear(self) -> None:
         global _auth_info_epoch

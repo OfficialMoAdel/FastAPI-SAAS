@@ -380,12 +380,14 @@ def import_l1_core_owner_modules() -> None:
     for "every module that declares an L1", and scanning would reintroduce the
     silent publish-into-the-void failure the registry exists to prevent.
     """
-    from src.app.core.guard import ip_rules as _ip_rules  # noqa: F401
-    from src.app.core.rbac import dependencies as _rbac_deps  # noqa: F401
-    from src.app.core.resilience import registry as _cb_registry  # noqa: F401
-    from src.app.core.security import auto_ban as _auto_ban  # noqa: F401
-    from src.app.core.security import rate_limit_cache as _rate_limit_cache  # noqa: F401
-    from src.app.core.tenancy import cache as _tenancy_cache  # noqa: F401
+    from src.app.core.guard import ip_rules as _ip_rules
+    from src.app.core.rbac import dependencies as _rbac_deps
+    from src.app.core.resilience import registry as _cb_registry
+    from src.app.core.security import auto_ban as _auto_ban
+    from src.app.core.security import rate_limit_cache as _rate_limit_cache
+    from src.app.core.tenancy import cache as _tenancy_cache
+
+    _ = (_ip_rules, _rbac_deps, _cb_registry, _auto_ban, _rate_limit_cache, _tenancy_cache)
 
 
 __all__ = [

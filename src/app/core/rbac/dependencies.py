@@ -72,10 +72,10 @@ class _EpochTrackingTTLCache(TTLCache[tuple[int, str], int]):
     skips writing back stale permissions.
     """
 
-    def pop(self, key: tuple[int, str], *args: Any) -> Any:  # type: ignore[override]
+    def pop(self, *args: Any, **kwargs: Any) -> Any:
         global _bitmask_epoch
         _bitmask_epoch += 1
-        return super().pop(key, *args)
+        return super().pop(*args, **kwargs)
 
     def clear(self) -> None:
         global _bitmask_epoch

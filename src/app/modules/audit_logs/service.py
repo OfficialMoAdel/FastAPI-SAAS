@@ -869,8 +869,9 @@ async def _isolate_poison_audit_rows(
 
     if poison_payloads:
         try:
-            await client.rpush(AUDIT_LOG_DEAD_LETTER_KEY, *poison_payloads)  # type: ignore[misc]
-            await client.ltrim(AUDIT_LOG_DEAD_LETTER_KEY, -AUDIT_LOG_BUFFER_MAXLEN, -1)  # type: ignore[misc]
+            redis_any: Any = client
+            await redis_any.rpush(AUDIT_LOG_DEAD_LETTER_KEY, *poison_payloads)
+            await redis_any.ltrim(AUDIT_LOG_DEAD_LETTER_KEY, -AUDIT_LOG_BUFFER_MAXLEN, -1)
             logger.error(
                 "audit_logs_poison_rows_quarantined",
                 quarantined=len(poison_payloads),

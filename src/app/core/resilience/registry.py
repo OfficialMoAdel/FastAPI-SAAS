@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from src.app.core.cache.invalidation_channel import InvalidationChannel
+from src.app.core.cache.l1 import register_l1_channel
 from src.app.core.logger import get_logger
 from src.app.core.utils.circuit_breaker import (
     CircuitBreaker,
@@ -370,9 +372,6 @@ def _on_circuit_breaker_reset_message(payload: str) -> None:
     else:
         registry.reset_local(payload)
 
-
-from src.app.core.cache.invalidation_channel import InvalidationChannel  # noqa: E402
-from src.app.core.cache.l1 import register_l1_channel  # noqa: E402
 
 _circuit_breaker_reset_channel = register_l1_channel(
     "circuit_breaker_reset",

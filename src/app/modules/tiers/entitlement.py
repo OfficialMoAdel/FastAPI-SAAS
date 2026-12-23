@@ -135,13 +135,15 @@ async def resolve_path_limit(
 
     # P2-4 (21.4): Check the tier rate-limit policy cache first, and guard DB
     # fallback queries with db_circuit_guard() so DB outages fail fast.
+    from redis.exceptions import RedisError
+
     from src.app.core.cache.client import cache_client
     from src.app.core.resilience.db_circuit_breaker import db_circuit_guard
 
     if cache_client.client is not None:
         try:
             cached = await cache_client.get_json(f"rate_limits:tier:{tier_id}")
-        except Exception:  # noqa: BLE001 - fall through to DB on cache read failure
+        except (RedisError, OSError, ValueError, TypeError, RuntimeError, TimeoutError):
             cached = None
         if isinstance(cached, dict) and isinstance(cached.get("data"), list):
             for entry in cached["data"]:

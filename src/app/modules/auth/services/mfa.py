@@ -27,6 +27,7 @@ from src.app.core.config import settings
 from src.app.core.redis_provider import get_redis
 from src.app.core.security import get_mfa_pending_token_manager
 from src.app.core.security.budgets import Identity, SecurityAction, check
+from src.app.core.security.encryption import register_encryption_reset_hook as _register_enc_reset
 from src.app.core.utils.ip_utils import get_client_ip
 from src.app.modules.audit_logs import AuditGuarantee, audit
 from src.app.modules.auth.crud import crud_mfa_methods
@@ -1144,7 +1145,5 @@ def get_mfa_service() -> MFAService:
     """
     return MFAService()
 
-
-from src.app.core.security.encryption import register_encryption_reset_hook as _register_enc_reset  # noqa: E402
 
 _register_enc_reset(MFAService.reset_fernet_cache)

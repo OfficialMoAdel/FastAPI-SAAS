@@ -223,7 +223,7 @@ async def _dispose_engine() -> None:
             continue
         try:
             await engine.dispose()
-        except Exception as exc:  # noqa: BLE001 - shutdown teardown must dispose remaining pools
+        except (SQLAlchemyError, OSError, RuntimeError, TimeoutError) as exc:
             logger.warning("engine_dispose_failed", engine=label, error=str(exc))
     db_module._async_engine = None
     db_module._audit_engine = None
@@ -387,9 +387,11 @@ def import_l1_owner_modules() -> None:
     from src.app.core.cache.l1 import import_l1_core_owner_modules
 
     import_l1_core_owner_modules()
-    from src.app.clients.billing import stripe as _stripe_client  # noqa: F401
-    from src.app.modules.rbac import RoleService as _RoleService  # noqa: F401
-    from src.app.modules.users import cache as _users_cache  # noqa: F401
+    from src.app.clients.billing import stripe as _stripe_client
+    from src.app.modules.rbac import RoleService as _RoleService
+    from src.app.modules.users import cache as _users_cache
+
+    _ = (_stripe_client, _RoleService, _users_cache)
 
 
 async def _load_security_runtime_config() -> None:

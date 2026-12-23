@@ -444,7 +444,8 @@ class GDPRService:
             return
         try:
             index_key = f"webhook:tenant_endpoints:{tenant_id}"
-            members = await redis_client.smembers(index_key)  # type: ignore[misc]
+            redis_any: Any = redis_client
+            members = await redis_any.smembers(index_key)
             keys = [k.decode("utf-8") if isinstance(k, bytes) else str(k) for k in (members or set())]
             keys.append(index_key)
             async with redis_client.pipeline(transaction=False) as pipe:

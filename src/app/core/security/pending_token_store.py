@@ -5,6 +5,7 @@ from typing import Any
 
 import orjson
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 
 class PendingTokenStore:
@@ -73,7 +74,7 @@ class PendingTokenStore:
         # challenges never leave orphaned claim keys in Redis.
         try:
             await self._redis.delete(self._claim_key(token))
-        except Exception:  # noqa: BLE001 - best-effort cleanup of companion claim key
+        except (RedisError, OSError, RuntimeError, TimeoutError):
             pass
 
         try:
@@ -194,6 +195,6 @@ class PendingTokenStore:
         # (separate call stays Redis Cluster slot-safe).
         try:
             await self._redis.delete(self._claim_key(token))
-        except Exception:  # noqa: BLE001 - best-effort cleanup of companion claim key
+        except (RedisError, OSError, RuntimeError, TimeoutError):
             pass
         return int(result) > 0 if result is not None else False

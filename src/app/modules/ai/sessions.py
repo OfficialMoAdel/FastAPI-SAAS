@@ -44,6 +44,8 @@ _SESSION_LOCK_TTL_SECONDS = 10
 
 @asynccontextmanager
 async def _session_quota_lock(tenant_id: Any, user_id: int):
+    from redis.exceptions import RedisError
+
     from src.app.core.cache.client import cache_client
 
     local_key = (str(tenant_id), int(user_id))
@@ -56,7 +58,7 @@ async def _session_quota_lock(tenant_id: Any, user_id: int):
             for _ in range(10):
                 try:
                     acquired = await cache_client.set_nx(redis_lock_key, candidate, _SESSION_LOCK_TTL_SECONDS)
-                except Exception:  # noqa: BLE001 - best-effort distributed guard
+                except (RedisError, OSError, RuntimeError, TimeoutError):
                     acquired = None
                     break
                 if acquired:
