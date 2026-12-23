@@ -136,14 +136,17 @@ async def create_and_enqueue_notification(
             else:
                 log.info("email_queued", notification_id=str(notification.id), template=template_name)
         except Exception as e:
+            # P0-C2 (18.2): Keep transient enqueue failures PENDING (with error_kind
+            # recorded for diagnostics) so recover_stuck_notifications rescues them
+            # once Redis/ARQ recovers instead of permanently abandoning them as FAILED.
             log.error("failed_to_enqueue_email_task", notification_id=str(notification.id), error=str(e))
-            notification.status = NotificationStatus.FAILED
+            notification.status = NotificationStatus.PENDING
             notification.error_message = f"Enqueue error: {e}"
             notification.error_kind = ERROR_KIND_ENQUEUE_ERROR
             await db.commit()
     else:
         log.warning("arq_queue_not_available", notification_id=str(notification.id))
-        notification.status = NotificationStatus.FAILED
+        notification.status = NotificationStatus.PENDING
         notification.error_message = "ARQ queue not available"
         notification.error_kind = ERROR_KIND_QUEUE_UNAVAILABLE
         await db.commit()

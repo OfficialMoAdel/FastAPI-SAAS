@@ -132,7 +132,7 @@ class S3Storage(StorageProvider):
             if hasattr(file, "seek"):
                 await asyncio.to_thread(file.seek, 0)
 
-            from botocore.config import TransferConfig
+            from boto3.s3.transfer import TransferConfig
 
             transfer_config = TransferConfig(
                 multipart_threshold=5 * 1024 * 1024,  # 5MB threshold for multipart upload

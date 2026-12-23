@@ -50,8 +50,37 @@ def subject_log_ref(subject: str | None) -> str:
     return hmac.new(_log_subject_pepper(), subject.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
 
 
-async def _check_db_fallback(jti: str | None, token: str) -> bool | None:
-    """Singleflight DB blacklist lookup during Redis outage (runs on its own short-lived session)."""
+def _resolve_blacklist_tenant_id(token: str, explicit_tenant_id: str | None) -> str | None:
+    """Resolve a valid UUID tenant_id string for RLS-scoped blacklist DB lookup."""
+    from uuid import UUID
+
+    candidate: Any = explicit_tenant_id
+    if candidate is None and token:
+        from src.app.core.security.jwt_utils import extract_claim_unverified
+
+        candidate = extract_claim_unverified(token, "tenant_id")
+    if candidate is None:
+        return None
+    try:
+        return str(UUID(str(candidate)))
+    except (ValueError, TypeError):
+        return None
+
+
+async def _check_db_fallback(
+    jti: str | None,
+    token: str,
+    tenant_id: str | None = None,
+) -> bool | None:
+    """Singleflight DB blacklist lookup during Redis outage (runs on its own short-lived session).
+
+    P0-B (16.4): ``token_blacklist`` is protected by PostgreSQL FORCE ROW LEVEL
+    SECURITY. On tenant-exempt routes (``NO_TENANT``), a raw ``local_session()``
+    checkout sets ``app.current_tenant_id = ''``, hiding all rows and returning
+    ``False`` for revoked tokens. Bind ``rls_context`` from the token's
+    ``tenant_id`` claim when present, or use an audited ``bypass_rls`` when
+    absent (e.g. tenant-less superuser tokens).
+    """
     fallback_cache = _jwt_svc_attr("_db_fallback_cache", _db_fallback_cache)
     in_flight = _jwt_svc_attr("_in_flight_db_checks", _in_flight_db_checks)
     lock = _jwt_svc_attr("_db_fallback_lock", _db_fallback_lock)
@@ -63,6 +92,8 @@ async def _check_db_fallback(jti: str | None, token: str) -> bool | None:
         if cache_key in fallback_cache:
             return bool(fallback_cache[cache_key])
 
+        resolved_tenant_id = _resolve_blacklist_tenant_id(token, tenant_id)
+
         async with lock:
             if cache_key in fallback_cache:
                 return bool(fallback_cache[cache_key])
@@ -72,20 +103,27 @@ async def _check_db_fallback(jti: str | None, token: str) -> bool | None:
 
                 async def _check_db() -> bool:
                     from src.app.core.db.database import local_session
+                    from src.app.core.db.rls import bypass_rls, rls_context
 
                     async with local_session() as session:
-                        _is_bl = False
-                        if jti:
-                            _is_bl = await crud.exists(session, token=f"jti:{jti}")
-                        if not _is_bl:
-                            _is_bl = await crud.exists(session, token=token)
-                        return _is_bl
+                        scope_cm = (
+                            rls_context(session, resolved_tenant_id)
+                            if resolved_tenant_id is not None
+                            else bypass_rls(session, reason="Token blacklist DB fallback lookup")
+                        )
+                        async with scope_cm:
+                            _is_bl = False
+                            if jti:
+                                _is_bl = await crud.exists(session, token=f"jti:{jti}")
+                            if not _is_bl:
+                                _is_bl = await crud.exists(session, token=token)
+                            return _is_bl
 
                 task = asyncio.create_task(_check_db())
                 in_flight[cache_key] = task
 
         try:
-            is_blacklisted = bool(await task)
+            is_blacklisted = bool(await asyncio.shield(task))
             if is_blacklisted:
                 fallback_cache[cache_key] = True
             return is_blacklisted

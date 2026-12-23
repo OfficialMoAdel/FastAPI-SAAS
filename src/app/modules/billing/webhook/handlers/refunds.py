@@ -12,6 +12,7 @@ from src.app.clients.billing import StripeEvent
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.modules.billing import webhook as _pkg
+from src.app.modules.billing.lifecycle import extract_invoice_subscription_id
 from src.app.modules.billing.models import BillingRecord
 from src.app.modules.billing.schemas import (
     BillingRecordCreateInternal,
@@ -62,7 +63,7 @@ async def handle_charge_refunded(event: StripeEvent) -> None:
             # retrieve_invoice, and this tenant-less read needs exactly the
             # platform fallback, nothing more.
             invoice = await get_payment_gateway().retrieve_invoice(stripe_invoice_id)
-            stripe_subscription_id = cast(dict[str, Any], invoice).get("subscription")
+            stripe_subscription_id = extract_invoice_subscription_id(cast(dict[str, Any], invoice))
         except StripeError as e:
             _pkg.logger.error("Error retrieving invoice", error=e)
             raise ValueError(f"Failed to retrieve invoice {stripe_invoice_id} from Stripe") from e

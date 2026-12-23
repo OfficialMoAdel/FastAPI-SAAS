@@ -14,7 +14,7 @@ from typing import Any
 from uuid import UUID
 
 from redis.exceptions import RedisError
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.db.rls import bypass_rls
@@ -32,6 +32,7 @@ from src.app.modules.auth.models import (
     MFAMethod,
     PasskeyCredential,
     PasswordResetToken,
+    TenantSSOProvider,
     UserSSOConnection,
 )
 from src.app.modules.billing.models import BillingRecord, SubscriptionPlan, UserSubscription
@@ -49,10 +50,55 @@ from src.app.shared.exceptions import ModelNotFoundError
 logger = get_logger(__name__)
 
 _AUDIT_EXPORT_LIMIT = 1000
+_PII_AUDIT_DETAIL_KEYS: frozenset[str] = frozenset(
+    {
+        "email",
+        "to_email",
+        "invitee_email",
+        "provider_email",
+        "username",
+        "ip",
+        "ip_address",
+        "user_agent",
+    }
+)
+_REDACTED = "[REDACTED]"
 
 
 def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt is not None else None
+
+
+def _redact_audit_details(value: Any, *, known_pii: frozenset[str]) -> tuple[Any, bool]:
+    """Recursively redact PII keys and known user identifiers inside ``AuditLog.details`` (P0-C2 12.2)."""
+    if isinstance(value, dict):
+        changed = False
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if isinstance(k, str) and k.lower() in _PII_AUDIT_DETAIL_KEYS:
+                if v is not None and v != _REDACTED:
+                    changed = True
+                out[k] = _REDACTED if v is not None else None
+                continue
+            new_v, child_changed = _redact_audit_details(v, known_pii=known_pii)
+            if child_changed:
+                changed = True
+            out[k] = new_v
+        return out, changed
+    if isinstance(value, list):
+        changed = False
+        out_list: list[Any] = []
+        for item in value:
+            new_item, child_changed = _redact_audit_details(item, known_pii=known_pii)
+            if child_changed:
+                changed = True
+            out_list.append(new_item)
+        return out_list, changed
+    if isinstance(value, str) and value and known_pii:
+        lowered = value.lower()
+        if lowered in known_pii or any(token in lowered for token in known_pii if "@" in token):
+            return _REDACTED, True
+    return value, False
 
 
 class GDPRService:
@@ -274,6 +320,96 @@ class GDPRService:
         )
         return bundle
 
+    async def _reconcile_tenant_storage_quota(
+        self,
+        tenant_id: UUID,
+        *,
+        file_count_delta: int,
+        size_bytes_delta: int,
+    ) -> None:
+        """Decrement denormalized tenant storage counters cleanly, flooring at 0 (SQLite + PostgreSQL)."""
+        if file_count_delta <= 0 and size_bytes_delta <= 0:
+            return
+        current_count = func.coalesce(Tenant.file_count, 0)
+        current_bytes = func.coalesce(Tenant.storage_usage_bytes, 0)
+        await self.db.execute(
+            update(Tenant)
+            .where(Tenant.id == tenant_id)
+            .values(
+                file_count=case(
+                    (current_count > file_count_delta, current_count - file_count_delta),
+                    else_=0,
+                ),
+                storage_usage_bytes=case(
+                    (current_bytes > size_bytes_delta, current_bytes - size_bytes_delta),
+                    else_=0,
+                ),
+            )
+        )
+
+    async def _purge_physical_storage_objects(
+        self,
+        tenant_id: UUID,
+        storage_paths: list[str],
+    ) -> None:
+        """Best-effort post-commit deletion of physical storage objects (P0-C2 12.1)."""
+        if not storage_paths:
+            return
+        from src.app.modules.storage.admin import StorageAdminService
+        from src.app.modules.storage.errors import InvalidCredentialsError, StorageNotConfiguredError
+
+        try:
+            resolved = await StorageAdminService(self.db).resolve(tenant_id)
+        except (StorageNotConfiguredError, InvalidCredentialsError, OSError, RuntimeError, TimeoutError) as exc:
+            logger.warning(
+                "gdpr_storage_purge_provider_unavailable",
+                tenant_id=str(tenant_id),
+                file_count=len(storage_paths),
+                error=str(exc),
+            )
+            return
+
+        for path in storage_paths:
+            try:
+                res = await resolved.provider.delete(path)
+                if hasattr(res, "success") and not res.success:
+                    logger.warning(
+                        "gdpr_storage_object_delete_failed",
+                        tenant_id=str(tenant_id),
+                        storage_path=path,
+                        error=getattr(res, "error", "unknown"),
+                    )
+            except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                logger.warning(
+                    "gdpr_storage_object_delete_error",
+                    tenant_id=str(tenant_id),
+                    storage_path=path,
+                    error=str(exc),
+                )
+
+    async def _invalidate_webhook_endpoints_cache(self, tenant_id: UUID) -> None:
+        """Drop Redis active-webhook-endpoints cache for an offboarded tenant (P0-C2 12.2)."""
+        from src.app.core.redis_provider import get_redis
+
+        redis_client = get_redis()
+        if redis_client is None:
+            return
+        try:
+            index_key = f"webhook:tenant_endpoints:{tenant_id}"
+            members = await redis_client.smembers(index_key)  # type: ignore[misc]
+            keys = [k.decode("utf-8") if isinstance(k, bytes) else str(k) for k in (members or set())]
+            keys.append(index_key)
+            async with redis_client.pipeline(transaction=False) as pipe:
+                for key in keys:
+                    pipe.delete(key)
+                await pipe.execute()
+        except (RedisError, OSError, RuntimeError, TimeoutError) as exc:
+            logger.warning(
+                "gdpr_webhook_cache_invalidation_failed",
+                tenant_id=str(tenant_id),
+                error=str(exc),
+            )
+
     async def _post_anonymize_side_effects(
         self,
         *,
@@ -285,6 +421,8 @@ class GDPRService:
         actor_user_id: int | None,
         reason: str,
         summary: dict[str, Any],
+        extra_tenant_ids: list[UUID] | None = None,
+        storage_paths: list[str] | None = None,
     ) -> None:
         try:
             await invalidate_user_sessions(
@@ -302,8 +440,14 @@ class GDPRService:
                 explicit_token_version=token_version,
             )
             await invalidate_user_permissions_cache(user_id, tenant_id)
+            for other_tid in extra_tenant_ids or []:
+                if other_tid != tenant_id:
+                    await invalidate_user_permissions_cache(user_id, other_tid)
         except (RedisError, OSError, RuntimeError, TimeoutError) as exc:
             logger.warning("gdpr_anonymize_session_invalidation_failed", user_id=user_id, error=str(exc))
+
+        if storage_paths:
+            await self._purge_physical_storage_objects(tenant_id, storage_paths)
 
         await audit(
             action="gdpr.user_anonymized",
@@ -314,6 +458,7 @@ class GDPRService:
             details={
                 "reason": reason,
                 "credentials_revoked": summary["credentials_revoked"],
+                "files_deleted": summary.get("files_deleted", 0),
                 "notifications_scrubbed": summary["notifications_scrubbed"],
                 "audit_logs_anonymized": summary["audit_logs_anonymized"],
                 "billing_records_retained": summary["billing_records_retained"],
@@ -360,20 +505,69 @@ class GDPRService:
         user.updated_at = now
         user.token_version = int(user.token_version) + 1
 
-        # 2. Delete preferences, memberships, RBAC grants, AI personal state, and credentials.
+        # 2. Delete preferences, cross-tenant memberships/RBAC grants, files, AI state, and credentials.
         await self.db.execute(delete(UserPreferences).where(UserPreferences.user_id == user_id))
-        await self.db.execute(
-            delete(UserRole).where(
-                UserRole.tenant_id == tenant_id,
-                UserRole.user_id == user_id,
-            )
+
+        # P0-C2 (12.1): Delete user's File rows and collect storage_paths for post-commit
+        # physical object deletion, reconciling denormalized tenant quota counters.
+        user_files = list(
+            (
+                await self.db.execute(
+                    select(File.id, File.storage_path, File.size_bytes).where(
+                        File.tenant_id == tenant_id,
+                        File.user_id == user_id,
+                    )
+                )
+            ).all()
         )
-        await self.db.execute(
-            delete(TenantMembership).where(
-                TenantMembership.tenant_id == tenant_id,
-                TenantMembership.user_id == user_id,
+        user_storage_paths = [row[1] for row in user_files if row[1]]
+        user_files_bytes = sum(int(row[2] or 0) for row in user_files)
+        files_deleted = len(user_files)
+        if files_deleted > 0:
+            await self.db.execute(
+                delete(File).where(
+                    File.tenant_id == tenant_id,
+                    File.user_id == user_id,
+                )
             )
-        )
+            await self._reconcile_tenant_storage_quota(
+                tenant_id,
+                file_count_delta=files_deleted,
+                size_bytes_delta=user_files_bytes,
+            )
+
+        # P0-C2 (12.2): Purge UserRole, TenantMembership, and APIKey across ALL tenants
+        # (re-entrant bypass_rls ensures cross-tenant rows are removed under PostgreSQL RLS
+        # without stripping any outer offboard_tenant bypass).
+        extra_tenant_ids: list[UUID] = []
+        actor_ref = str(actor_user_id) if actor_user_id is not None else None
+        async with bypass_rls(
+            self.db,
+            reason="GDPR Art. 17 cross-tenant membership and role erasure",
+            user_id=actor_ref,
+        ):
+            membership_tids = list(
+                (
+                    await self.db.execute(
+                        select(TenantMembership.tenant_id).where(TenantMembership.user_id == user_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            role_tids = list(
+                (await self.db.execute(select(UserRole.tenant_id).where(UserRole.user_id == user_id)))
+                .scalars()
+                .all()
+            )
+            extra_tenant_ids = sorted(
+                {tid for tid in (*membership_tids, *role_tids) if tid is not None and tid != tenant_id},
+                key=str,
+            )
+            await self.db.execute(delete(UserRole).where(UserRole.user_id == user_id))
+            await self.db.execute(delete(TenantMembership).where(TenantMembership.user_id == user_id))
+            api_key_res = await self.db.execute(delete(APIKey).where(APIKey.user_id == user_id))
+
         await self.db.execute(
             delete(AIChatSession).where(
                 AIChatSession.tenant_id == tenant_id,
@@ -393,7 +587,7 @@ class GDPRService:
             )
         )
 
-        credentials_revoked = 0
+        credentials_revoked = int(getattr(api_key_res, "rowcount", 0) or 0)
         for cred_model in (
             MFAMethod,
             PasskeyCredential,
@@ -401,7 +595,6 @@ class GDPRService:
             PasswordResetToken,
             EmailVerificationToken,
             UserSSOConnection,
-            APIKey,
         ):
             res = await self.db.execute(
                 delete(cred_model).where(
@@ -419,13 +612,25 @@ class GDPRService:
         )
         notifications_scrubbed = int(getattr(notif_res, "rowcount", 0) or 0)
 
-        # 4. Scrub IP/user-agent from audit_logs while preserving immutable compliance entries.
-        audit_res = await self.db.execute(
-            update(AuditLog)
-            .where(AuditLog.tenant_id == tenant_id, AuditLog.user_id == user_id)
-            .values(ip_address=None, user_agent=None)
+        # 4. Scrub IP, user-agent, AND PII inside JSONB details from audit_logs (P0-C2 12.2).
+        known_pii = frozenset(v.lower() for v in (old_email, old_username) if v)
+        audit_rows = list(
+            (
+                await self.db.execute(
+                    select(AuditLog).where(AuditLog.tenant_id == tenant_id, AuditLog.user_id == user_id)
+                )
+            )
+            .scalars()
+            .all()
         )
-        audit_logs_anonymized = int(getattr(audit_res, "rowcount", 0) or 0)
+        for audit_row in audit_rows:
+            audit_row.ip_address = None
+            audit_row.user_agent = None
+            if audit_row.details is not None:
+                redacted_details, changed = _redact_audit_details(audit_row.details, known_pii=known_pii)
+                if changed:
+                    audit_row.details = redacted_details
+        audit_logs_anonymized = len(audit_rows)
 
         # 5. Count retained financial ledgers (BillingRecord & UserSubscription stay untouched).
         billing_retained = int(
@@ -453,6 +658,7 @@ class GDPRService:
             "anonymized_at": now,
             "anonymized_email": anon_email,
             "credentials_revoked": credentials_revoked,
+            "files_deleted": files_deleted,
             "notifications_scrubbed": notifications_scrubbed,
             "audit_logs_anonymized": audit_logs_anonymized,
             "billing_records_retained": billing_retained,
@@ -467,6 +673,8 @@ class GDPRService:
             "actor_user_id": actor_user_id,
             "reason": reason,
             "summary": summary,
+            "extra_tenant_ids": extra_tenant_ids,
+            "storage_paths": user_storage_paths,
         }
 
         if commit:
@@ -704,6 +912,52 @@ class GDPRService:
                     )
                     users_anonymized += 1
 
+            # 3b. P0-C2 (12.1): Delete any remaining tenant File rows (e.g. external/deleted
+            # uploaders), reset tenant storage counters, and collect paths for post-commit purge.
+            remaining_files = list(
+                (
+                    await self.db.execute(
+                        select(File.storage_path).where(File.tenant_id == tenant_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            remaining_storage_paths = [p for p in remaining_files if p]
+            if remaining_files:
+                await self.db.execute(delete(File).where(File.tenant_id == tenant_id))
+            tenant.file_count = 0
+            tenant.storage_usage_bytes = 0
+
+            # 3c. P0-C2 (12.2): Purge external multi-org members' memberships, roles, and API keys
+            # scoped to this offboarded tenant, disable all WebhookEndpoints, and delete
+            # TenantSSOProvider rows so globally-unique email_domains are released.
+            ext_member_ids = list(
+                (
+                    await self.db.execute(
+                        select(TenantMembership.user_id).where(TenantMembership.tenant_id == tenant_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            ext_role_user_ids = list(
+                (await self.db.execute(select(UserRole.user_id).where(UserRole.tenant_id == tenant_id)))
+                .scalars()
+                .all()
+            )
+            external_affected_user_ids = sorted({int(uid) for uid in (*ext_member_ids, *ext_role_user_ids)})
+
+            await self.db.execute(delete(UserRole).where(UserRole.tenant_id == tenant_id))
+            await self.db.execute(delete(TenantMembership).where(TenantMembership.tenant_id == tenant_id))
+            await self.db.execute(delete(APIKey).where(APIKey.tenant_id == tenant_id))
+            await self.db.execute(
+                update(WebhookEndpoint)
+                .where(WebhookEndpoint.tenant_id == tenant_id)
+                .values(is_active=False, updated_at=now)
+            )
+            await self.db.execute(delete(TenantSSOProvider).where(TenantSSOProvider.tenant_id == tenant_id))
+
             # 4. Count retained financial and compliance ledgers.
             billing_retained = int(
                 (
@@ -739,9 +993,25 @@ class GDPRService:
             )
             await self.db.commit()
 
-        # 6. Execute deferred per-user cache invalidation & audits ONLY after DB commit succeeded.
+        # 6. Execute deferred per-user cache invalidation, storage purges & audits ONLY after commit.
         for side_effect_ctx in deferred_side_effects:
             await self._post_anonymize_side_effects(**side_effect_ctx)
+
+        if remaining_storage_paths:
+            await self._purge_physical_storage_objects(tenant_id, remaining_storage_paths)
+
+        for ext_uid in external_affected_user_ids:
+            try:
+                await invalidate_user_permissions_cache(ext_uid, tenant_id)
+            except (RedisError, OSError, RuntimeError, TimeoutError) as exc:
+                logger.warning(
+                    "gdpr_offboard_external_rbac_invalidation_failed",
+                    tenant_id=str(tenant_id),
+                    user_id=ext_uid,
+                    error=str(exc),
+                )
+
+        await self._invalidate_webhook_endpoints_cache(tenant_id)
 
         # 7. Best-effort tenant L1/L2 cache invalidation.
         try:

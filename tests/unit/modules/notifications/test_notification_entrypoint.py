@@ -75,7 +75,8 @@ async def test_send_email_arq_unavailable_fails_gracefully():
         )
 
     assert notif is not None
-    assert notif.status == NotificationStatus.FAILED
+    # P0-C2 (18.2): Unavailable ARQ queue keeps row PENDING (with error_message) for recovery.
+    assert notif.status == NotificationStatus.PENDING
     assert notif.error_message == "ARQ queue not available"
 
 

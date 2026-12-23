@@ -95,7 +95,7 @@ class RateLimitService(BaseService[RateLimit]):
         keys = [f"rate_limits:tier:{tier_id}"]
 
         async def _invalidate_redis() -> None:
-            await cache_client.delete(*keys)
+            await cache_client.delete_strict(*keys)
 
         await invalidate_with_exhaustion(
             _invalidate_redis,

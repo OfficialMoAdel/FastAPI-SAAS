@@ -233,12 +233,13 @@ class TierService:
         this family DECLARES log-only exhaustion (no poison-key marker) on
         the policy row above.
 
-        The delete goes through the CacheClient seam (None-safe: noop when
-        Redis is down, so no client guard is needed here).
+        The delete goes through ``CacheClient.delete_strict`` (P0-A / 20.1) so
+        transport errors and an uninitialized client propagate into
+        ``invalidate_with_exhaustion`` instead of being swallowed as 0.
         """
 
         async def _invalidate_redis() -> None:
-            await cache_client.delete(*keys)
+            await cache_client.delete_strict(*keys)
 
         await invalidate_with_exhaustion(
             _invalidate_redis,

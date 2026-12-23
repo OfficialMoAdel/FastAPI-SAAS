@@ -6,7 +6,11 @@ from sqlalchemy.exc import IntegrityError
 
 from src.app.clients.billing import StripeEvent
 from src.app.modules.billing import webhook as _pkg
-from src.app.modules.billing.lifecycle import is_valid_transition
+from src.app.modules.billing.lifecycle import (
+    extract_invoice_payment_intent_id,
+    extract_invoice_subscription_id,
+    is_valid_transition,
+)
 from src.app.modules.billing.schemas import (
     BillingRecordCreateInternal,
     UserSubscriptionUpdate,
@@ -26,7 +30,7 @@ async def handle_invoice_payment_succeeded(event: StripeEvent) -> None:
     invoice = event["data"]["object"]
     _pkg.logger.info("Processing invoice.payment_succeeded:", val=invoice["id"])
 
-    stripe_subscription_id = invoice.get("subscription")
+    stripe_subscription_id = extract_invoice_subscription_id(invoice)
     if not stripe_subscription_id:
         _pkg.logger.info("Invoice is not for a subscription, skipping", val=invoice["id"])
         return
@@ -37,13 +41,14 @@ async def handle_invoice_payment_succeeded(event: StripeEvent) -> None:
     tenant_id = subscription_ref.tenant_id
     user_id = subscription_ref.user_id
     subscription_id = subscription_ref.subscription_id
+    stripe_payment_intent_id = extract_invoice_payment_intent_id(invoice)
 
     # Create billing record with tenant_id in the object
     billing_record = BillingRecordCreateInternal(
         tenant_id=tenant_id,
         user_id=user_id,
         user_subscription_id=subscription_id,
-        stripe_payment_intent_id=invoice.get("payment_intent"),
+        stripe_payment_intent_id=stripe_payment_intent_id,
         stripe_invoice_id=invoice["id"],
         amount_cents=invoice["amount_paid"],
         currency=invoice["currency"],
@@ -99,7 +104,7 @@ async def handle_invoice_payment_succeeded(event: StripeEvent) -> None:
                 object={
                     "status": "succeeded",
                     "amount_cents": invoice["amount_paid"],
-                    "stripe_payment_intent_id": invoice.get("payment_intent"),
+                    "stripe_payment_intent_id": stripe_payment_intent_id,
                     "description": "Invoice payment for subscription",
                 },
                 id=existing_record["id"],
@@ -147,7 +152,7 @@ async def handle_invoice_payment_failed(event: StripeEvent) -> None:
     invoice = event["data"]["object"]
     _pkg.logger.info("Processing invoice.payment_failed:", val=invoice["id"])
 
-    stripe_subscription_id = invoice.get("subscription")
+    stripe_subscription_id = extract_invoice_subscription_id(invoice)
     if not stripe_subscription_id:
         _pkg.logger.info("Invoice is not for a subscription, skipping", val=invoice["id"])
         return
@@ -158,13 +163,14 @@ async def handle_invoice_payment_failed(event: StripeEvent) -> None:
     tenant_id = subscription_ref.tenant_id
     user_id = subscription_ref.user_id
     subscription_id = subscription_ref.subscription_id
+    stripe_payment_intent_id = extract_invoice_payment_intent_id(invoice)
 
     # Create billing record with failed status
     billing_record = BillingRecordCreateInternal(
         tenant_id=tenant_id,
         user_id=user_id,
         user_subscription_id=subscription_id,
-        stripe_payment_intent_id=invoice.get("payment_intent"),
+        stripe_payment_intent_id=stripe_payment_intent_id,
         stripe_invoice_id=invoice["id"],
         amount_cents=invoice["amount_due"],
         currency=invoice["currency"],

@@ -14,6 +14,7 @@ import stripe
 from cachetools import TTLCache
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.app.core.cache.l1 import L1Cache, RawKeyCodec
 from src.app.core.config import settings
 from src.app.core.logger import get_logger
 from src.app.core.utils.retry import with_retry
@@ -55,18 +56,31 @@ _STRIPE_API_KEY_CACHE_TTL_S = 300
 _stripe_api_key_cache: TTLCache[str, str | None] = TTLCache[str, str | None](
     maxsize=1024, ttl=_STRIPE_API_KEY_CACHE_TTL_S
 )
+_STRIPE_API_KEY_L1_CHANNEL = "stripe:api_key_l1_invalidate"
+_stripe_api_key_l1_seam = L1Cache(
+    name="stripe_api_key_l1",
+    channel=_STRIPE_API_KEY_L1_CHANNEL,
+    codec=RawKeyCodec(),
+    caches=[_stripe_api_key_cache],
+    logger_name="stripe_api_key_l1",
+)
 
 
 def invalidate_stripe_api_key_cache(tenant_id: Any = None) -> None:
-    """Drop cached Stripe API key(s).
+    """Drop cached Stripe API key(s) from this worker's process-local L1 cache.
 
-    Called by StripeSettingsService.update_settings after create/update.
-    tenant_id=None clears the whole cache (paranoia path; not used today).
+    ``tenant_id=None`` clears the whole cache. For cross-worker key-rotation
+    propagation, call :func:`invalidate_stripe_api_key_cache_distributed`.
     """
     if tenant_id is None:
-        _stripe_api_key_cache.clear()
+        _stripe_api_key_l1_seam.clear()
     else:
-        _stripe_api_key_cache.pop(str(tenant_id), None)
+        _stripe_api_key_l1_seam.drop(str(tenant_id))
+
+
+async def invalidate_stripe_api_key_cache_distributed(tenant_id: Any = None) -> None:
+    """Drop cached Stripe API key(s) locally AND broadcast invalidation to sibling workers (P0-C1 23.1)."""
+    await _stripe_api_key_l1_seam.invalidate(None if tenant_id is None else str(tenant_id))
 
 
 class PaymentGateway(Protocol):
@@ -133,8 +147,14 @@ class StripeGateway:
         api_key = None
         cache_key: str | None = None
         if tenant_id is not None and self.db is not None:
+            from uuid import UUID
+
+            from sqlalchemy import select
+
+            from src.app.core.db.scoped import execute_scoped
             from src.app.core.security.encryption import CredentialEncryption
-            from src.app.modules.billing.crud import crud_stripe_settings
+            from src.app.core.tenancy.scope import ExplicitTenant
+            from src.app.modules.billing.models import StripeSettings
 
             cache_key = str(tenant_id)
             cache_lookup_done = cache_key in _stripe_api_key_cache
@@ -145,7 +165,30 @@ class StripeGateway:
                     return cached
                 # Cached miss (None) — skip the SELECT, fall to global key below.
             else:
-                record = await crud_stripe_settings.get(db=self.db, tenant_id=tenant_id, _allow_unscoped=True)
+                # P0-C1 (23.1): Query via execute_scoped(ExplicitTenant) instead of
+                # crud_stripe_settings.get(..., _allow_unscoped=True). On tenant-less
+                # webhook paths, inject_tenant_filter popped tenant_id and emitted an
+                # unfiltered SELECT * FROM stripe_settings LIMIT 1 across all tenants.
+                scope_tenant_id: Any = tenant_id
+                if isinstance(tenant_id, str):
+                    try:
+                        scope_tenant_id = UUID(tenant_id)
+                    except ValueError:
+                        scope_tenant_id = tenant_id
+                res = await execute_scoped(
+                    select(StripeSettings).limit(1),
+                    db=self.db,
+                    model=StripeSettings,
+                    scope=ExplicitTenant(tenant_id=scope_tenant_id, reason="stripe:resolve_api_key"),
+                )
+                row = res.scalar_one_or_none()
+                if isinstance(row, dict):
+                    record = row
+                elif row is not None:
+                    record = {
+                        "tenant_id": getattr(row, "tenant_id", None),
+                        "encrypted_secret_key": getattr(row, "encrypted_secret_key", None),
+                    }
             if record is not None and not self._record_belongs_to_tenant(record, tenant_id):
                 # Fail closed to the global key — never use another tenant's key.
                 logger.error(

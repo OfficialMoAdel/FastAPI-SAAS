@@ -6,11 +6,11 @@ FEATURE_STREAMING_UPLOADS flag entirely, so these tests exercise the
 unconditional streaming path directly (no settings patching needed).
 """
 
-import sys
 from io import BytesIO
 from unittest.mock import MagicMock, patch
 
 import pytest
+from boto3.s3.transfer import TransferConfig
 
 from src.app.clients.storage.s3_storage import S3Storage
 
@@ -46,16 +46,6 @@ def s3_storage(mock_s3_client):
         bucket="test-bucket",
         region="us-east-1",
     )
-
-
-@pytest.fixture(autouse=True)
-def mock_botocore():
-    """Mock botocore module to avoid import errors."""
-    mock_config = MagicMock()
-    mock_config.return_value = MagicMock()
-    sys.modules["botocore.config"] = mock_config
-    yield
-    sys.modules.pop("botocore.config", None)
 
 
 @pytest.mark.asyncio
@@ -190,6 +180,7 @@ async def test_large_file_uses_multipart(s3_storage, mock_s3_client):
         call_args = mock_s3_client.upload_fileobj.call_args
         call_kwargs = call_args[1]
         assert "Config" in call_kwargs
+        assert isinstance(call_kwargs["Config"], TransferConfig)
 
 
 @pytest.mark.asyncio
@@ -210,3 +201,4 @@ async def test_small_file_uses_multipart_config(s3_storage, mock_s3_client):
         call_args = mock_s3_client.upload_fileobj.call_args
         call_kwargs = call_args[1]
         assert "Config" in call_kwargs
+        assert isinstance(call_kwargs["Config"], TransferConfig)

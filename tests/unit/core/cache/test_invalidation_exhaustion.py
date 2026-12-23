@@ -324,14 +324,53 @@ class TestTierCallSite:
 
         service = TierService(AsyncMock())
         client = MagicMock()
-        client.delete = _failing()
+        client.delete_strict = _failing()
         client.set = AsyncMock()
 
         with patch("src.app.modules.tiers.service.cache_client", client):
             await service._invalidate_tier_cache(["rate_limits:tier:7"], tier_name="7")
 
-        assert client.delete.await_count == len(INVALIDATION_ATTEMPTS)
+        assert client.delete_strict.await_count == len(INVALIDATION_ATTEMPTS)
         client.set.assert_not_awaited()
+
+    async def test_real_cache_adapter_retries_and_logs_on_redis_outage(self) -> None:
+        """P0-A (20.1): real RedisCacheAdapter must propagate delete errors to exhaustion policy."""
+        from src.app.core.cache import invalidation_exhaustion
+        from src.app.modules.tiers.service import TierService
+
+        service = TierService(AsyncMock())
+        broken_redis = MagicMock()
+        broken_redis.delete = _failing("redis down")
+        error = MagicMock()
+        warning = MagicMock()
+
+        with (
+            patch("src.app.core.redis_provider.get_redis", return_value=broken_redis),
+            patch.object(invalidation_exhaustion, "logger", _recording(error, warning)),
+        ):
+            await service._invalidate_tier_cache(["rate_limits:tier:7"], tier_name="7")
+
+        assert broken_redis.delete.await_count == len(INVALIDATION_ATTEMPTS)
+        warning.assert_called_once()
+        error.assert_called_once()
+        assert error.call_args.args[0] == _TIER_INVALIDATION_POLICY.exhausted_message
+
+    async def test_real_cache_adapter_logs_exhaustion_when_redis_is_none(self) -> None:
+        from src.app.core.cache import invalidation_exhaustion
+        from src.app.modules.tiers.service import TierService
+
+        service = TierService(AsyncMock())
+        error = MagicMock()
+        warning = MagicMock()
+
+        with (
+            patch("src.app.core.redis_provider.get_redis", return_value=None),
+            patch.object(invalidation_exhaustion, "logger", _recording(error, warning)),
+        ):
+            await service._invalidate_tier_cache(["rate_limits:tier:7"], tier_name="7")
+
+        warning.assert_called_once()
+        error.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -343,7 +382,7 @@ class TestRateLimitCallSite:
 
         service = RateLimitService(AsyncMock())
         client = MagicMock()
-        client.delete = _failing()
+        client.delete_strict = _failing()
         client.set = AsyncMock()
 
         with (
@@ -352,8 +391,31 @@ class TestRateLimitCallSite:
         ):
             await service._invalidate_tier_rate_limits_cache(7)
 
-        assert client.delete.await_count == len(INVALIDATION_ATTEMPTS)
+        assert client.delete_strict.await_count == len(INVALIDATION_ATTEMPTS)
         client.set.assert_not_awaited()
+
+    async def test_real_cache_adapter_retries_and_logs_on_redis_outage(self) -> None:
+        """P0-A (20.1): real RedisCacheAdapter must propagate delete errors to exhaustion policy."""
+        from src.app.core.cache import invalidation_exhaustion
+        from src.app.modules.rate_limits.service import RateLimitService
+
+        service = RateLimitService(AsyncMock())
+        broken_redis = MagicMock()
+        broken_redis.delete = _failing("redis down")
+        error = MagicMock()
+        warning = MagicMock()
+
+        with (
+            patch("src.app.core.redis_provider.get_redis", return_value=broken_redis),
+            patch("src.app.core.security.rate_limit_cache.invalidate_tier_policy", new_callable=AsyncMock),
+            patch.object(invalidation_exhaustion, "logger", _recording(error, warning)),
+        ):
+            await service._invalidate_tier_rate_limits_cache(7)
+
+        assert broken_redis.delete.await_count == len(INVALIDATION_ATTEMPTS)
+        warning.assert_called_once()
+        error.assert_called_once()
+        assert error.call_args.args[0] == _RATE_LIMIT_INVALIDATION_POLICY.exhausted_message
 
 
 @pytest.mark.asyncio

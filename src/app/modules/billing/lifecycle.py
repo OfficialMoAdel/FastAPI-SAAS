@@ -237,3 +237,102 @@ def extract_period_timestamps(subscription: Mapping[str, Any]) -> tuple[int | No
                     period_end = period_end if period_end is not None else first_item.get("current_period_end")
 
     return period_start, period_end
+
+
+def _extract_id(value: Any) -> str | None:
+    """Return a non-empty string id from either a raw string or an expanded Stripe object mapping."""
+    if isinstance(value, str) and value:
+        return value
+    if isinstance(value, Mapping):
+        nested = value.get("id")
+        if isinstance(nested, str) and nested:
+            return nested
+    return None
+
+
+def extract_invoice_subscription_id(invoice: Mapping[str, Any]) -> str | None:
+    """Extract the Stripe subscription id across legacy and 2025-03-31.basil+ / 2026-11-18.endive payloads.
+
+    P0-C1 (7.1): Stripe removed top-level ``invoice.subscription`` in
+    ``2025-03-31.basil`` (including the installed ``stripe 17.1.0`` /
+    ``2026-11-18.endive`` SDK) and moved it under
+    ``invoice.parent.subscription_details.subscription`` (and on line items at
+    ``lines.data[*].parent.subscription_item_details.subscription``).
+
+    Resolution order:
+    1. Top-level ``invoice["subscription"]`` (legacy API versions / existing fixtures).
+    2. ``invoice["parent"]["subscription_details"]["subscription"]``.
+    3. ``invoice["lines"]["data"][*]["parent"]["subscription_item_details"]["subscription"]``
+       (falling back to legacy ``line["subscription"]``).
+    """
+    direct = _extract_id(invoice.get("subscription"))
+    if direct:
+        return direct
+
+    parent = invoice.get("parent")
+    if isinstance(parent, Mapping):
+        sub_details = parent.get("subscription_details")
+        if isinstance(sub_details, Mapping):
+            nested = _extract_id(sub_details.get("subscription"))
+            if nested:
+                return nested
+
+    lines = invoice.get("lines")
+    if isinstance(lines, Mapping):
+        data = lines.get("data")
+        if isinstance(data, list):
+            for item in data:
+                if not isinstance(item, Mapping):
+                    continue
+                item_parent = item.get("parent")
+                if isinstance(item_parent, Mapping):
+                    sub_item_details = item_parent.get("subscription_item_details")
+                    if isinstance(sub_item_details, Mapping):
+                        nested = _extract_id(sub_item_details.get("subscription"))
+                        if nested:
+                            return nested
+                legacy_line_sub = _extract_id(item.get("subscription"))
+                if legacy_line_sub:
+                    return legacy_line_sub
+
+    return None
+
+
+def extract_invoice_payment_intent_id(invoice: Mapping[str, Any]) -> str | None:
+    """Extract the Stripe payment_intent id across legacy and 2025-03-31.basil+ / 2026-11-18.endive payloads.
+
+    P0-C1 (7.1): Stripe also removed top-level ``invoice.payment_intent`` in
+    ``2025-03-31.basil``+ (``stripe 17.1.0`` replaces it with
+    ``invoice.payments.data[*].payment.payment_intent``).
+
+    Resolution order:
+    1. Top-level ``invoice["payment_intent"]`` (legacy API versions / fixtures).
+    2. ``invoice["payments"]["data"][*]["payment"]["payment_intent"]``, preferring
+       a ``paid`` or ``is_default`` payment entry when multiple payments exist.
+    """
+    direct = _extract_id(invoice.get("payment_intent"))
+    if direct:
+        return direct
+
+    payments = invoice.get("payments")
+    if isinstance(payments, Mapping):
+        data = payments.get("data")
+        if isinstance(data, list):
+            fallback_pi: str | None = None
+            for entry in data:
+                if not isinstance(entry, Mapping):
+                    continue
+                payment = entry.get("payment")
+                if not isinstance(payment, Mapping):
+                    continue
+                pi_id = _extract_id(payment.get("payment_intent"))
+                if not pi_id:
+                    continue
+                if entry.get("status") == "paid" or entry.get("is_default") is True:
+                    return pi_id
+                if fallback_pi is None:
+                    fallback_pi = pi_id
+            if fallback_pi:
+                return fallback_pi
+
+    return None

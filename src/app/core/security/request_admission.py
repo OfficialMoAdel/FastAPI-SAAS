@@ -103,41 +103,60 @@ class RequestAdmissionService:
             ):
                 return await self._passthrough_unless_banned(client_ip)
             return AdmissionOutcome("passthrough", client_ip)
-        if settings.security.IP_WHITELIST_BYPASS_RATE_LIMIT:
-            if hasattr(request.state, "ip_whitelisted"):
-                is_white = is_whitelisted(request.state)
-            elif settings.security.IP_WHITELIST_ENABLED:
-                from redis.exceptions import RedisError
+        # P0-B (15.1): Enforce manual IP blacklist (`IP_BLACKLIST_ENABLED`) and
+        # optional whitelist bypass in ONE `check_ip_status` lookup per request.
+        # Previously `IPFilterMiddleware` was removed and the remaining lookup ran
+        # only under `IP_WHITELIST_ENABLED=True` while discarding `_is_blacklisted`.
+        want_whitelist = bool(settings.security.IP_WHITELIST_BYPASS_RATE_LIMIT)
+        has_state_wl = hasattr(request.state, "ip_whitelisted")
+        need_blacklist = bool(settings.security.IP_BLACKLIST_ENABLED)
+        need_whitelist_lookup = (
+            want_whitelist and not has_state_wl and bool(settings.security.IP_WHITELIST_ENABLED)
+        )
+        is_ip_blacklisted = False
+        is_white = is_whitelisted(request.state) if (want_whitelist and has_state_wl) else False
 
-                from src.app.core.exceptions.cache_exceptions import MissingClientError
-                from src.app.core.guard.ip_rules import ip_filter_service
+        if need_blacklist or need_whitelist_lookup:
+            from redis.exceptions import RedisError
 
-                try:
-                    _is_blacklisted, is_white = await ip_filter_service.check_ip_status(client_ip)
-                except (MissingClientError, RedisError):
-                    logger.warning("whitelist_lookup_failed", client_ip=client_ip)
-                    is_white = False
-            else:
-                is_white = False
-            if is_white:
-                # P1: whitelist bypasses the *counter*, never the ban. A
-                # banned IP stays rejected even when whitelisted.
-                if settings.security.AUTO_BAN_ENABLED:
-                    ban_info = await get_ban_info(client_ip)
-                    if ban_info.is_banned:
-                        return AdmissionOutcome("reject_banned", client_ip, ban_info=ban_info)
-                return AdmissionOutcome(
-                    "admit",
-                    client_ip,
-                    build_verdict(
-                        key="whitelisted",
-                        limit=None,
-                        period=None,
-                        is_limited=False,
-                        remaining=None,
-                        bypassed=True,
-                    ),
-                )
+            from src.app.core.exceptions.cache_exceptions import MissingClientError
+            from src.app.core.guard.ip_rules import ip_filter_service
+
+            try:
+                bl_status, wl_status = await ip_filter_service.check_ip_status(client_ip)
+                if need_blacklist:
+                    is_ip_blacklisted = bool(bl_status)
+                if need_whitelist_lookup:
+                    is_white = bool(wl_status)
+            except (MissingClientError, RedisError):
+                logger.warning("ip_filter_lookup_failed", client_ip=client_ip)
+
+        if is_ip_blacklisted:
+            return AdmissionOutcome(
+                "reject_banned",
+                client_ip,
+                ban_info=BanInfo(is_banned=True, reason="IP address is blacklisted"),
+            )
+
+        if want_whitelist and is_white:
+            # P1: whitelist bypasses the *counter*, never the ban. A
+            # banned IP stays rejected even when whitelisted.
+            if settings.security.AUTO_BAN_ENABLED:
+                ban_info = await get_ban_info(client_ip)
+                if ban_info.is_banned:
+                    return AdmissionOutcome("reject_banned", client_ip, ban_info=ban_info)
+            return AdmissionOutcome(
+                "admit",
+                client_ip,
+                build_verdict(
+                    key="whitelisted",
+                    limit=None,
+                    period=None,
+                    is_limited=False,
+                    remaining=None,
+                    bypassed=True,
+                ),
+            )
 
         # C1: refresh endpoints get an identity-keyed security budget at the
         # edge (early 429 + Retry-After) instead of an unconditional skip.
@@ -149,13 +168,13 @@ class RequestAdmissionService:
 
         ctx = await self._get_rate_limit_config(request)
         degraded = False
-        # An X-API-Key caller is not anonymous traffic: no aggregate ceiling,
-        # no auto-ban. Recorded before the S-17 rebind below clears
-        # `ctx.user_id`, after which an API-key caller and a revoked-token
-        # caller look identical. `user_id` stays out of this on purpose: a
-        # resolved API-key identity populates it, and gating on it would
-        # re-enable auto-ban for everyone behind a shared NAT.
-        api_key_metered = bool(ctx.api_key) and ctx.token is None
+        # P0-B (15.2): Only a RESOLVED API-key identity (`ctx.api_key_identity is not None`)
+        # qualifies for the API-key budget and aggregate/auto-ban exemptions.
+        # Previously `bool(ctx.api_key)` checked header presence alone, letting any
+        # unauthenticated caller send `X-API-Key: fake` to amplify their rate limit
+        # 100x (10/hr -> 1000/hr), bypass ANONYMOUS_IP_AGGREGATE_LIMIT, and disable
+        # auto-ban completely. Unrecognized/empty headers are metered as anonymous.
+        api_key_metered = ctx.api_key_identity is not None and ctx.token is None
         # P3.1.2: GCRA is the sole rate-limiting engine (fixed-window retired).
         if settings.security.AUTO_BAN_ENABLED and ctx.user_id and ctx.token:
             downgraded_to_anonymous = False
@@ -310,6 +329,22 @@ class RequestAdmissionService:
         return is_limited, remaining, retry_after
 
     async def _passthrough_unless_banned(self, client_ip: str) -> AdmissionOutcome:
+        if settings.security.IP_BLACKLIST_ENABLED:
+            from redis.exceptions import RedisError
+
+            from src.app.core.exceptions.cache_exceptions import MissingClientError
+            from src.app.core.guard.ip_rules import ip_filter_service
+
+            try:
+                bl_status, _wl_status = await ip_filter_service.check_ip_status(client_ip)
+                if bl_status:
+                    return AdmissionOutcome(
+                        "reject_banned",
+                        client_ip,
+                        ban_info=BanInfo(is_banned=True, reason="IP address is blacklisted"),
+                    )
+            except (MissingClientError, RedisError):
+                logger.warning("ip_filter_lookup_failed", client_ip=client_ip)
         if settings.security.AUTO_BAN_ENABLED:
             ban_info = await get_ban_info(client_ip)
             if ban_info.is_banned:
@@ -477,11 +512,12 @@ class RequestAdmissionService:
         # one explicit "unknown" bucket instead of colliding with (or
         # fragmenting around) a literal IP-looking string.
         anonymous_ip = raw_ip if isinstance(raw_ip, str) and raw_ip and raw_ip != "unknown" else None
-        # X-API-Key without a bearer token gets the named API-key budget
-        # instead of the anonymous limit. `ctx.token is None` keeps dual-
-        # credential requests on the JWT path; `user_id is None` preserves
-        # S-17 downgrades (revocation must never raise a caller's limit).
-        if ctx.api_key and ctx.token is None and user_id is None:
+        # P0-B (15.2): Resolved untiered API-key identities (valid key in cache
+        # whose owner has no tier name) receive the named API-key budget instead
+        # of the authenticated fallback (50/hr) or anonymous default (10/hr).
+        # Unverified/fake X-API-Key headers (`ctx.api_key_identity is None`) fall
+        # through to the anonymous bucket + aggregate ceiling + auto-ban.
+        if ctx.api_key_identity is not None and ctx.token is None and user_id is None:
             api_key_limit, api_key_period = settings.rate_limit.API_KEY_LIMIT
             return api_key_limit, api_key_period, build_api_key_rate_limit_key(ctx.path, anonymous_ip), False
         key = build_rate_limit_key(ctx.path, user_id=user_id, tenant_id=ctx.tenant_id, anonymous_ip=anonymous_ip)

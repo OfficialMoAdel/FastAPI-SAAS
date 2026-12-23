@@ -201,7 +201,9 @@ async def _default_publish(event_name: str, payload: dict[str, Any], priority: E
 
     if not event_bus.get_handlers(event_name):
         raise RuntimeError(f"No event handler registered for {event_name!r}")
-    await event_bus.publish(event_name, payload, priority=priority)
+    outbox_id = payload.get("_outbox_id")
+    event_id = str(outbox_id) if outbox_id else None
+    await event_bus.publish_strict(event_name, payload, priority=priority, event_id=event_id)
 
 
 async def drain_outbox_batch(

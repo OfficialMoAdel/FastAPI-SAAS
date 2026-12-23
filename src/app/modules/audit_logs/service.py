@@ -2,7 +2,7 @@
 
 import csv
 import io
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import UUID
@@ -723,30 +723,33 @@ async def flush_audit_log_buffer(max_flush_per_run: int | None = None, db: Async
         return 0
 
     # Helper to perform bulk insert
-    async def _perform_bulk_insert(session: AsyncSession) -> bool:
+    async def _perform_bulk_insert(session: AsyncSession) -> str:
         try:
             from sqlalchemy import insert
 
             await session.execute(insert(AuditLog).values(log_dicts))
             await session.commit()
             logger.info("audit_logs_flushed", count=len(log_dicts))
-            return True
+            return "ok"
         except Exception as e:
             logger.error("audit_log_flush_failed", error=str(e), count=len(log_dicts))
             await session.rollback()
-            return False
+            return "data_error" if _is_audit_data_error(e) else "transient_error"
 
-    inserted = False
-
+    flushed_count: int | None
     if db:
-        inserted = await _perform_bulk_insert(db)
+        flushed_count = await _execute_flush_with_isolation(
+            db, _perform_bulk_insert, log_dicts, valid_payloads, client
+        )
     else:
         from src.app.core.db.database import get_db_context
 
         async with get_db_context() as session:
-            inserted = await _perform_bulk_insert(session)
+            flushed_count = await _execute_flush_with_isolation(
+                session, _perform_bulk_insert, log_dicts, valid_payloads, client
+            )
 
-    if not inserted:
+    if flushed_count is None:
         # Re-push failed entries back to Redis to prevent data loss
         try:
             async with client.pipeline() as repush_pipe:
@@ -774,12 +777,111 @@ async def flush_audit_log_buffer(max_flush_per_run: int | None = None, db: Async
         remaining: int = await client.llen(AUDIT_LOG_BUFFER_KEY)  # type: ignore[misc]
         logger.warning(
             "audit_log_flush_limit_reached",
-            flushed=len(log_dicts),
+            flushed=flushed_count,
             limit=max_flush_per_run,
             remaining=remaining,
         )
 
-    return len(log_dicts)
+    return flushed_count
+
+
+async def _execute_flush_with_isolation(
+    session: AsyncSession,
+    bulk_insert: Callable[[AsyncSession], Awaitable[str]],
+    log_dicts: list[dict[str, Any]],
+    valid_payloads: list[Any],
+    client: Any,
+) -> int | None:
+    """Run bulk insert on ``session`` and fall back to savepoint isolation on deterministic data errors."""
+    status = await bulk_insert(session)
+    if status == "ok":
+        return len(log_dicts)
+    if status == "data_error":
+        return await _isolate_poison_audit_rows(session, log_dicts, valid_payloads, client)
+    return None
+
+
+def _is_audit_data_error(exc: BaseException) -> bool:
+    """Return True for deterministic DB constraint/data errors (poison rows), False for outages."""
+    from sqlalchemy.exc import DataError, IntegrityError, OperationalError, StatementError
+
+    if isinstance(exc, OperationalError):
+        return False
+    return isinstance(exc, IntegrityError | DataError | StatementError)
+
+
+async def _isolate_poison_audit_rows(
+    session: AsyncSession,
+    log_dicts: list[dict[str, Any]],
+    valid_payloads: list[Any],
+    client: Any,
+) -> int | None:
+    """Binary-split a failed audit batch via savepoints to commit valid rows and quarantine poison rows.
+
+    Returns the number of valid rows committed, or ``None`` if a transient DB/Redis
+    outage prevented isolation (signalling the caller to repush the batch intact).
+    """
+    from sqlalchemy import insert
+    from sqlalchemy.exc import DataError, IntegrityError, OperationalError, SQLAlchemyError, StatementError
+
+    poison_payloads: list[Any] = []
+    inserted_rows = 0
+
+    async def _insert_slice(
+        rows: list[dict[str, Any]],
+        raws: list[Any],
+    ) -> None:
+        nonlocal inserted_rows
+        if not rows:
+            return
+        try:
+            async with session.begin_nested():
+                await session.execute(insert(AuditLog).values(rows))
+            inserted_rows += len(rows)
+            return
+        except OperationalError:
+            raise
+        except (IntegrityError, DataError, StatementError) as row_err:
+            if len(rows) == 1:
+                poison_payloads.append(raws[0])
+                logger.error(
+                    "audit_log_poison_row_quarantined",
+                    error_type=type(row_err).__name__,
+                    error=str(row_err)[:500],
+                )
+                return
+        mid = len(rows) // 2
+        await _insert_slice(rows[:mid], raws[:mid])
+        await _insert_slice(rows[mid:], raws[mid:])
+
+    try:
+        await _insert_slice(log_dicts, valid_payloads)
+        if inserted_rows > 0:
+            await session.commit()
+    except SQLAlchemyError as err:
+        logger.error("audit_log_poison_isolation_aborted", error=str(err))
+        return None
+
+    if poison_payloads:
+        try:
+            await client.rpush(AUDIT_LOG_DEAD_LETTER_KEY, *poison_payloads)  # type: ignore[misc]
+            await client.ltrim(AUDIT_LOG_DEAD_LETTER_KEY, -AUDIT_LOG_BUFFER_MAXLEN, -1)  # type: ignore[misc]
+            logger.error(
+                "audit_logs_poison_rows_quarantined",
+                quarantined=len(poison_payloads),
+                flushed=inserted_rows,
+                key=AUDIT_LOG_DEAD_LETTER_KEY,
+            )
+        except RedisError as err:
+            logger.critical(
+                "audit_log_poison_dlq_write_failed",
+                error=str(err),
+                quarantined_lost=len(poison_payloads),
+            )
+    elif inserted_rows > 0:
+        logger.info("audit_logs_flushed", count=inserted_rows)
+
+    return inserted_rows
 
 
 # Event handler for audit logs

@@ -105,56 +105,118 @@ class _SMTPConnectionPool:
     restart, pytest function-scoped loops), all idle connections are closed.
     """
 
-    def __init__(self, max_idle: int = 4) -> None:
+    def __init__(
+        self,
+        max_idle: int = 4,
+        *,
+        max_connections: int = 8,
+        max_idle_age: float = 60.0,
+        noop_after_idle: float = 15.0,
+        connect_timeout: float = 15.0,
+    ) -> None:
         self._max_idle = max_idle
-        self._idle: deque[SMTP] = deque()
+        self._max_connections = max(1, max_connections)
+        self._max_idle_age = max_idle_age
+        self._noop_after_idle = noop_after_idle
+        self._connect_timeout = connect_timeout
+        self._idle: deque[tuple[SMTP, float]] = deque()
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._semaphore: asyncio.Semaphore | None = None
+
+    def _ensure_loop_semaphore(self, loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
+        if self._semaphore is None or self._loop is not loop:
+            self._semaphore = asyncio.Semaphore(self._max_connections)
+        return self._semaphore
 
     async def acquire(self, provider: "SMTPProvider") -> "SMTP":
-        """Return a connected (and STARTTLS-secured) SMTP connection."""
-        from aiosmtplib import SMTP
+        """Return a connected (and TLS/AUTH-ready) SMTP connection under concurrency cap.
+
+        P0-C2 (18.1):
+        - Configures ``start_tls`` (port != 465) and ``use_tls`` (port == 465)
+          directly on ``aiosmtplib.SMTP`` so ``connect()`` negotiates TLS BEFORE
+          ``AUTH`` without a broken duplicate ``starttls()`` call.
+        - Enforces an explicit ``timeout`` and a per-pool ``asyncio.Semaphore``
+          capping concurrent active connections.
+        - Drops idle connections older than ``max_idle_age`` and probes
+          connections idle for at least ``noop_after_idle`` via ``NOOP``.
+        """
+        import time
+
+        from aiosmtplib import SMTP, SMTPException
 
         loop = asyncio.get_running_loop()
         if self._loop is not loop:
             stale = list(self._idle)
             self._idle.clear()
-            for conn in stale:
+            for conn, _released_at in stale:
                 await _close_quietly(conn)
             self._loop = loop
+            self._semaphore = asyncio.Semaphore(self._max_connections)
 
-        while self._idle:
-            conn = self._idle.popleft()
-            if conn.is_connected:
+        semaphore = self._ensure_loop_semaphore(loop)
+        await semaphore.acquire()
+        acquired_conn = False
+        try:
+            now = time.monotonic()
+            while self._idle:
+                conn, released_at = self._idle.popleft()
+                idle_for = now - released_at
+                if not conn.is_connected or idle_for > self._max_idle_age:
+                    await _close_quietly(conn)
+                    continue
+                if idle_for >= self._noop_after_idle:
+                    try:
+                        await conn.noop()
+                    except (SMTPException, OSError, TimeoutError):
+                        await _close_quietly(conn)
+                        continue
+                acquired_conn = True
                 return conn
-            await _close_quietly(conn)
 
-        conn = SMTP(
-            hostname=provider.host,
-            port=provider.port,
-            username=provider.username or None,
-            password=provider.password.get_secret_value() if provider.password else None,
-        )
-        await conn.connect()
-        if provider.use_tls:
-            await conn.starttls()
-        return conn
+            use_implicit_tls = bool(provider.use_tls and provider.port == 465)
+            use_start_tls = bool(provider.use_tls and provider.port != 465)
+            conn = SMTP(
+                hostname=provider.host,
+                port=provider.port,
+                username=provider.username or None,
+                password=provider.password.get_secret_value() if provider.password else None,
+                start_tls=use_start_tls,
+                use_tls=use_implicit_tls,
+                timeout=self._connect_timeout,
+            )
+            await conn.connect()
+            acquired_conn = True
+            return conn
+        finally:
+            if not acquired_conn:
+                semaphore.release()
 
     async def release(self, conn: "SMTP") -> None:
-        """Return a healthy connection to the pool, or close it."""
-        if not conn.is_connected or len(self._idle) >= self._max_idle:
-            await _close_quietly(conn)
-            return
-        self._idle.append(conn)
+        """Return a healthy connection to the pool, or close it, and release the concurrency slot."""
+        import time
+
+        try:
+            if not conn.is_connected or len(self._idle) >= self._max_idle:
+                await _close_quietly(conn)
+                return
+            self._idle.append((conn, time.monotonic()))
+        finally:
+            if self._semaphore is not None:
+                self._semaphore.release()
 
     async def discard(self, conn: "SMTP") -> None:
-        """Close a connection without returning it to the pool."""
-        await _close_quietly(conn)
+        """Close a connection without returning it to the pool and release the concurrency slot."""
+        try:
+            await _close_quietly(conn)
+        finally:
+            if self._semaphore is not None:
+                self._semaphore.release()
 
     async def close_all(self) -> None:
         """Close all idle connections currently held in the pool."""
         stale = list(self._idle)
         self._idle.clear()
-        for conn in stale:
+        for conn, _released_at in stale:
             await _close_quietly(conn)
 
 

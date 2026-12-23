@@ -594,7 +594,9 @@ class TestFailedNotificationsCarryAnErrorKind:
                 uuid4(), "a@b.c", "welcome", {}
             )
 
-        assert notification.status == NotificationStatus.FAILED
+        # P0-C2 (18.2): Transient enqueue failures stay PENDING with error_kind
+        # recorded so recover_stuck_notifications rescues them when Redis recovers.
+        assert notification.status == NotificationStatus.PENDING
         assert notification.error_kind == ERROR_KIND_ENQUEUE_ERROR
 
     @pytest.mark.asyncio
@@ -615,7 +617,8 @@ class TestFailedNotificationsCarryAnErrorKind:
                 uuid4(), "a@b.c", "welcome", {}
             )
 
-        assert notification.status == NotificationStatus.FAILED
+        # P0-C2 (18.2): Unavailable queue leaves row PENDING for periodic recovery.
+        assert notification.status == NotificationStatus.PENDING
         assert notification.error_kind == ERROR_KIND_QUEUE_UNAVAILABLE
 
     @pytest.mark.asyncio

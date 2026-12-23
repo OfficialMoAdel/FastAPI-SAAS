@@ -65,6 +65,15 @@ class CacheClient(Protocol):
         """Delete keys; return the number removed."""
         ...  # pragma: no cover - Protocol
 
+    async def delete_strict(self, *keys: str) -> int:
+        """Delete keys without swallowing backend errors or missing-client failures.
+
+        Mutation-side invalidation paths (e.g. ``invalidate_with_exhaustion``)
+        use this so a Redis outage or uninitialized client raises instead of
+        masquerading as a successful 0-key delete.
+        """
+        ...  # pragma: no cover - Protocol
+
     async def set_nx_many(self, items: Sequence[tuple[str, str]], ttl: int) -> list[bool]:
         """Claim MANY keys in ONE pipeline of ``SET ... NX EX``.
 
@@ -234,6 +243,19 @@ class RedisCacheAdapter:
         except Exception as e:  # noqa: BLE001 - the cache must never fail a request
             logger.warning("cache_delete_failed", keys=list(keys), error=str(e))
             return 0
+
+    async def delete_strict(self, *keys: str) -> int:
+        """Delete keys without swallowing backend errors or missing-client failures."""
+        from src.app.core.exceptions.cache_exceptions import MissingClientError
+        from src.app.core.redis_provider import get_redis
+
+        if not keys:
+            return 0
+        client = get_redis()
+        if client is None:
+            raise MissingClientError("Redis client is not initialized")
+        # Deliberately uncaught: callers that need fail-open use ``delete``.
+        return cast(int, await client.delete(*keys))
 
     async def set_nx_many(self, items: Sequence[tuple[str, str]], ttl: int) -> list[bool]:
         """Claim many keys with ONE pipeline of ``SET ... NX EX``.

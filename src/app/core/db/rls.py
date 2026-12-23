@@ -13,8 +13,9 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from typing import Any, TypeVar
 
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.orm import Session
 
 from src.app.core.logger import get_logger
 from src.app.core.tenancy.context import get_current_tenant
@@ -54,28 +55,122 @@ def _is_sqlite(connection: Any) -> bool:
         return False
 
 
-def mark_rls_dirty(connection: AsyncConnection) -> None:
+def mark_rls_dirty(connection: Any) -> None:
     """Flag the pooled connection's record info as RLS-dirty.
 
     MUST be called BEFORE the GUC mutation it guards (fail-safe ordering):
     if the mutation then fails, the flag stays set and the next checkout
     re-asserts — an extra SELECT, never a stale-GUC skip.
 
-    The flag (and the skip that reads it) only exists when
-    ``connection.sync_connection.info`` is a real dict, which is exactly
-    when ``restore_rls_context`` can observe it: the skip requires
-    ``info["rls_tenant"] == <real tenant str>``, a comparison test doubles
-    (MagicMock ``.info``) can never satisfy. Non-dict info is therefore
-    left untouched — the checkout degrades to always-restore.
+    Accepts either an ``AsyncConnection`` (reads ``sync_connection.info``) or a
+    synchronous SQLAlchemy ``Connection`` (reads ``connection.info``, as passed
+    to ORM ``after_begin`` listeners).
+
+    The flag (and the skip that reads it) only exists when the underlying info
+    container is a real dict, which is exactly when ``restore_rls_context`` can
+    observe it: the skip requires ``info["rls_tenant"] == <real tenant str>``,
+    a comparison test doubles (MagicMock ``.info``) can never satisfy. Non-dict
+    info is therefore left untouched — the checkout degrades to always-restore.
 
     This is the escape hatch for code OUTSIDE this module: any raw SQL
     that changes ``app.current_tenant_id`` / ``app.current_user_id`` /
     ``app.bypass_rls`` on a pooled connection must call this, or the
     checkout skip can carry that stale scope into the next request.
     """
-    record_info = connection.sync_connection.info if connection.sync_connection is not None else None
+    sync_conn = getattr(connection, "sync_connection", None)
+    record_info = sync_conn.info if sync_conn is not None else getattr(connection, "info", None)
     if isinstance(record_info, dict):
         record_info["rls_dirty"] = True
+
+
+def _get_session_info(session: Any) -> dict[str, Any] | None:
+    """Return the session's real ``info`` dict, or ``None`` for non-dict test doubles."""
+    info = getattr(session, "info", None)
+    if isinstance(info, dict):
+        return info
+    sync_session = getattr(session, "sync_session", None)
+    sync_info = getattr(sync_session, "info", None) if sync_session is not None else None
+    return sync_info if isinstance(sync_info, dict) else None
+
+
+def _is_connection_closed(connection: Any) -> bool:
+    """Return True only when ``connection.closed`` is explicitly True (safe with MagicMock)."""
+    return getattr(connection, "closed", False) is True
+
+
+async def _resolve_active_connection(
+    session: AsyncSession,
+    initial_connection: AsyncConnection,
+) -> AsyncConnection | None:
+    """Resolve an open connection for RLS teardown without opening a new transaction.
+
+    After ``commit()`` or ``rollback()`` inside ``rls_context`` / ``bypass_rls``,
+    ``initial_connection`` is closed and returned to the pool (already marked
+    ``rls_dirty`` so the next checkout re-asserts fail-closed):
+
+    - If the session is no longer in a transaction (``in_transaction() is False``),
+      return ``None`` so teardown never opens a fresh pooled transaction.
+    - If ``initial_connection`` is still open, reuse it directly.
+    - Otherwise, a subsequent query opened a new transaction on a fresh connection;
+      fetch that active connection via ``await session.connection()`` so its GUCs
+      are cleared before returning control to the caller.
+    """
+    in_txn_fn = getattr(session, "in_transaction", None)
+    if callable(in_txn_fn) and in_txn_fn() is False:
+        return None
+    if not _is_connection_closed(initial_connection):
+        return initial_connection
+    return await session.connection()
+
+
+def restore_session_rls_on_begin(session: Any, transaction: Any, connection: Any) -> None:
+    """Re-apply session-scoped RLS context/bypass whenever a new transaction begins.
+
+    P0-A (2.1): SQLAlchemy closes and returns the pooled connection on ``commit()``
+    or ``rollback()``. When a later query inside the same ``bypass_rls()`` or
+    ``rls_context()`` block checks out a connection, ``restore_rls_context`` resets
+    ``app.bypass_rls`` to ``''`` (fail-closed) and applies only the ambient
+    ContextVar tenant. This synchronous ``after_begin`` listener runs inside
+    SQLAlchemy's async greenlet and re-asserts the active ``session.info`` RLS
+    overrides on the new transaction's connection.
+    """
+    session_info = _get_session_info(session)
+    if not session_info:
+        return
+
+    has_bypass = bool(session_info.get("rls_bypass"))
+    tenant_id = session_info.get("rls_tenant_id")
+    if not has_bypass and not tenant_id:
+        return
+
+    if _is_sqlite(connection):
+        return
+
+    # Fail-safe ordering: flag pooled connection dirty BEFORE mutating GUCs so
+    # the next checkout re-asserts fail-closed instead of taking the 0-RTT skip.
+    mark_rls_dirty(connection)
+
+    if has_bypass and tenant_id:
+        connection.execute(
+            text(
+                f"SELECT set_config('{RLS_TENANT_VAR}', :tenant_id, false), "
+                f"set_config('{RLS_BYPASS_VAR}', 'true', false)"
+            ),
+            {"tenant_id": str(tenant_id)},
+        )
+    elif has_bypass:
+        connection.execute(text(f"SELECT set_config('{RLS_BYPASS_VAR}', 'true', false)"))
+    else:
+        connection.execute(
+            text(f"SELECT set_config('{RLS_TENANT_VAR}', :tenant_id, false)"),
+            {"tenant_id": str(tenant_id)},
+        )
+
+
+def ensure_rls_session_listener() -> None:
+    """Idempotently attach ``restore_session_rls_on_begin`` to ORM ``Session``."""
+    if not event.contains(Session, "after_begin", restore_session_rls_on_begin):
+        event.listen(Session, "after_begin", restore_session_rls_on_begin)
 
 
 def restore_rls_context(dbapi_connection: Any, connection_record: Any, connection_proxy: Any) -> None:
@@ -288,16 +383,17 @@ async def rls_context(
             # All queries in this block are filtered by tenant
             posts = await session.execute(select(Post))
     """
+    ensure_rls_session_listener()
     connection = await session.connection()
+    session_info = _get_session_info(session)
+    prev_tenant_id = session_info.get("rls_tenant_id") if session_info is not None else None
+    prev_user_id = session_info.get("rls_user_id") if session_info is not None else None
 
     try:
-        # Store in session info for restoration upon new transactions
-        if hasattr(session, "info"):
-            session.info["rls_tenant_id"] = tenant_id
-            session.info["rls_user_id"] = user_id
-        else:
-            session.sync_session.info["rls_tenant_id"] = tenant_id
-            session.sync_session.info["rls_user_id"] = user_id
+        # Store in session info for restoration upon new transactions (after_begin)
+        if session_info is not None:
+            session_info["rls_tenant_id"] = tenant_id
+            session_info["rls_user_id"] = user_id
 
         # Set RLS context
         await set_rls_context(connection, tenant_id, user_id)
@@ -310,21 +406,32 @@ async def rls_context(
         raise
 
     finally:
-        # Always clear context, even on exception
-        if hasattr(session, "info"):
-            session.info.pop("rls_tenant_id", None)
-            session.info.pop("rls_user_id", None)
-        else:
-            session.sync_session.info.pop("rls_tenant_id", None)
-            session.sync_session.info.pop("rls_user_id", None)
+        # Restore outer context if nested, otherwise clear stored session info
+        if session_info is not None:
+            if prev_tenant_id is not None:
+                session_info["rls_tenant_id"] = prev_tenant_id
+            else:
+                session_info.pop("rls_tenant_id", None)
+            if prev_user_id is not None:
+                session_info["rls_user_id"] = prev_user_id
+            else:
+                session_info.pop("rls_user_id", None)
 
-        # T4 FIX: the transaction may be aborted here (caller raised), so
-        # clear_rls_context can fail - previously that CRITICAL raise replaced
-        # the caller's real exception. Log instead of raising; the pool
-        # checkout listener (restore_rls_context) still resets all RLS vars
-        # fail-closed before this connection is reused.
+        # T4 FIX + P0-A (2.1): the initial connection may have been closed by an
+        # in-block commit(), or the transaction may be aborted (caller raised).
+        # Clear only when an active transaction/connection exists; connections
+        # already returned to the pool carry rls_dirty and are reset on checkout.
         try:
-            await clear_rls_context(connection)
+            active_conn = await _resolve_active_connection(session, connection)
+            if active_conn is not None:
+                if prev_tenant_id is not None:
+                    await set_rls_context(active_conn, str(prev_tenant_id), prev_user_id)
+                elif session_info is not None and session_info.get("rls_bypass"):
+                    if not _is_sqlite(active_conn):
+                        mark_rls_dirty(active_conn)
+                        await active_conn.execute(text(f"SELECT set_config('{RLS_TENANT_VAR}', '', false)"))
+                else:
+                    await clear_rls_context(active_conn)
         except Exception as clear_err:  # noqa: BLE001
             logger.error("Failed to clear RLS context during rls_context teardown", error=str(clear_err))
 
@@ -394,6 +501,7 @@ async def bypass_rls(
     if not reason:
         raise ValueError("Reason is required for RLS bypass (audit trail)")
 
+    ensure_rls_session_listener()
     connection = await session.connection()
 
     # SQLite does not support set_config - skip bypass silently
@@ -407,6 +515,9 @@ async def bypass_rls(
     # a checkout forces the next checkout to re-assert fail-closed).
     mark_rls_dirty(connection)
 
+    session_info = _get_session_info(session)
+    prev_user_id = session_info.get("rls_user_id") if session_info is not None else None
+    depth_incremented = False
     bypass_applied = False
     try:
         # P0.3 / T2 FIX: Write the mandatory audit row on the dedicated audit
@@ -426,11 +537,21 @@ async def bypass_rls(
             # Re-raise to abort the RLS bypass (Q-M9: typed, not string-matched)
             raise RLSAuditFailureError(f"RLS bypass aborted due to audit log failure: {audit_error}") from audit_error
 
-        # Store in session info for restoration upon new transactions
-        if hasattr(session, "info"):
+        # P0-A (2.1 / 11.2): Track re-entrant bypass depth in session.info so
+        # nested bypass_rls blocks (e.g. update_member -> _clear_other_defaults)
+        # do not strip the outer bypass on inner exit, and after_begin restores
+        # app.bypass_rls across multi-commit loops.
+        if session_info is not None:
+            current_depth = int(session_info.get("rls_bypass_depth", 0))
+            session_info["rls_bypass_depth"] = current_depth + 1
+            session_info["rls_bypass"] = True
+            session_info["rls_user_id"] = user_id
+            depth_incremented = True
+        elif hasattr(session, "info"):
+            # Preserve exact dict-like write contract for MagicMock(spec=AsyncSession) test doubles.
             session.info["rls_bypass"] = True
             session.info["rls_user_id"] = user_id
-        else:
+        elif hasattr(session, "sync_session"):
             session.sync_session.info["rls_bypass"] = True
             session.sync_session.info["rls_user_id"] = user_id
 
@@ -438,8 +559,9 @@ async def bypass_rls(
         # K4/T3 FIX: use a SESSION-level setting (is_local=false). With
         # transaction-local 'true', the first COMMIT inside a multi-batch
         # operation silently dropped app.bypass_rls and every later batch
-        # failed closed. Session-level is safe: bypass_rls' finally clears it,
-        # and restore_rls_context resets it to '' on every pool checkout.
+        # failed closed. Session-level is safe: bypass_rls' finally clears it
+        # when depth returns to 0, after_begin re-applies across commits, and
+        # restore_rls_context resets it to '' on every pool checkout.
         await connection.execute(text(f"SELECT set_config('{RLS_BYPASS_VAR}', 'true', false)"))
         bypass_applied = True
 
@@ -454,19 +576,36 @@ async def bypass_rls(
         yield session
 
     finally:
-        # Clear bypass flag from stored info
-        if hasattr(session, "info"):
-            session.info.pop("rls_bypass", None)
-            session.info.pop("rls_user_id", None)
-        else:
-            session.sync_session.info.pop("rls_bypass", None)
-            session.sync_session.info.pop("rls_user_id", None)
+        should_clear_guc = bypass_applied
+        if session_info is not None and depth_incremented:
+            remaining_depth = max(0, int(session_info.get("rls_bypass_depth", 1)) - 1)
+            if remaining_depth > 0:
+                session_info["rls_bypass_depth"] = remaining_depth
+                if prev_user_id is not None:
+                    session_info["rls_user_id"] = prev_user_id
+                else:
+                    session_info.pop("rls_user_id", None)
+                should_clear_guc = False
+            else:
+                session_info.pop("rls_bypass_depth", None)
+                session_info.pop("rls_bypass", None)
+                session_info.pop("rls_user_id", None)
+        elif session_info is None:
+            if hasattr(session, "info"):
+                session.info.pop("rls_bypass", None)
+                session.info.pop("rls_user_id", None)
+            elif hasattr(session, "sync_session"):
+                session.sync_session.info.pop("rls_bypass", None)
+                session.sync_session.info.pop("rls_user_id", None)
 
-        if bypass_applied:
+        if should_clear_guc:
             try:
-                # K4/T3 FIX: clear at session level to match the session-level set.
-                await connection.execute(text(f"SELECT set_config('{RLS_BYPASS_VAR}', '', false)"))
-                logger.debug("RLS bypass cleared")
+                active_conn = await _resolve_active_connection(session, connection)
+                if active_conn is not None:
+                    mark_rls_dirty(active_conn)
+                    # K4/T3 FIX: clear at session level to match the session-level set.
+                    await active_conn.execute(text(f"SELECT set_config('{RLS_BYPASS_VAR}', '', false)"))
+                    logger.debug("RLS bypass cleared")
             except Exception as e:
                 logger.warning("Failed to clear RLS bypass", error=str(e))
 
@@ -572,6 +711,10 @@ __all__ = [
     "RLS_TENANT_VAR",
     "RLS_BYPASS_VAR",
     "RLSAuditFailureError",
+    "ensure_rls_session_listener",
+    "mark_rls_dirty",
+    "restore_rls_context",
+    "restore_session_rls_on_begin",
     "set_rls_context",
     "clear_rls_context",
     "rls_context",

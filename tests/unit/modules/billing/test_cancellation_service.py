@@ -12,6 +12,12 @@ from src.app.modules.billing.subscription_service import UserSubscriptionService
 from src.app.shared.exceptions import ModelNotFoundError
 
 
+def _scoped_result(row: object) -> MagicMock:
+    res = MagicMock()
+    res.scalar_one_or_none.return_value = row
+    return res
+
+
 @pytest.fixture
 def mock_db_session():
     """Create a mock async database session."""
@@ -72,9 +78,9 @@ class TestCancellationService:
             mock_get.side_effect = [mock_subscription, mock_updated_subscription]
 
             with patch(
-                "src.app.modules.billing.crud.crud_stripe_settings.get",
+                "src.app.core.db.scoped.execute_scoped",
                 new_callable=AsyncMock,
-                return_value=None,
+                return_value=_scoped_result(None),
             ):
                 with patch(
                     "src.app.modules.billing.crud.crud_user_subscriptions.update",
@@ -130,9 +136,9 @@ class TestCancellationService:
             mock_get.return_value = mock_subscription
 
             with patch(
-                "src.app.modules.billing.crud.crud_stripe_settings.get",
+                "src.app.core.db.scoped.execute_scoped",
                 new_callable=AsyncMock,
-                return_value=None,
+                return_value=_scoped_result(None),
             ):
                 with patch(
                     "src.app.modules.billing.crud.crud_user_subscriptions.update",
@@ -213,11 +219,11 @@ class TestCancellationWithStripe:
             ),
         ):
             with patch(
-                "src.app.modules.billing.crud.crud_stripe_settings.get",
+                "src.app.core.db.scoped.execute_scoped",
                 new_callable=AsyncMock,
-                # Full-row shape: tenant_id is non-nullable and always present
-                # in a real FastCRUD get; the gateway asserts ownership on it.
-                return_value={"tenant_id": 1, "encrypted_secret_key": "dummy_key"},
+                # Full-row shape: tenant_id is non-nullable and always present;
+                # the gateway queries via ExplicitTenant and asserts ownership.
+                return_value=_scoped_result({"tenant_id": 1, "encrypted_secret_key": "dummy_key"}),
             ):
                 with patch(
                     "src.app.core.security.encryption.CredentialEncryption.decrypt_column",

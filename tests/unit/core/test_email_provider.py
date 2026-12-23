@@ -41,6 +41,7 @@ def mock_smtp_cls():
         instance.send_message = AsyncMock()
         instance.connect = AsyncMock()
         instance.starttls = AsyncMock()
+        instance.noop = AsyncMock()
         instance.quit = AsyncMock()
         yield cls
 
@@ -58,9 +59,14 @@ async def test_send_email_success(smtp_provider, email_message, mock_smtp_cls):
 
         assert result is True
         instance = mock_smtp_cls.return_value
-        # P2-D: pooled connection handshake happens once per connection
+        # P2-D + P0-C2 (18.1): TLS/timeout configured on SMTP() so connect()
+        # negotiates STARTTLS before AUTH with no duplicate manual starttls().
+        smtp_kwargs = mock_smtp_cls.call_args.kwargs
+        assert smtp_kwargs["start_tls"] is True
+        assert smtp_kwargs["use_tls"] is False
+        assert smtp_kwargs["timeout"] == 15.0
         instance.connect.assert_awaited_once()
-        instance.starttls.assert_awaited_once()
+        instance.starttls.assert_not_awaited()
         instance.send_message.assert_awaited_once()
         # Healthy connection returned to the pool, not closed
         instance.quit.assert_not_awaited()

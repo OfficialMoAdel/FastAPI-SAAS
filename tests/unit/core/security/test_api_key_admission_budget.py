@@ -30,6 +30,7 @@ from starlette.datastructures import Headers
 
 from src.app.core.config import settings
 from src.app.core.security import rate_policy
+from src.app.core.security.api_key_identity import ApiKeyIdentity
 from src.app.core.security.auto_ban import BanInfo
 from src.app.core.security.request_admission import (
     AdmissionOutcome,
@@ -91,12 +92,23 @@ def _ctx(**overrides: object) -> _RateLimitContext:
     return _RateLimitContext(**fields)  # type: ignore[arg-type]
 
 
+_RESOLVED_UNTIERED_IDENTITY = ApiKeyIdentity(
+    user_id=42,
+    tenant_id="t1",
+    key_id=7,
+    scopes=["read"],
+    tier_id=None,
+    tier_name=None,
+)
+
+
 async def _evaluate(
     request: MagicMock,
     *,
     auto_ban: bool = False,
     jwt_payload: dict[str, object] | None = None,
     limited: bool = False,
+    api_key_identity: ApiKeyIdentity | None = _RESOLVED_UNTIERED_IDENTITY,
 ) -> _Run:
     """Drive ``evaluate`` once with every counter recorded instead of run.
 
@@ -123,6 +135,10 @@ async def _evaluate(
 
     with (
         patch("src.app.core.security.request_admission.settings") as settings_mock,
+        patch(
+            "src.app.core.security.request_admission.resolve_api_key_identity",
+            AsyncMock(return_value=api_key_identity),
+        ),
         patch("src.app.core.security.request_admission.get_cached_jwt_payload", return_value=jwt_payload),
         patch("src.app.core.security.request_admission.get_ban_info", AsyncMock(return_value=BanInfo(False))),
         patch("src.app.core.security.request_admission.consume", AsyncMock(side_effect=_record)),
@@ -139,6 +155,7 @@ async def _evaluate(
         patch.object(RequestAdmissionService, "_check_anonymous_aggregate", aggregate),
     ):
         settings_mock.security.AUTO_BAN_ENABLED = auto_ban
+        settings_mock.security.IP_BLACKLIST_ENABLED = False
         settings_mock.security.IP_WHITELIST_BYPASS_RATE_LIMIT = False
         settings_mock.rate_limit.API_KEY_LIMIT = _API_KEY_LIMIT
         settings_mock.rate_limit.DEFAULT_ANONYMOUS_LIMIT = _ANONYMOUS_LIMIT
@@ -219,6 +236,17 @@ class TestApiKeyViolationsDoNotEarnAutoBan:
 
 class TestAnonymousAndRevokedTokenPathsAreUnchanged:
     """The fix must not move a bucket that was already correct."""
+
+    @pytest.mark.asyncio
+    async def test_unverified_fake_api_key_falls_back_to_anonymous_and_auto_ban(self) -> None:
+        """P0-B (15.2): a fake/unresolved X-API-Key must NOT get API_KEY_LIMIT or skip auto-ban."""
+        run = await _evaluate(_request(_API_KEY_HEADER), api_key_identity=None)
+
+        run.aggregate.assert_awaited_once_with(_IP)
+        assert run.consumed == [(f"rate_limit:anonymous:ip:{_IP}:users_me", *_ANONYMOUS_LIMIT)]
+
+        limited_run = await _evaluate(_request(_API_KEY_HEADER), api_key_identity=None, auto_ban=True, limited=True)
+        limited_run.auto_ban.assert_awaited_once_with(_IP)
 
     @pytest.mark.asyncio
     async def test_a_browser_without_a_key_still_gets_the_anonymous_budget_and_ceiling(self) -> None:

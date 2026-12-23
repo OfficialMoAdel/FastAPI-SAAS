@@ -307,3 +307,57 @@ class TestP444WorkspaceListingAndSwitching:
             assert second["is_default"] is True
             acme_members = await svc.list_members(tenant_id=acme.id)
             assert acme_members["items"][0]["is_default"] is False
+
+    @pytest.mark.asyncio
+    async def test_removing_home_tenant_membership_revokes_and_blocks_switch_then_readd_reactivates(
+        self, multi_org_world
+    ) -> None:
+        """P0-B (11.1): removing a user from their home tenant must not fall back to User.tenant_id."""
+        session, acme, beta, _gamma, user, role_acme_admin, _role_beta_editor, _role_beta_viewer = multi_org_world
+        svc = TenantMembershipService(session)
+
+        with (
+            patch("src.app.modules.tenants.membership_service.bypass_rls", _noop_bypass_rls),
+            patch("src.app.modules.tenants.membership_service.audit", new_callable=AsyncMock),
+        ):
+            await svc.add_member(
+                tenant_id=acme.id,
+                data=TenantMembershipCreate(user_id=user.id, role_id=role_acme_admin.id, is_default=True),
+                actor_is_superuser=True,
+            )
+            await svc.add_member(
+                tenant_id=beta.id,
+                data=TenantMembershipCreate(user_id=user.id),
+                actor_is_superuser=True,
+            )
+
+            # Evict user from their home tenant (acme).
+            await svc.remove_member(tenant_id=acme.id, user_id=user.id, actor_is_superuser=True)
+
+            # Home-tenant row is transitioned to REVOKED (not hard-deleted), blocking fallback.
+            members = await svc.list_members(tenant_id=acme.id, actor_is_superuser=True)
+            assert members["total"] == 1
+            assert members["items"][0]["status"] == MembershipStatus.REVOKED
+            assert members["items"][0]["role_id"] is None
+            assert members["items"][0]["is_default"] is False
+
+            # Home tenant no longer appears in list_user_workspaces and switch_workspace refuses it.
+            workspaces = await svc.list_user_workspaces(user_id=user.id)
+            assert {w["tenant_slug"] for w in workspaces["items"]} == {"beta"}
+            with pytest.raises(ModelNotFoundError):
+                await svc.switch_workspace(user_id=user.id, target_tenant_id=acme.id)
+
+            # Re-adding the evicted user to their home tenant reactivates the revoked row cleanly.
+            reactivated = await svc.add_member(
+                tenant_id=acme.id,
+                data=TenantMembershipCreate(user_id=user.id, role_id=role_acme_admin.id, is_default=True),
+                actor_is_superuser=True,
+            )
+            assert reactivated["status"] == MembershipStatus.ACTIVE
+            assert reactivated["role_id"] == role_acme_admin.id
+            assert reactivated["is_default"] is True
+
+            workspaces_after = await svc.list_user_workspaces(user_id=user.id)
+            assert {w["tenant_slug"] for w in workspaces_after["items"]} == {"acme", "beta"}
+            switched = await svc.switch_workspace(user_id=user.id, target_tenant_id=acme.id)
+            assert switched["tenant_id"] == acme.id

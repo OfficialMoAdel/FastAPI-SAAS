@@ -56,6 +56,9 @@ class InMemoryCacheAdapter:
             self._store.pop(k, None)
         return removed
 
+    async def delete_strict(self, *keys: str) -> int:
+        return await self.delete(*keys)
+
     async def exists(self, key: str) -> bool:
         return key in self._store
 
@@ -138,6 +141,7 @@ class TestContractBothAdapters:
             "set_nx",
             "set_nx_many",
             "delete",
+            "delete_strict",
             "release_lock_if_owned",
             "exists",
             "tenant_key",
@@ -152,6 +156,7 @@ class TestContractBothAdapters:
             dir(fake_adapter)
         )
         assert hasattr(CacheClient, "set_nx_many"), "set_nx_many must be part of the Protocol"
+        assert hasattr(CacheClient, "delete_strict"), "delete_strict must be part of the Protocol"
 
 
 class TestRedisAdapterDelegation:
@@ -188,6 +193,24 @@ class TestRedisAdapterDelegation:
     async def test_delete_delegates(self, _redis_mock):
         assert await cache_client.delete("a", "b") == 1
         _redis_mock.delete.assert_awaited_once_with("a", "b")
+
+    @pytest.mark.asyncio
+    async def test_delete_strict_delegates(self, _redis_mock):
+        assert await cache_client.delete_strict("a", "b") == 1
+        _redis_mock.delete.assert_awaited_once_with("a", "b")
+
+    @pytest.mark.asyncio
+    async def test_delete_strict_empty_keys_returns_zero_without_client(self, monkeypatch):
+        monkeypatch.setattr("src.app.core.utils.cache.client", None)
+        assert await cache_client.delete_strict() == 0
+
+    @pytest.mark.asyncio
+    async def test_delete_strict_raises_when_client_is_none(self, monkeypatch):
+        from src.app.core.exceptions.cache_exceptions import MissingClientError
+
+        monkeypatch.setattr("src.app.core.utils.cache.client", None)
+        with pytest.raises(MissingClientError):
+            await cache_client.delete_strict("k")
 
     @pytest.mark.asyncio
     async def test_none_client_is_safe_noop(self, monkeypatch):

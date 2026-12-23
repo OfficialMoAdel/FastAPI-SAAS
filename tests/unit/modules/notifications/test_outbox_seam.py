@@ -247,7 +247,8 @@ class TestHandleNotificationRequestEventOutbox:
 
             mock_db.add.assert_called_once()
             added_notif = mock_db.add.call_args[0][0]
-            assert added_notif.status == NotificationStatus.FAILED
+            # P0-C2 (18.2): Unavailable ARQ queue keeps row PENDING (with error metadata) for recovery.
+            assert added_notif.status == NotificationStatus.PENDING
             assert added_notif.error_message == "ARQ queue not available"
 
 

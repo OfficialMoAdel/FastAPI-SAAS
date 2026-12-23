@@ -510,8 +510,8 @@ async def _record_delivery_outcome(
         await breaker.record_failure(Exception(f"HTTP {response.status_code}"), probe_claimed)
         delivery.error_message = f"HTTP {response.status_code}"
 
-        # SECURITY FIX: Do not retry non-transient 4xx errors (e.g., 400, 422)
-        if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
+        # SECURITY FIX + P0-C1 (1.1): Do not retry non-transient 4xx (retry 408/421/429)
+        if 400 <= response.status_code < 500 and response.status_code not in (408, 421, 429):
             delivery.status = WebhookDeliveryStatus.FAILED
             logger.error(
                 "Webhook failed with permanent 4xx error, skipping retries",

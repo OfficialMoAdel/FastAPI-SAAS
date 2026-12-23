@@ -17,7 +17,12 @@ from src.app.modules.notifications.models import Notification, NotificationStatu
 logger = get_logger(__name__)
 
 # Outbox terminal-state & recovery bounds.
+# NOTIFICATION_MAX_PENDING_AGE_HOURS is kept exported as the outer terminal
+# ceiling / backward-compat constant; P0-C2 (18.2) lowers the recovery sweep
+# cutoff to 10 minutes so time-sensitive auth emails (15-60m tokens) recover
+# promptly instead of waiting 24 hours.
 NOTIFICATION_MAX_PENDING_AGE_HOURS: int = 24
+NOTIFICATION_RECOVERY_MIN_AGE_MINUTES: int = 10
 NOTIFICATION_RECOVERY_BATCH_SIZE: int = 100
 NOTIFICATION_MAX_RECOVERY_RETRIES: int = 3
 
@@ -94,14 +99,16 @@ async def recover_stuck_notifications(ctx: dict[str, Any]) -> int:
     row terminally FAILED.
     """
     log = _svc_attr("logger", logger)
-    max_age_hours: int = _svc_attr("NOTIFICATION_MAX_PENDING_AGE_HOURS", NOTIFICATION_MAX_PENDING_AGE_HOURS)
+    min_age_minutes: int = _svc_attr(
+        "NOTIFICATION_RECOVERY_MIN_AGE_MINUTES", NOTIFICATION_RECOVERY_MIN_AGE_MINUTES
+    )
     batch_size: int = _svc_attr("NOTIFICATION_RECOVERY_BATCH_SIZE", NOTIFICATION_RECOVERY_BATCH_SIZE)
     max_retries: int = _svc_attr("NOTIFICATION_MAX_RECOVERY_RETRIES", NOTIFICATION_MAX_RECOVERY_RETRIES)
     batch_liveness = _svc_attr("_notifications_jobs_live", _notifications_jobs_live)
 
     reenqueued = 0
     swept_failed = 0
-    cutoff_time = datetime.now(UTC) - timedelta(hours=max_age_hours)
+    cutoff_time = datetime.now(UTC) - timedelta(minutes=min_age_minutes)
 
     from src.app.core.db.database import get_db_context
     from src.app.core.db.rls import bypass_rls
@@ -142,15 +149,26 @@ async def recover_stuck_notifications(ctx: dict[str, Any]) -> int:
                 ):
                     next_retry = current_retries + 1
                     try:
-                        await arq_pool.enqueue_job(
+                        # P0-C2 (18.2): Unique per-retry _job_id avoids silent None
+                        # returns when arq:result:{notification_id} is still cached
+                        # for keep_result=3600. Verify return value and skip on
+                        # transient Redis failures instead of falling through to FAILED.
+                        job = await arq_pool.enqueue_job(
                             "send_email_task",
                             str(notification.id),
                             notification.to_email,
                             notification.subject,
                             persisted_body,
                             str(notification.tenant_id) if notification.tenant_id else None,
-                            _job_id=str(notification.id),
+                            _job_id=f"{notification.id}:recovery:{next_retry}",
                         )
+                        if job is None:
+                            log.info(
+                                "notification_recovery_already_queued",
+                                notification_id=str(notification.id),
+                                retry_count=current_retries,
+                            )
+                            continue
                         notification.retry_count = next_retry
                         reenqueued += 1
                         log.info(
@@ -165,6 +183,7 @@ async def recover_stuck_notifications(ctx: dict[str, Any]) -> int:
                             notification_id=str(notification.id),
                             error=str(exc),
                         )
+                        continue
 
                 notification.status = NotificationStatus.FAILED
                 notification.error_message = "Recovery window exhausted"
@@ -191,6 +210,7 @@ __all__ = [
     "NOTIFICATION_MAX_PENDING_AGE_HOURS",
     "NOTIFICATION_MAX_RECOVERY_RETRIES",
     "NOTIFICATION_RECOVERY_BATCH_SIZE",
+    "NOTIFICATION_RECOVERY_MIN_AGE_MINUTES",
     "_notification_job_is_live",
     "_notifications_jobs_live",
     "recover_stuck_notifications",

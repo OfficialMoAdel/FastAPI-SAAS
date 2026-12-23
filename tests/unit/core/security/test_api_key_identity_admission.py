@@ -189,11 +189,14 @@ async def _evaluate(
     async def _record_ban_and_rate_limit(
         client_ip: str, key: str, limit: int, period: int, **kwargs: Any
     ) -> tuple[Any, tuple[bool, int, int, bool], None]:
-        # F-10: the composite now returns a third element (the folded
-        # aggregate verdict). An API-key caller never folds the ceiling
-        # (`api_key_metered` excludes it), so the third element is None.
+        # F-10 + P0-B (15.2): a RESOLVED API-key caller never folds the anonymous
+        # aggregate ceiling (`aggregate_limit == 0`); an UNVERIFIED/fake API-key
+        # header IS metered as anonymous and MUST fold the ceiling (`aggregate_limit > 0`).
         metered.append((key, limit, period))
-        assert kwargs.get("aggregate_limit", 0) == 0, "an API-key caller must not fold the anonymous ceiling"
+        if identity is not None and request.headers.get("x-api-key"):
+            assert kwargs.get("aggregate_limit", 0) == 0, (
+                "a resolved API-key caller must not fold the anonymous ceiling"
+            )
         return MagicMock(is_banned=False), (limited, 0, period, False), None
 
     aggregate = AsyncMock(return_value=(False, 250, _AGGREGATE_LIMIT[1]))
@@ -225,6 +228,7 @@ async def _evaluate(
         patch.object(RequestAdmissionService, "_check_anonymous_aggregate", aggregate),
     ):
         settings_mock.security.AUTO_BAN_ENABLED = auto_ban
+        settings_mock.security.IP_BLACKLIST_ENABLED = False
         settings_mock.security.IP_WHITELIST_BYPASS_RATE_LIMIT = False
         settings_mock.rate_limit.API_KEY_LIMIT = _API_KEY_LIMIT
         settings_mock.rate_limit.DEFAULT_ANONYMOUS_LIMIT = _ANONYMOUS_LIMIT
@@ -434,20 +438,22 @@ class TestAnIdentityWithoutATierKeepsG4mysBudget:
 
 
 class TestUnverifiedKeyBehaviour:
-    """g4my's behaviour, unchanged. These pass before AND after: that is the point."""
+    """P0-B (15.2): unresolved/spoofed X-API-Key headers are metered as anonymous traffic."""
 
     @pytest.mark.asyncio
-    async def test_a_cache_miss_keeps_the_per_source_ip_budget(self) -> None:
+    async def test_a_cache_miss_or_fake_key_falls_back_to_anonymous_budget(self) -> None:
         run = await _evaluate(_request(_API_KEY_HEADER), identity=None)
 
         assert run.outcome.action == "admit"
-        assert run.consumed == [(_source_ip_bucket(), *_API_KEY_LIMIT)]
+        assert run.consumed == [(f"rate_limit:anonymous:ip:{_IP}:{_PATH}", *_ANONYMOUS_LIMIT)]
+        run.aggregate.assert_awaited_once_with(_IP)
 
     @pytest.mark.asyncio
-    async def test_an_empty_header_value_is_treated_as_unverified(self) -> None:
+    async def test_an_empty_header_value_is_treated_as_anonymous(self) -> None:
         run = await _evaluate(_request({"X-API-Key": ""}), identity=_identity())
 
-        assert run.consumed == [(_source_ip_bucket(), *_API_KEY_LIMIT)]
+        assert run.consumed == [(f"rate_limit:anonymous:ip:{_IP}:{_PATH}", *_ANONYMOUS_LIMIT)]
+        run.aggregate.assert_awaited_once_with(_IP)
 
 
 class TestApiKeyViolationsNeverEarnAutoBan:
@@ -473,11 +479,12 @@ class TestApiKeyViolationsNeverEarnAutoBan:
         assert "X-Banned" not in (run.outcome.verdict.headers if run.outcome.verdict else {})
 
     @pytest.mark.asyncio
-    async def test_an_unverified_key_violation_does_not_either(self) -> None:
+    async def test_an_unverified_key_violation_escalates_to_auto_ban(self) -> None:
+        """P0-B (15.2): spoofed X-API-Key headers must not exempt attackers from auto-ban."""
         run = await _evaluate(_request(_API_KEY_HEADER), identity=None, auto_ban=True, limited=True)
 
-        assert run.outcome.action == "limited"
-        run.auto_ban.assert_not_awaited()
+        assert run.metered == [(f"rate_limit:anonymous:ip:{_IP}:{_PATH}", *_ANONYMOUS_LIMIT)]
+        run.auto_ban.assert_awaited_once_with(_IP)
 
     def test_the_live_api_key_budget_is_still_above_the_anonymous_default(self) -> None:
         assert tuple(settings.rate_limit.API_KEY_LIMIT) == _API_KEY_LIMIT

@@ -26,6 +26,7 @@ from src.app.modules.notifications.recovery import (  # noqa: F401
     NOTIFICATION_MAX_PENDING_AGE_HOURS,
     NOTIFICATION_MAX_RECOVERY_RETRIES,
     NOTIFICATION_RECOVERY_BATCH_SIZE,
+    NOTIFICATION_RECOVERY_MIN_AGE_MINUTES,
     _notification_job_is_live,
     _notifications_jobs_live,
     recover_stuck_notifications,

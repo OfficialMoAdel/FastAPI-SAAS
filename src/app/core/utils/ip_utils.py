@@ -39,6 +39,27 @@ except ValueError:
 
 
 @lru_cache(maxsize=2048)
+def _normalize_ip(ip_str: str) -> str | None:
+    """Validate and canonicalize an IPv4/IPv6 address string (P0-B 24.1).
+
+    - Rejects empty strings and non-IP garbage (returns ``None``).
+    - Unwraps IPv4-mapped IPv6 addresses (``::ffff:1.2.3.4`` -> ``1.2.3.4``).
+    - Canonicalizes IPv6 representation via ``.compressed`` so equivalent forms
+      (``2001:db8::1`` vs ``2001:0db8::1``) map to a single rate-limit/ban key.
+    """
+    cleaned = ip_str.strip()
+    if not cleaned:
+        return None
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.compressed
+
+
+@lru_cache(maxsize=2048)
 def _is_ip_in_trusted_networks(ip_str: str) -> bool:
     """Check if an IP is within any trusted network (network-only check, cached).
 
@@ -54,11 +75,11 @@ def _is_ip_in_trusted_networks(ip_str: str) -> bool:
     Returns:
         True if IP is within a trusted network, False otherwise.
     """
-    try:
-        ip = ipaddress.ip_address(ip_str)
-        return any(ip in network for network in TRUSTED_PROXY_NETWORKS)
-    except ValueError:
+    normalized = _normalize_ip(ip_str)
+    if normalized is None:
         return False
+    ip = ipaddress.ip_address(normalized)
+    return any(ip in network for network in TRUSTED_PROXY_NETWORKS)
 
 
 @lru_cache(maxsize=2048)
@@ -72,17 +93,18 @@ def _is_trusted_proxy_cached(ip_str: str) -> bool:
     Test fixtures that monkeypatch TRUSTED_PROXY_* must clear this cache
     alongside _is_ip_in_trusted_networks.
     """
-    if ip_str in TRUSTED_PROXY_IPS:
+    normalized = _normalize_ip(ip_str)
+    if ip_str in TRUSTED_PROXY_IPS or (normalized is not None and normalized in TRUSTED_PROXY_IPS):
         return True
 
-    try:
-        ip = ipaddress.ip_address(ip_str)
-        if ip.is_loopback:
-            return True
-    except ValueError:
+    if normalized is None:
         return False
 
-    return _is_ip_in_trusted_networks(ip_str)
+    ip = ipaddress.ip_address(normalized)
+    if ip.is_loopback:
+        return True
+
+    return _is_ip_in_trusted_networks(normalized)
 
 
 def is_trusted_proxy(ip_str: str) -> bool:
@@ -105,7 +127,9 @@ def is_trusted_proxy(ip_str: str) -> bool:
     if ip_str == "testclient":
         from src.app.core.config.environment import EnvironmentOption
 
-        return bool(settings.env.ENVIRONMENT != EnvironmentOption.PRODUCTION)
+        # P0-B (24.1): Only trust Starlette's TestClient sentinel in LOCAL,
+        # never in STAGING or PRODUCTION.
+        return bool(settings.env.ENVIRONMENT == EnvironmentOption.LOCAL)
 
     return _is_trusted_proxy_cached(ip_str)
 
@@ -115,7 +139,8 @@ def get_client_ip(request: Request) -> str:
 
     SECURITY FIX: Prevents IP spoofing attacks by parsing X-Forwarded-For
     from right to left. We skip any IPs that belong to trusted proxy networks
-    and return the first untrusted IP.
+    and return the first untrusted valid canonical IP. Malformed or empty XFF
+    entries fail closed to the socket peer address (P0-B 24.1).
 
     Args:
         request: FastAPI Request object
@@ -123,17 +148,22 @@ def get_client_ip(request: Request) -> str:
     Returns:
         The evaluated true client IP, or 'unknown'.
     """
-    client_ip = request.client.host if request.client else "unknown"
+    raw_peer = request.client.host if request.client else "unknown"
+    client_ip = _normalize_ip(raw_peer) or raw_peer
 
     if is_trusted_proxy(client_ip):
         forwarded_for = request.headers.get("X-Forwarded-For")
         if forwarded_for:
             # IPs are appended left-to-right: client, proxy1, proxy2.
             # Thus, the real client IP is the rightmost IP that is not a trusted proxy.
-            ips = [ip.strip() for ip in forwarded_for.split(",")]
-            for ip in reversed(ips):
-                if not is_trusted_proxy(ip):
-                    return ip
+            for raw_hop in reversed(forwarded_for.split(",")):
+                normalized_hop = _normalize_ip(raw_hop)
+                if normalized_hop is None:
+                    # P0-B (24.1): Never return "" or arbitrary spoofed non-IP text
+                    # into rate-limit / auto-ban / audit keys. Fail closed to peer.
+                    return client_ip
+                if not is_trusted_proxy(normalized_hop):
+                    return normalized_hop
             # Every hop in the chain is a trusted proxy, so the chain carries
             # no untrusted hop to identify the client. Returning ips[0] here
             # would hand back the LEFTMOST entry, which is the one an

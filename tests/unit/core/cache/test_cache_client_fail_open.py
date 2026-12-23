@@ -63,6 +63,22 @@ class TestFailsOpen:
         with patch("src.app.core.redis_provider.get_redis", return_value=_broken_client()):
             assert await adapter.delete("k") == 0
 
+    async def test_delete_strict_propagates_the_delete_error(self) -> None:
+        """P0-A (20.1): invalidation callers must observe Redis delete failures."""
+        adapter = RedisCacheAdapter()
+        with patch("src.app.core.redis_provider.get_redis", return_value=_broken_client()):
+            with pytest.raises(ConnectionError):
+                await adapter.delete_strict("k")
+
+    async def test_delete_strict_raises_missing_client_when_none(self) -> None:
+        """P0-A (20.1): uninitialized Redis must fail loudly on strict invalidation."""
+        from src.app.core.exceptions.cache_exceptions import MissingClientError
+
+        adapter = RedisCacheAdapter()
+        with patch("src.app.core.redis_provider.get_redis", return_value=None):
+            with pytest.raises(MissingClientError):
+                await adapter.delete_strict("k")
+
     async def test_exists_reports_absent(self) -> None:
         adapter = RedisCacheAdapter()
         with patch("src.app.core.redis_provider.get_redis", return_value=_broken_client()):

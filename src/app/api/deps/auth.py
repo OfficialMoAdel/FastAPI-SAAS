@@ -310,9 +310,25 @@ async def _load_and_validate_user(
     return user
 
 
+def _extract_token_tenant_id(token_data: Any) -> str | None:
+    """Extract the JWT ``tenant_id`` claim from a cached payload dict or ``TokenData``."""
+    raw: Any = None
+    if isinstance(token_data, dict):
+        raw = token_data.get("tenant_id")
+    else:
+        raw_payload = getattr(token_data, "raw_payload", None)
+        if isinstance(raw_payload, dict):
+            raw = raw_payload.get("tenant_id")
+        else:
+            raw = getattr(token_data, "tenant_id", None)
+    return str(raw) if raw is not None else None
+
+
 def _enforce_user_tenant_match(
     user: dict[str, Any],
     current_tenant: Any,
+    *,
+    token_tenant_id: str | None = None,
 ) -> None:
     """Shared tenant-mismatch check (superusers bypass).
 
@@ -320,6 +336,12 @@ def _enforce_user_tenant_match(
     silently skipped the binding check on tenant-exempt paths. Test identity
     instead. Identity — not ``is_active``, which is a real field: a
     legitimately deactivated tenant must still be bound to its own users.
+
+    P0-B (16.1): when the JWT carries a ``tenant_id`` claim, it MUST match
+    ``current_tenant`` for non-superusers. Without this check, a multi-org
+    member holding a JWT scoped to Tenant A could replay it with
+    ``X-Tenant-ID: tenant-b``, bypassing ``switch_workspace`` because
+    ``_load_multi_org_member_user`` binds ``user["tenant_id"] = target_tenant_id``.
 
     The superuser bypass runs FIRST, deliberately. Tenant-exempt prefixes
     such as /api/v1/tenants bind NO_TENANT and are gated by
@@ -331,8 +353,17 @@ def _enforce_user_tenant_match(
         return
     if current_tenant is None or current_tenant is NO_TENANT:
         raise denial(DenialReason.TENANT_CONTEXT_MISSING)
-    user_tid = str(user.get("tenant_id")) if user.get("tenant_id") is not None else None
     curr_tid = str(getattr(current_tenant, "id", getattr(current_tenant, "tenant_id", None)))
+    if token_tenant_id is not None and str(token_tenant_id) != curr_tid:
+        logger.warning(
+            "jwt_tenant_claim_mismatch_detected",
+            user_id=user.get("id"),
+            token_tenant_id=str(token_tenant_id),
+            requested_tenant_id=getattr(current_tenant, "id", None),
+            requested_tenant_slug=getattr(current_tenant, "slug", None),
+        )
+        raise denial(DenialReason.TENANT_MISMATCH)
+    user_tid = str(user.get("tenant_id")) if user.get("tenant_id") is not None else None
     if user_tid != curr_tid:
         logger.warning(
             "tenant_mismatch_detected",
@@ -370,9 +401,10 @@ async def _resolve_optional_bearer_flow(
     try:
         resolved = await _resolve_token_data(request, token, cached_payload, db)
         token_data, username_or_email, payload_version, _jti, jwt_exp, session_id = resolved
+        token_tenant_id = _extract_token_tenant_id(token_data)
         user = await _load_and_validate_user(db, username_or_email, payload_version, current_tenant=current_tenant)
         await _enforce_session_valid(session_id, None, user.get("id"), jwt_exp)
-        _enforce_user_tenant_match(user, current_tenant)
+        _enforce_user_tenant_match(user, current_tenant, token_tenant_id=token_tenant_id)
         return _create_auth_context(user, token_data, current_tenant, db)
     except (UnauthorizedException, ForbiddenException, TenantContextError):
         # P1-6: TenantContextError is a sibling AppException, not an
@@ -554,6 +586,7 @@ async def _resolve_strict_bearer_flow(
             return await _resolve_strict_bearer_flow(request, _db, token, cached_payload, current_tenant)
     resolved = await _resolve_token_data(request, token, cached_payload, db)
     token_data, username_or_email, payload_version, jti, jwt_exp, session_id = resolved
+    token_tenant_id = _extract_token_tenant_id(token_data)
 
     # 4. User loading & verification
     user = await _load_and_validate_user(db, username_or_email, payload_version, current_tenant=current_tenant)
@@ -585,11 +618,11 @@ async def _resolve_strict_bearer_flow(
     await _enforce_token_not_revoked(_BlacklistProbe(token, jti, cached_blacklist, is_blacklisted), db)
     await _enforce_session_valid(session_id, session_valid, user_id, jwt_exp)
 
+    # 6. Tenant isolation check (including JWT tenant_id claim binding, P0-B 16.1)
+    _enforce_user_tenant_match(user, current_tenant, token_tenant_id=token_tenant_id)
+
     if bitmask is not None and request is not None and effective_tenant_id is not None:
         request.state.cached_permissions_bitmask = (user_id, str(effective_tenant_id), bitmask)
-
-    # 6. Tenant isolation check
-    _enforce_user_tenant_match(user, current_tenant)
 
     return _create_auth_context(user, token_data, current_tenant, db)
 

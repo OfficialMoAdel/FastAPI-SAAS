@@ -10,11 +10,22 @@ Performance Benefits:
 - Centralized timeout and retry configuration
 """
 
+import asyncio
+from contextvars import ContextVar
+from typing import Any
+
+import httpcore
 import httpx
 
 from src.app.core.logger import get_logger
 
 logger = get_logger(__name__)
+
+# P0-C1 (1.1): Per-task (original_host, pinned_ip) override consulted by
+# _PinnedIPNetworkBackend.connect_tcp so we connect directly to the SSRF-validated
+# IP WITHOUT mutating request.url.host (preserving per-hostname connection pool
+# origins, Host header, and TLS SNI / certificate verification).
+_PINNED_HOST_IP: ContextVar[tuple[str, str] | None] = ContextVar("webhook_pinned_host_ip", default=None)
 
 # Singleton client instance
 _webhook_http_client: httpx.AsyncClient | None = None
@@ -40,39 +51,94 @@ WEBHOOK_LIMITS = httpx.Limits(
 )
 
 
-class SSRFSafePoolTransport(httpx.AsyncHTTPTransport):
-    """Transport that allows pinning a request to a pre-resolved IP address.
+class _PinnedIPNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Network backend wrapper that routes TCP connections to a per-request pinned IP.
 
-    Looks for 'resolved_ip' in request.extensions. If found, directs the connection
-    to that IP while preserving the original Host header and SNI hostname.
-    This prevents DNS rebinding TOCTOU attacks.
+    P0-C1 (1.1): ``httpcore.AsyncConnectionPool`` keys pooled TLS connections
+    strictly on ``request.url.origin == (scheme, host, port)`` and ignores
+    ``sni_hostname``. Rewriting ``request.url.host`` to ``resolved_ip`` caused
+    distinct webhook domains sharing an edge IP (Cloudflare, CloudFront/ALB,
+    Vercel, Fastly, shared Nginx) to collide on the same TLS socket, triggering
+    permanent ``421 Misdirected Request`` failures or bypassing TLS cert checks.
+
+    By intercepting ``connect_tcp`` at the network backend layer instead, the
+    pool origin, ``Host`` header, TLS SNI, and certificate validation all remain
+    bound to the real hostname while TCP dials the pre-validated IP directly
+    with zero second DNS resolution (preserving DNS-rebinding SSRF protection).
     """
+
+    def __init__(self, wrapped: httpcore.AsyncNetworkBackend) -> None:
+        self._wrapped = wrapped
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        target_host = host
+        pinned = _PINNED_HOST_IP.get()
+        if pinned is not None:
+            expected_host, resolved_ip = pinned
+            if expected_host.lower() == host.lower():
+                target_host = resolved_ip
+        return await self._wrapped.connect_tcp(
+            host=target_host,
+            port=port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        return await self._wrapped.connect_unix_socket(
+            path=path,
+            timeout=timeout,
+            socket_options=socket_options,
+        )
+
+    async def sleep(self, seconds: float) -> None:
+        await self._wrapped.sleep(seconds)
+
+
+class SSRFSafePoolTransport(httpx.AsyncHTTPTransport):
+    """Transport that pins TCP connections to a pre-resolved IP without aliasing TLS pools.
+
+    Looks for ``resolved_ip`` in ``request.extensions``. If present, binds the
+    pinned IP in a task-local ``ContextVar`` consumed by
+    ``_PinnedIPNetworkBackend.connect_tcp`` while keeping ``request.url.host``
+    (and therefore connection-pool origin, ``Host`` header, and TLS SNI /
+    certificate verification) anchored to the original hostname.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        pool = getattr(self, "_pool", None)
+        backend = getattr(pool, "_network_backend", None)
+        if pool is not None and backend is not None and not isinstance(backend, _PinnedIPNetworkBackend):
+            pool._network_backend = _PinnedIPNetworkBackend(backend)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         resolved_ip = request.extensions.get("resolved_ip") if request.extensions else None
-
         if resolved_ip:
             original_host = request.url.host
-
-            # Rewrite URL to use the resolved IP to avoid a second DNS resolution
-            request.url = request.url.copy_with(host=resolved_ip)
-
-            # Ensure the Host header remains the original hostname
-            if "host" not in request.headers:
-                request.headers["host"] = original_host
-            else:
-                # Some versions might normalize to lower-case 'host'
-                pass  # Already set by the user/client
-
-            # Set SNI hostname in extensions so TLS handshake uses the correct name
-            # instead of the IP address, preventing SSL validation failures.
             if "sni_hostname" not in request.extensions:
                 request.extensions["sni_hostname"] = original_host
+            token = _PINNED_HOST_IP.set((original_host, str(resolved_ip)))
+            try:
+                return await super().handle_async_request(request)
+            finally:
+                _PINNED_HOST_IP.reset(token)
 
         return await super().handle_async_request(request)
 
-
-import asyncio
 
 _client_lock: asyncio.Lock | None = None
 

@@ -275,18 +275,18 @@ class StripeSettingsService(TenantScopedService):
                 object=create_obj,
                 schema_to_select=StripeSettingsRead,
             )
-            # K5: new key material — drop any cached miss for this tenant.
-            from src.app.clients.billing.stripe import invalidate_stripe_api_key_cache
+            # K5 / P0-C1 (23.1): new key material — drop cached miss locally + across workers.
+            from src.app.clients.billing.stripe import invalidate_stripe_api_key_cache_distributed
 
-            invalidate_stripe_api_key_cache(tid)
+            await invalidate_stripe_api_key_cache_distributed(tid)
             return dict(create_result) if create_result else {}
         else:
             await crud_stripe_settings.update(db=self.db, object=update_data, id=stripe_settings_record["id"])
             stripe_settings_record.update(update_data)
-            # K5: key material may have rotated — drop the cached key.
-            from src.app.clients.billing.stripe import invalidate_stripe_api_key_cache
+            # K5 / P0-C1 (23.1): key material may have rotated — drop cached key locally + across workers.
+            from src.app.clients.billing.stripe import invalidate_stripe_api_key_cache_distributed
 
-            invalidate_stripe_api_key_cache(tid)
+            await invalidate_stripe_api_key_cache_distributed(tid)
             return dict(stripe_settings_record)
 
 

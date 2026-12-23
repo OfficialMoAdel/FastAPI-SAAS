@@ -357,6 +357,7 @@ def import_l1_owner_modules() -> None:
     from src.app.core.cache.l1 import import_l1_core_owner_modules
 
     import_l1_core_owner_modules()
+    from src.app.clients.billing import stripe as _stripe_client  # noqa: F401
     from src.app.modules.rbac import RoleService as _RoleService  # noqa: F401
     from src.app.modules.users import cache as _users_cache  # noqa: F401
 

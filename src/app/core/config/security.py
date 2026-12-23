@@ -1,6 +1,8 @@
 """R2-03: settings split from core/config.py — security domain."""
 
-from pydantic import Field
+import ipaddress
+
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -100,3 +102,16 @@ class SecuritySettings(BaseSettings):
             "balancer's CIDRs explicitly, e.g. ['10.0.0.0/8']."
         ),
     )
+
+    @field_validator("TRUSTED_PROXY_NETWORKS")
+    @classmethod
+    def _validate_trusted_proxy_networks(cls, value: list[str] | None) -> list[str] | None:
+        """P0-B (24.1): Fail fast at startup on malformed proxy CIDR configuration."""
+        if not value:
+            return value
+        for cidr in value:
+            try:
+                ipaddress.ip_network(cidr, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"Invalid CIDR in TRUSTED_PROXY_NETWORKS: {cidr!r}") from exc
+        return value

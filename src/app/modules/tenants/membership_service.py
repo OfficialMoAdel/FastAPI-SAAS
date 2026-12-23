@@ -228,11 +228,31 @@ class TenantMembershipService:
                 )
             ).scalar_one_or_none()
             if existing is not None:
-                raise DuplicateError(
-                    "user_id",
-                    str(data.user_id),
-                    message="User is already a member of this workspace",
+                if existing.status != MembershipStatus.REVOKED.value:
+                    raise DuplicateError(
+                        "user_id",
+                        str(data.user_id),
+                        message="User is already a member of this workspace",
+                    )
+                # P0-B (11.1): reactivate a previously revoked home-tenant membership
+                # row cleanly instead of failing on the unique constraint.
+                if data.is_default:
+                    await self._clear_other_defaults(user_id=data.user_id, keep_tenant_id=tenant_id)
+                now = datetime.now(UTC)
+                existing.status = MembershipStatus.ACTIVE.value
+                existing.role_id = data.role_id
+                existing.is_default = data.is_default
+                existing.joined_at = now
+                existing.updated_at = now
+                await self._sync_user_role(
+                    tenant_id=tenant_id,
+                    user_id=data.user_id,
+                    old_role_id=None,
+                    new_role_id=data.role_id,
                 )
+                await self.db.commit()
+                await self.db.refresh(existing)
+                return existing
 
             if data.is_default:
                 await self._clear_other_defaults(user_id=data.user_id, keep_tenant_id=tenant_id)
@@ -448,7 +468,20 @@ class TenantMembershipService:
             await self.db.execute(
                 delete(UserRole).where(UserRole.tenant_id == tenant_id, UserRole.user_id == user_id)
             )
-            await self.db.delete(row)
+            # P0-B (11.1): Hard-deleting the user's home-tenant membership row lets
+            # list_user_workspaces / switch_workspace fall back to User.tenant_id
+            # and immediately restore access. Transition home-tenant removals to
+            # REVOKED so the explicit block row remains authoritative.
+            user_home_tenant_id = (
+                await self.db.execute(select(User.tenant_id).where(User.id == user_id))
+            ).scalar_one_or_none()
+            if user_home_tenant_id is not None and str(user_home_tenant_id) == str(tenant_id):
+                row.status = MembershipStatus.REVOKED.value
+                row.role_id = None
+                row.is_default = False
+                row.updated_at = datetime.now(UTC)
+            else:
+                await self.db.delete(row)
             await self.db.commit()
             return mid
 

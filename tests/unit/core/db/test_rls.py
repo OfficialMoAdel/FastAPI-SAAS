@@ -6,11 +6,14 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from src.app.core.db.rls import (
+    RLSAuditFailureError,
     bypass_rls,
     clear_rls_context,
+    ensure_rls_session_listener,
     get_current_tenant_id,
     list_rls_policies,
     restore_rls_context,
+    restore_session_rls_on_begin,
     rls_context,
     set_rls_context,
     verify_rls_enabled,
@@ -379,3 +382,276 @@ class TestRlsDirtyFlag:
         async with bypass_rls(session, reason="test"):
             pass
         assert conn.sync_connection.info == {}
+
+
+class TestRlsAfterBeginAndMultiCommit:
+    """P0-A (2.1): after_begin listener re-applies RLS across commits and teardown skips closed conns."""
+
+    def test_restore_session_rls_on_begin_reapplies_bypass(self):
+        session = MagicMock()
+        session.info = {"rls_bypass": True, "rls_bypass_depth": 1}
+        conn = MagicMock()
+        conn.dialect.name = "postgresql"
+        conn.sync_connection = None
+        conn.info = {"rls_tenant": "T1"}
+
+        restore_session_rls_on_begin(session, MagicMock(), conn)
+
+        assert conn.info["rls_dirty"] is True
+        conn.execute.assert_called_once()
+        sql = str(conn.execute.call_args.args[0])
+        assert "set_config('app.bypass_rls', 'true', false)" in sql
+
+    def test_restore_session_rls_on_begin_reapplies_tenant(self):
+        session = MagicMock()
+        session.info = {"rls_tenant_id": "tenant-abc"}
+        conn = MagicMock()
+        conn.dialect.name = "postgresql"
+        conn.sync_connection = None
+        conn.info = {}
+
+        restore_session_rls_on_begin(session, MagicMock(), conn)
+
+        assert conn.info["rls_dirty"] is True
+        conn.execute.assert_called_once()
+        sql = str(conn.execute.call_args.args[0])
+        params = conn.execute.call_args.args[1]
+        assert "set_config('app.current_tenant_id', :tenant_id, false)" in sql
+        assert params == {"tenant_id": "tenant-abc"}
+
+    def test_restore_session_rls_on_begin_reapplies_both_in_single_roundtrip(self):
+        session = MagicMock()
+        session.info = {"rls_bypass": True, "rls_tenant_id": "tenant-abc"}
+        conn = MagicMock()
+        conn.dialect.name = "postgresql"
+        conn.sync_connection = None
+        conn.info = {}
+
+        restore_session_rls_on_begin(session, MagicMock(), conn)
+
+        assert conn.info["rls_dirty"] is True
+        conn.execute.assert_called_once()
+        sql = str(conn.execute.call_args.args[0])
+        params = conn.execute.call_args.args[1]
+        assert "set_config('app.current_tenant_id', :tenant_id, false)" in sql
+        assert "set_config('app.bypass_rls', 'true', false)" in sql
+        assert params == {"tenant_id": "tenant-abc"}
+
+    def test_restore_session_rls_on_begin_noops_when_no_rls_info(self):
+        session = MagicMock()
+        session.info = {}
+        conn = MagicMock()
+        conn.dialect.name = "postgresql"
+        conn.sync_connection = None
+        conn.info = {}
+
+        restore_session_rls_on_begin(session, MagicMock(), conn)
+
+        conn.execute.assert_not_called()
+        assert conn.info == {}
+
+    def test_restore_session_rls_on_begin_skips_sqlite(self):
+        session = MagicMock()
+        session.info = {"rls_bypass": True}
+        conn = MagicMock()
+        conn.dialect.name = "sqlite"
+        conn.sync_connection = None
+        conn.info = {}
+
+        restore_session_rls_on_begin(session, MagicMock(), conn)
+
+        conn.execute.assert_not_called()
+        assert conn.info == {}
+
+    @pytest.mark.asyncio
+    async def test_bypass_rls_teardown_skips_closed_connection_after_commit(self):
+        """Commit inside bypass_rls closes conn1; exit must not call execute on closed conn1."""
+        conn1 = AsyncMock(spec=AsyncConnection)
+        conn1.dialect.name = "postgresql"
+        conn1.sync_connection.info = {}
+        conn1.closed = False
+
+        session = AsyncMock(spec=AsyncSession)
+        session.info = {}
+        session.connection.return_value = conn1
+        session.in_transaction = MagicMock(return_value=True)
+
+        with patch("src.app.core.db.rls._write_bypass_audit", new_callable=AsyncMock):
+            async with bypass_rls(session, reason="batch-commit"):
+                assert session.info["rls_bypass"] is True
+                assert session.info["rls_bypass_depth"] == 1
+                conn1.closed = True
+                session.in_transaction.return_value = False
+
+        assert conn1.execute.await_count == 1
+        assert session.connection.await_count == 1
+        assert "rls_bypass" not in session.info
+        assert "rls_bypass_depth" not in session.info
+
+    @pytest.mark.asyncio
+    async def test_bypass_rls_teardown_clears_fresh_active_connection_after_commit(self):
+        """Commit -> second query opens conn2 -> exit without committing must clear conn2."""
+        conn1 = AsyncMock(spec=AsyncConnection)
+        conn1.dialect.name = "postgresql"
+        conn1.sync_connection.info = {}
+        conn1.closed = False
+
+        conn2 = AsyncMock(spec=AsyncConnection)
+        conn2.dialect.name = "postgresql"
+        conn2.sync_connection.info = {}
+        conn2.closed = False
+
+        session = AsyncMock(spec=AsyncSession)
+        session.info = {}
+        session.connection.side_effect = [conn1, conn2]
+        session.in_transaction = MagicMock(return_value=True)
+
+        with patch("src.app.core.db.rls._write_bypass_audit", new_callable=AsyncMock):
+            async with bypass_rls(session, reason="multi-batch"):
+                conn1.closed = True
+
+        assert conn1.execute.await_count == 1
+        assert conn2.execute.await_count == 1
+        clear_sql = str(conn2.execute.call_args.args[0])
+        assert "set_config('app.bypass_rls', '', false)" in clear_sql
+        assert conn2.sync_connection.info.get("rls_dirty") is True
+
+    @pytest.mark.asyncio
+    async def test_rls_context_teardown_skips_closed_connection_after_commit(self):
+        conn1 = AsyncMock(spec=AsyncConnection)
+        conn1.dialect.name = "postgresql"
+        conn1.sync_connection.info = {}
+        conn1.closed = False
+
+        session = AsyncMock(spec=AsyncSession)
+        session.info = {}
+        session.connection.return_value = conn1
+        session.in_transaction = MagicMock(return_value=True)
+
+        async with rls_context(session, tenant_id="tenant-1"):
+            assert session.info["rls_tenant_id"] == "tenant-1"
+            conn1.closed = True
+            session.in_transaction.return_value = False
+
+        assert conn1.execute.await_count == 1
+        assert "rls_tenant_id" not in session.info
+
+    @pytest.mark.asyncio
+    async def test_rls_context_nested_restores_outer_tenant(self):
+        conn = AsyncMock(spec=AsyncConnection)
+        conn.dialect.name = "postgresql"
+        conn.sync_connection.info = {}
+        conn.closed = False
+
+        session = AsyncMock(spec=AsyncSession)
+        session.info = {}
+        session.connection.return_value = conn
+        session.in_transaction = MagicMock(return_value=True)
+
+        async with rls_context(session, tenant_id="outer-tenant"):
+            assert session.info["rls_tenant_id"] == "outer-tenant"
+            async with rls_context(session, tenant_id="inner-tenant"):
+                assert session.info["rls_tenant_id"] == "inner-tenant"
+            assert session.info["rls_tenant_id"] == "outer-tenant"
+
+        assert "rls_tenant_id" not in session.info
+        assert conn.execute.await_count == 4
+
+    @pytest.mark.asyncio
+    async def test_rls_context_inside_bypass_rls_does_not_clear_bypass(self):
+        conn = AsyncMock(spec=AsyncConnection)
+        conn.dialect.name = "postgresql"
+        conn.sync_connection.info = {}
+        conn.closed = False
+
+        session = AsyncMock(spec=AsyncSession)
+        session.info = {}
+        session.connection.return_value = conn
+        session.in_transaction = MagicMock(return_value=True)
+
+        with patch("src.app.core.db.rls._write_bypass_audit", new_callable=AsyncMock):
+            async with bypass_rls(session, reason="outer"):
+                async with rls_context(session, tenant_id="tenant-x"):
+                    assert session.info["rls_bypass"] is True
+                    assert session.info["rls_tenant_id"] == "tenant-x"
+                assert session.info["rls_bypass"] is True
+                assert "rls_tenant_id" not in session.info
+                inner_exit_sql = str(conn.execute.call_args.args[0])
+                assert "app.current_tenant_id" in inner_exit_sql
+                assert "app.bypass_rls" not in inner_exit_sql
+
+        assert "rls_bypass" not in session.info
+
+    def test_ensure_rls_session_listener_is_idempotent(self):
+        from sqlalchemy import event
+        from sqlalchemy.orm import Session
+
+        ensure_rls_session_listener()
+        ensure_rls_session_listener()
+        assert event.contains(Session, "after_begin", restore_session_rls_on_begin)
+
+
+class TestBypassRlsReentrantNesting:
+    """P0-A (11.2): nested bypass_rls reference counting (e.g. update_member -> _clear_other_defaults)."""
+
+    @pytest.mark.asyncio
+    async def test_nested_bypass_keeps_bypass_active_until_outer_exits(self):
+        conn = AsyncMock(spec=AsyncConnection)
+        conn.dialect.name = "postgresql"
+        conn.sync_connection.info = {}
+        conn.closed = False
+
+        session = AsyncMock(spec=AsyncSession)
+        session.info = {}
+        session.connection.return_value = conn
+        session.in_transaction = MagicMock(return_value=True)
+
+        with patch("src.app.core.db.rls._write_bypass_audit", new_callable=AsyncMock) as mock_audit:
+            async with bypass_rls(session, reason="outer update_member", user_id="admin-1"):
+                assert session.info["rls_bypass_depth"] == 1
+                assert session.info["rls_bypass"] is True
+                async with bypass_rls(session, reason="inner _clear_other_defaults", user_id=None):
+                    assert session.info["rls_bypass_depth"] == 2
+                    assert session.info["rls_bypass"] is True
+                assert session.info["rls_bypass_depth"] == 1
+                assert session.info["rls_bypass"] is True
+                assert session.info["rls_user_id"] == "admin-1"
+                executed_sqls = [str(c.args[0]) for c in conn.execute.await_args_list]
+                assert not any("set_config('app.bypass_rls', '', false)" in s for s in executed_sqls)
+
+        assert "rls_bypass" not in session.info
+        assert "rls_bypass_depth" not in session.info
+        assert "rls_user_id" not in session.info
+        final_sql = str(conn.execute.await_args_list[-1].args[0])
+        assert "set_config('app.bypass_rls', '', false)" in final_sql
+        assert mock_audit.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_inner_audit_failure_does_not_corrupt_outer_depth(self):
+        conn = AsyncMock(spec=AsyncConnection)
+        conn.dialect.name = "postgresql"
+        conn.sync_connection.info = {}
+        conn.closed = False
+
+        session = AsyncMock(spec=AsyncSession)
+        session.info = {}
+        session.connection.return_value = conn
+        session.in_transaction = MagicMock(return_value=True)
+
+        with patch(
+            "src.app.core.db.rls._write_bypass_audit",
+            new_callable=AsyncMock,
+            side_effect=[None, RuntimeError("audit db down")],
+        ):
+            async with bypass_rls(session, reason="outer"):
+                with pytest.raises(RLSAuditFailureError):
+                    async with bypass_rls(session, reason="inner"):
+                        pass
+                assert session.info["rls_bypass_depth"] == 1
+                assert session.info["rls_bypass"] is True
+                executed_sqls = [str(c.args[0]) for c in conn.execute.await_args_list]
+                assert not any("set_config('app.bypass_rls', '', false)" in s for s in executed_sqls)
+
+        assert "rls_bypass" not in session.info
+        assert "rls_bypass_depth" not in session.info
+        assert "set_config('app.bypass_rls', '', false)" in str(conn.execute.await_args_list[-1].args[0])

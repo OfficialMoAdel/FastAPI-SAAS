@@ -360,35 +360,14 @@ class EventBus:
             # event delivery. Log for observability.
             _pkg.logger.warning("idempotency_mark_failed", error=str(e), event_id=event_id)
 
-    async def publish(
+    async def _publish_internal(
         self,
         event_name: str,
         data: dict[str, Any],
         priority: EventPriority = EventPriority.NORMAL,
         event_id: str | None = None,
-    ) -> None:
-        """Publish an event to all registered handlers.
-
-        Args:
-            event_name: Name of event
-            data: Event payload data. Handlers receive this object as-is and
-                MUST NOT mutate it (see the module docstring's payload
-                contract).
-            priority: Event priority. ``CRITICAL`` runs the handlers inline in
-                this task; ``NORMAL``/``LOW`` enqueue to ARQ. Both degrade to
-                inline execution when ARQ is unavailable — see the module
-                docstring's degradation contract.
-            event_id: Optional unique event ID for idempotency. If provided,
-                      duplicate events with the same ID will be skipped.
-
-        Example:
-            await event_bus.publish(
-                "user.created",
-                {"user_id": str(user.id), "email": user.email},
-                priority=EventPriority.NORMAL,
-                event_id="user-created-12345-abc"
-            )
-        """
+    ) -> bool:
+        """Publish an event and return True iff delivery/enqueue succeeded (or was deduplicated)."""
         # P2-7: resolve handlers BEFORE opening the OTel span. Handler-less
         # publishes skip the span, the idempotency peek, and the envelope
         # build below — all pure cost when nobody subscribes. Logs and the
@@ -402,7 +381,7 @@ class EventBus:
                     event_name=event_name,
                 )
             _pkg.logger.debug("Event published no handlers", event_name=event_name)
-            return
+            return False
 
         with _pkg.trace_span(
             "event_bus_publish",
@@ -429,7 +408,7 @@ class EventBus:
                         event_name=event_name,
                         event_id=event_id,
                     )
-                    return
+                    return True
 
             # Handlers resolved above (P2-7 fast path); the no-handlers case
             # already returned before the span opened.
@@ -493,6 +472,49 @@ class EventBus:
             # event_id retries it.
             if event_id and self.redis_client and sync_ok:
                 await self._mark_idempotent(event_id)
+            return bool(sync_ok)
+
+    async def publish(
+        self,
+        event_name: str,
+        data: dict[str, Any],
+        priority: EventPriority = EventPriority.NORMAL,
+        event_id: str | None = None,
+    ) -> None:
+        """Publish an event to all registered handlers.
+
+        Args:
+            event_name: Name of event
+            data: Event payload data. Handlers receive this object as-is and
+                MUST NOT mutate it (see the module docstring's payload
+                contract).
+            priority: Event priority. ``CRITICAL`` runs the handlers inline in
+                this task; ``NORMAL``/``LOW`` enqueue to ARQ. Both degrade to
+                inline execution when ARQ is unavailable — see the module
+                docstring's degradation contract.
+            event_id: Optional unique event ID for idempotency. If provided,
+                      duplicate events with the same ID will be skipped.
+        """
+        await self._publish_internal(event_name, data, priority=priority, event_id=event_id)
+
+    async def publish_strict(
+        self,
+        event_name: str,
+        data: dict[str, Any],
+        priority: EventPriority = EventPriority.NORMAL,
+        event_id: str | None = None,
+    ) -> None:
+        """Publish an event and raise ``RuntimeError`` if delivery or enqueue failed (P0-C2 13.1).
+
+        Used by the transactional outbox relay (``drain_outbox_batch``) so
+        failed handlers or ARQ/Redis outages trigger outbox retry/backoff
+        instead of marking the row ``PUBLISHED`` and losing the event.
+        """
+        if not self._handlers.get(event_name):
+            raise RuntimeError(f"No event handler registered for {event_name!r}")
+        ok = await self._publish_internal(event_name, data, priority=priority, event_id=event_id)
+        if not ok:
+            raise RuntimeError(f"Event {event_name!r} failed delivery or enqueue")
 
     async def _publish_sync(
         self,
@@ -622,8 +644,7 @@ class EventBus:
         # P3-3: Batch enqueue using Redis pipeline if enabled
         if _pkg.settings.r1_unified.EVENT_BUS_USE_BATCH_ENQUEUE and len(handlers) > 1:
             try:
-                await self._publish_async_batch(event_name, data, handlers, priority)
-                return True
+                return await self._publish_async_batch(event_name, data, handlers, priority)
             except Exception as e:
                 _pkg.logger.warning(
                     "Batch enqueue failed, falling back to parallel enqueue",

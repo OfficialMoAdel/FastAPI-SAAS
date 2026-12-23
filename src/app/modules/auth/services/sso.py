@@ -152,6 +152,17 @@ class SSOService:
             )
         raise ValidationError(f"Provider '{provider_name}' is not supported yet")
 
+    @staticmethod
+    def _is_legacy_microsoft_graph_id(provider_user_id: Any) -> bool:
+        """Return True iff ``provider_user_id`` has the UUID shape of a legacy Microsoft Graph object id."""
+        if not isinstance(provider_user_id, str) or not provider_user_id:
+            return False
+        try:
+            UUID(provider_user_id)
+            return True
+        except ValueError:
+            return False
+
     async def _relink_microsoft_connection(
         self,
         db: AsyncSession,
@@ -166,11 +177,25 @@ class SSOService:
         the Graph ``id``. Every connection created before that switch still
         stores the object id, so a lookup by ``sub`` misses and the callback
         would fall into the email-collision branch — indistinguishable from a
-        real takeover attempt. When the provider email matches exactly one
-        legacy row, upgrade that row in place; the unique
-        ``(provider, provider_user_id)`` constraint keeps two concurrent
-        callbacks from racing onto the same subject.
+        real takeover attempt.
+
+        P0-B (8.2) security invariants:
+        - Requires explicit ``user_info.email_verified is True`` (from a
+          signature- and issuer-verified ``id_token``). Failed verification or
+          missing claims must never relink by email.
+        - Only upgrades rows whose stored ``provider_user_id`` is a legacy Graph
+          UUID; modern OIDC pairwise ``sub`` rows can never be overwritten.
+        - When ``user_info.oid`` is present from the verified ``id_token``, it
+          must match the legacy Graph object id (case-insensitively).
         """
+        if getattr(user_info, "email_verified", None) is not True:
+            logger.warning(
+                "sso_microsoft_relink_rejected_unverified_email",
+                provider=provider,
+                tenant_id=str(tenant_id),
+            )
+            return None
+
         legacy = await crud_user_sso_connections.get_by_provider_email(
             db,
             provider=provider,
@@ -179,6 +204,26 @@ class SSOService:
         )
         if legacy is None:
             return None
+
+        if not self._is_legacy_microsoft_graph_id(getattr(legacy, "provider_user_id", None)):
+            logger.warning(
+                "sso_microsoft_relink_rejected_non_legacy_id",
+                provider=provider,
+                connection_id=getattr(legacy, "id", None),
+                tenant_id=str(tenant_id),
+            )
+            return None
+
+        verified_oid = getattr(user_info, "oid", None)
+        if isinstance(verified_oid, str) and verified_oid:
+            if verified_oid.lower() != str(legacy.provider_user_id).lower():
+                logger.warning(
+                    "sso_microsoft_relink_rejected_oid_mismatch",
+                    provider=provider,
+                    connection_id=getattr(legacy, "id", None),
+                    tenant_id=str(tenant_id),
+                )
+                return None
 
         # If the sub already belongs to another row, the two identities
         # really are distinct; leave the collision path to reject.
@@ -413,186 +458,201 @@ class SSOService:
             if not current_tenant:
                 raise ValidationError("Cannot process SSO login without tenant context")
 
-            connection = await crud_user_sso_connections.get_by_provider_user_id(
-                db=db,
-                provider=provider,
-                provider_user_id=user_info.provider_user_id,
-                tenant_id=current_tenant.id,
-            )
-            # A3 migration: connections linked before the switch to OIDC still
-            # store the Graph object id, not the pairwise ``sub``.
-            if connection is None and provider == SSOProvider.MICROSOFT and user_info.email:
-                connection = await self._relink_microsoft_connection(
-                    db,
-                    provider,
-                    user_info,
-                    current_tenant.id,
+            # P0-C1 (8.1): /api/v1/account/sso is tenant-exempt, so the DB connection
+            # checked out earlier for crud_tenants.get() carries app.current_tenant_id = ''.
+            # Updating ContextVar alone does not update PostgreSQL session GUCs on that
+            # open connection — bind rls_context(db, str(current_tenant.id)) across all
+            # tenant-scoped DB reads/writes in the callback.
+            from src.app.core.db.rls import rls_context
+
+            async with rls_context(db, str(current_tenant.id)):
+                connection = await crud_user_sso_connections.get_by_provider_user_id(
+                    db=db,
+                    provider=provider,
+                    provider_user_id=user_info.provider_user_id,
+                    tenant_id=current_tenant.id,
                 )
+                # A3 migration + P0-B (8.2): connections linked before the switch to OIDC
+                # still store the Graph object id, not the pairwise ``sub``. Only attempt
+                # email-based relinking when Microsoft's verified id_token explicitly
+                # asserted ``email_verified is True``.
+                if (
+                    connection is None
+                    and provider == SSOProvider.MICROSOFT
+                    and user_info.email
+                    and getattr(user_info, "email_verified", None) is True
+                ):
+                    connection = await self._relink_microsoft_connection(
+                        db,
+                        provider,
+                        user_info,
+                        current_tenant.id,
+                    )
 
-            found_user_data = None
-            connect_mode = extra_data.get("connect_mode", False)
-            connect_user_id = extra_data.get("user_id")
+                found_user_data = None
+                connect_mode = extra_data.get("connect_mode", False)
+                connect_user_id = extra_data.get("user_id")
 
-            if connect_mode:
-                if not connect_user_id:
-                    raise ValidationError("Missing user ID for connect mode")
+                if connect_mode:
+                    if not connect_user_id:
+                        raise ValidationError("Missing user ID for connect mode")
 
-                if connection:
-                    if connection.user_id != connect_user_id:
-                        raise ValidationError(
-                            f"This {provider.title()} account is already connected to another user"
+                    if connection:
+                        if connection.user_id != connect_user_id:
+                            raise ValidationError(
+                                f"This {provider.title()} account is already connected to another user"
+                            )
+
+                        await crud_user_sso_connections.update(
+                            db=db,
+                            object=UserSSOConnectionUpdate(
+                                provider_email=user_info.email,
+                            ),
+                            id=connection.id,
                         )
-
-                    await crud_user_sso_connections.update(
-                        db=db,
-                        object=UserSSOConnectionUpdate(
-                            provider_email=user_info.email,
-                        ),
-                        id=connection.id,
-                    )
-                else:
-                    await self._link_account(db, connect_user_id, provider, user_info)
-
-                found_user_data = await UserDirectory(db).by_id(connect_user_id)
-                if not found_user_data:
-                    raise ModelNotFoundError("User", message="User to connect not found")
-            else:
-                if connection:
-                    await crud_user_sso_connections.update(
-                        db=db,
-                        object=UserSSOConnectionUpdate(
-                            provider_email=user_info.email,
-                        ),
-                        id=connection.id,
-                    )
-                    found_user_data = await UserDirectory(db).by_id(connection.user_id)
-                    if not found_user_data:
-                        raise ModelNotFoundError("User", message="Associated user not found")
-                else:
-                    if not user_info.email:
-                        raise ValidationError("Email required from provider")
-
-                    # A4: tri-state verdict consulted against the provider's
-                    # declared policies. An ABSENT claim is "unknown", not
-                    # "unverified" — for a directory authority (Microsoft
-                    # Entra, Apple) the mailbox namespace is guaranteed
-                    # structurally. An explicit False still rejects whenever
-                    # the provider requires a verified email.
-                    is_verified = getattr(user_info, "email_verified", None)
-                    if isinstance(is_verified, bool):
-                        verified: bool | None = is_verified
-                    elif is_verified is None:
-                        verified = None
                     else:
-                        verdict_text = str(is_verified).strip().lower()
-                        if verdict_text in ("true", "1", "yes"):
-                            verified = True
-                        elif verdict_text in ("false", "0", "no"):
-                            verified = False
-                        else:
-                            verified = None
+                        await self._link_account(db, connect_user_id, provider, user_info)
 
-                    if verified is None:
-                        # Unknown verdict: fail closed UNLESS the provider
-                        # guarantees the mailbox namespace structurally.
-                        if not oauth_provider.trusts_identity_without_claim():
+                    found_user_data = await UserDirectory(db).by_id(connect_user_id)
+                    if not found_user_data:
+                        raise ModelNotFoundError("User", message="User to connect not found")
+                else:
+                    if connection:
+                        await crud_user_sso_connections.update(
+                            db=db,
+                            object=UserSSOConnectionUpdate(
+                                provider_email=user_info.email,
+                            ),
+                            id=connection.id,
+                        )
+                        found_user_data = await UserDirectory(db).by_id(connection.user_id)
+                        if not found_user_data:
+                            raise ModelNotFoundError("User", message="Associated user not found")
+                    else:
+                        if not user_info.email:
+                            raise ValidationError("Email required from provider")
+
+                        # A4: tri-state verdict consulted against the provider's
+                        # declared policies. An ABSENT claim is "unknown", not
+                        # "unverified" — for a directory authority (Microsoft
+                        # Entra, Apple) the mailbox namespace is guaranteed
+                        # structurally. An explicit False still rejects whenever
+                        # the provider requires a verified email.
+                        is_verified = getattr(user_info, "email_verified", None)
+                        if isinstance(is_verified, bool):
+                            verified: bool | None = is_verified
+                        elif is_verified is None:
+                            verified = None
+                        else:
+                            verdict_text = str(is_verified).strip().lower()
+                            if verdict_text in ("true", "1", "yes"):
+                                verified = True
+                            elif verdict_text in ("false", "0", "no"):
+                                verified = False
+                            else:
+                                verified = None
+
+                        if verified is None:
+                            # Unknown verdict: fail closed UNLESS the provider
+                            # guarantees the mailbox namespace structurally.
+                            if not oauth_provider.trusts_identity_without_claim():
+                                raise ValidationError(
+                                    "Unverified provider emails are not permitted for security reasons"
+                                )
+                        elif not verified and oauth_provider.requires_verified_email():
                             raise ValidationError(
                                 "Unverified provider emails are not permitted for security reasons"
                             )
-                    elif not verified and oauth_provider.requires_verified_email():
-                        raise ValidationError(
-                            "Unverified provider emails are not permitted for security reasons"
-                        )
 
-                    try:
-                        user_by_email = await UserDirectory(db).by_email(user_info.email)
-                    except ModelNotFoundError:
-                        user_by_email = None
+                        try:
+                            user_by_email = await UserDirectory(db).by_email(user_info.email)
+                        except ModelNotFoundError:
+                            user_by_email = None
 
-                    if user_by_email:
-                        # M27: Security - prevent account takeover via IdP
-                        # P1 FIX (code-review): generic message — the detailed
-                        # "email already exists, go link it" text was an
-                        # email-existence oracle. Guidance lives behind the
-                        # authenticated connect flow + server logs.
-                        _pkg_logger = logger
-                        _pkg_logger.info(
-                            "sso_email_collision", email=user_info.email,
-                        )
-                        raise ValidationError(
-                            "Unable to complete sign-in with this provider."
-                        )
-                    else:
-                        # P1-4: S-M2 signup-gate parity with /account/register.
-                        # While AUTH_OPEN_REGISTRATION is False, a new SSO user
-                        # may only bootstrap a tenant's FIRST account; joining
-                        # an existing tenant requires an admin-created account.
-                        # Checked BEFORE the personal-tenant auto-create below
-                        # so a rejected signup leaves no orphan tenant behind.
-                        from src.app.modules.auth.services.registration_gate import (
-                            is_self_registration_allowed,
-                        )
-
-                        # Run-3: the empty-tenant first-user bootstrap now also
-                        # requires the operator-issued token. An SSO callback
-                        # cannot present one, so SSO may no longer bootstrap an
-                        # empty tenant — a tenant owner must create the first
-                        # account through /account/register with the token, or
-                        # set AUTH_OPEN_REGISTRATION. Fail closed.
-                        if not await is_self_registration_allowed(db, registration_token=None):
-                            logger.warning(
-                                "registration_gate_rejected",
-                                path="/account/sso/callback",
-                                provider=provider,
+                        if user_by_email:
+                            # M27: Security - prevent account takeover via IdP
+                            # P1 FIX (code-review): generic message — the detailed
+                            # "email already exists, go link it" text was an
+                            # email-existence oracle. Guidance lives behind the
+                            # authenticated connect flow + server logs.
+                            _pkg_logger = logger
+                            _pkg_logger.info(
+                                "sso_email_collision", email=user_info.email,
                             )
-                            raise ForbiddenError(
-                                "Registration is closed for this tenant. "
-                                "Ask an administrator to create your account."
+                            raise ValidationError(
+                                "Unable to complete sign-in with this provider."
                             )
-                        # P1.3.4: current_tenant was already asserted non-None at
-                        # callback entry; the legacy auto-tenant branch was unreachable.
-                        found_user_data = await self._create_sso_user(db, user_info)
-                        user_id = found_user_data.id if hasattr(found_user_data, "id") else found_user_data["id"]
-                        await self._link_account(db, user_id, provider, user_info)
+                        else:
+                            # P1-4: S-M2 signup-gate parity with /account/register.
+                            # While AUTH_OPEN_REGISTRATION is False, a new SSO user
+                            # may only bootstrap a tenant's FIRST account; joining
+                            # an existing tenant requires an admin-created account.
+                            # Checked BEFORE the personal-tenant auto-create below
+                            # so a rejected signup leaves no orphan tenant behind.
+                            from src.app.modules.auth.services.registration_gate import (
+                                is_self_registration_allowed,
+                            )
 
-            is_disabled = False
-            # BUG FIX: Previously only checked is_deleted, not is_active.
-            # A deactivated (suspended) user could still log in via SSO.
-            if hasattr(found_user_data, "is_deleted") and found_user_data.is_deleted:
-                is_disabled = True
-            elif hasattr(found_user_data, "is_active") and not found_user_data.is_active:
-                is_disabled = True
-            elif isinstance(found_user_data, dict) and found_user_data.get("is_deleted"):
-                is_disabled = True
-            elif isinstance(found_user_data, dict) and not found_user_data.get("is_active", False):
-                is_disabled = True
-            if is_disabled:
-                raise UnauthorizedError("Account is disabled")
+                            # Run-3: the empty-tenant first-user bootstrap now also
+                            # requires the operator-issued token. An SSO callback
+                            # cannot present one, so SSO may no longer bootstrap an
+                            # empty tenant — a tenant owner must create the first
+                            # account through /account/register with the token, or
+                            # set AUTH_OPEN_REGISTRATION. Fail closed.
+                            if not await is_self_registration_allowed(db, registration_token=None):
+                                logger.warning(
+                                    "registration_gate_rejected",
+                                    path="/account/sso/callback",
+                                    provider=provider,
+                                )
+                                raise ForbiddenError(
+                                    "Registration is closed for this tenant. "
+                                    "Ask an administrator to create your account."
+                                )
+                            # P1.3.4: current_tenant was already asserted non-None at
+                            # callback entry; the legacy auto-tenant branch was unreachable.
+                            found_user_data = await self._create_sso_user(db, user_info)
+                            user_id = found_user_data.id if hasattr(found_user_data, "id") else found_user_data["id"]
+                            await self._link_account(db, user_id, provider, user_info)
 
-            # Fetch fully normalized User object with tier eager loaded for token claims
-            if isinstance(found_user_data, dict):
-                email_val = found_user_data["email"]
-            else:
-                email_val = found_user_data.email
-            normalized = await UserDirectory(db).auth_info(email=email_val)
+                is_disabled = False
+                # BUG FIX: Previously only checked is_deleted, not is_active.
+                # A deactivated (suspended) user could still log in via SSO.
+                if hasattr(found_user_data, "is_deleted") and found_user_data.is_deleted:
+                    is_disabled = True
+                elif hasattr(found_user_data, "is_active") and not found_user_data.is_active:
+                    is_disabled = True
+                elif isinstance(found_user_data, dict) and found_user_data.get("is_deleted"):
+                    is_disabled = True
+                elif isinstance(found_user_data, dict) and not found_user_data.get("is_active", False):
+                    is_disabled = True
+                if is_disabled:
+                    raise UnauthorizedError("Account is disabled")
 
-            if normalized is None:
-                raise UnauthorizedError("Account not found")
-            # Issuance boundary: TokenIssuer/mfa challenge read user[...] —
-            # dump once here so the b8 seam stays shut.
-            normalized_user = normalized.model_dump(mode="json")
+                # Fetch fully normalized User object with tier eager loaded for token claims
+                if isinstance(found_user_data, dict):
+                    email_val = found_user_data["email"]
+                else:
+                    email_val = found_user_data.email
+                normalized = await UserDirectory(db).auth_info(email=email_val)
 
-            # SECURITY FIX: Check if MFA is enabled before issuing access token
-            from src.app.modules.auth.services.mfa import get_mfa_service
+                if normalized is None:
+                    raise UnauthorizedError("Account not found")
+                # Issuance boundary: TokenIssuer/mfa challenge read user[...] —
+                # dump once here so the b8 seam stays shut.
+                normalized_user = normalized.model_dump(mode="json")
 
-            mfa_service = get_mfa_service()
-            from src.app.core.utils.ip_utils import get_client_ip
+                # SECURITY FIX: Check if MFA is enabled before issuing access token
+                from src.app.modules.auth.services.mfa import get_mfa_service
 
-            mfa_response = await mfa_service.challenge_if_required(
-                normalized_user, db, redis=redis_client, ip_address=get_client_ip(request)
-            )
-            if mfa_response is not None:
-                return mfa_response.model_dump()
+                mfa_service = get_mfa_service()
+                from src.app.core.utils.ip_utils import get_client_ip
+
+                mfa_response = await mfa_service.challenge_if_required(
+                    normalized_user, db, redis=redis_client, ip_address=get_client_ip(request)
+                )
+                if mfa_response is not None:
+                    return mfa_response.model_dump()
 
             # Legacy SSO tokens carried extra id/email claims; kept via
             # extra_claims so existing consumers of those tokens are unaffected.

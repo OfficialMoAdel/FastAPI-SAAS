@@ -16,7 +16,7 @@ from sqlalchemy.orm import DeclarativeBase, MappedAsDataclass
 from sqlalchemy.pool import NullPool
 
 from src.app.core.config import settings
-from src.app.core.db.rls import restore_rls_context
+from src.app.core.db.rls import ensure_rls_session_listener, restore_rls_context
 from src.app.core.logger import get_logger
 from src.app.core.observability.tracing import trace_span
 from src.app.core.tenancy.context import get_current_tenant
@@ -120,11 +120,12 @@ def _create_engine() -> AsyncEngine:
     # tests/unit/core/db/test_single_profiler.py, which fails if the engine
     # ever carries more than one listener per cursor-execute event.
 
-    # Register RLS event listener
-    # M8: Add idempotency check to prevent duplicate listener registration
+    # Register RLS event listeners (pool checkout + ORM session after_begin)
+    # M8 / P0-A (2.1): idempotency checks prevent duplicate listener registration
     try:
         if not event.contains(engine.sync_engine, "checkout", restore_rls_context):
             event.listen(engine.sync_engine, "checkout", restore_rls_context)
+        ensure_rls_session_listener()
     except Exception as e:
         logger.critical(
             "CRITICAL: Failed to register RLS event listener. Application cannot start without tenant isolation.",
