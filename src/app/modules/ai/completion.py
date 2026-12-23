@@ -176,6 +176,8 @@ class ChatCompletionService:
         session_id: int,
         content: str,
         token_count: int | None,
+        *,
+        persist_message: bool = True,
     ) -> None:
         """Persist assistant reply and bump ``updated_at`` in a fresh DB session."""
         session_factory = _ai_svc_attr("local_session", local_session)
@@ -183,12 +185,13 @@ class ChatCompletionService:
         sessions_crud = _ai_svc_attr("crud_chat_sessions", crud_chat_sessions)
 
         async with session_factory() as fresh_db:
-            message_service = msg_cls(fresh_db)
-            await message_service.add_message(
-                session_id=session_id,
-                data=ChatMessageCreate(role="assistant", content=content),
-                token_count=token_count,
-            )
+            if persist_message:
+                message_service = msg_cls(fresh_db)
+                await message_service.add_message(
+                    session_id=session_id,
+                    data=ChatMessageCreate(role="assistant", content=content),
+                    token_count=token_count,
+                )
             await sessions_crud.update(
                 db=fresh_db,
                 object={"updated_at": datetime.now(UTC)},
@@ -248,9 +251,23 @@ class ChatCompletionService:
 
     async def _fallback_candidate(self) -> Any | None:
         fallback = await self._get_fallback_provider()
-        if fallback is not None and fallback is not self.provider:
-            return fallback
-        return None
+        if fallback is None:
+            return None
+        return fallback
+
+    @staticmethod
+    def _resolve_fallback_model(fallback: Any, primary_model: str) -> str:
+        """Resolve a compatible model name for a fallback AI provider (P1-7 9.1)."""
+        default_model = getattr(fallback, "default_model", None)
+        if isinstance(default_model, str) and default_model.strip():
+            return default_model.strip()
+        provider_name = str(getattr(fallback, "provider_name", "") or "").lower()
+        defaults = {
+            "openai": "gpt-4o-mini",
+            "anthropic": "claude-3-5-haiku-latest",
+            "ollama": "gemma3",
+        }
+        return defaults.get(provider_name, primary_model)
 
     async def complete(
         self,
@@ -472,11 +489,21 @@ class ChatCompletionService:
                     )
 
                     max_retries = 3
+                    message_saved = False
                     for attempt in range(max_retries):
                         try:
                             scope = bound_tenant(tenant_ctx) if tenant_ctx else nullcontext()
                             with scope:
-                                await self._persist_assistant_message(session_id, resp_content, resp_tokens)
+                                # P1-7 (9.3): Only persist the assistant message
+                                # once; retries after a usage/session failure
+                                # must not duplicate assistant rows.
+                                await self._persist_assistant_message(
+                                    session_id,
+                                    resp_content,
+                                    resp_tokens,
+                                    persist_message=not message_saved,
+                                )
+                                message_saved = True
                                 async with session_factory() as usage_db:
                                     await AITokenUsageService.save_token_usage(
                                         usage_db,

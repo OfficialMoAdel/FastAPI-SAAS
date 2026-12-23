@@ -203,6 +203,7 @@ class StorageService:
         if actual_mime and actual_mime != mime_type:
             if resolved.allowed_file_types and actual_mime not in resolved.allowed_file_types:
                 raise FileTypeNotAllowedError(f"Spoofed file detected. Actual type '{actual_mime}' is not allowed.")
+        effective_mime = actual_mime or mime_type
 
         # Generate unique storage path
         file_uuid = uuid.uuid4()
@@ -260,7 +261,7 @@ class StorageService:
                 user_id=user_id,
                 original_name=filename,
                 storage_path=storage_path,
-                mime_type=mime_type,
+                mime_type=effective_mime,
                 size_bytes=size_bytes,
                 is_public=is_public,
                 description=description,
@@ -293,6 +294,7 @@ class StorageService:
             return file_record
 
         except Exception as e:
+            await self.db.rollback()
             logger.error("file_upload_failed", tenant_id=str(tenant_id), filename=filename, error=str(e))
             storage_metrics.record_upload(
                 tenant_id=str(tenant_id),

@@ -92,6 +92,10 @@ def truncate_context(
             break
 
     truncated.reverse()
+    if not truncated:
+        # P1-7 (9.2): Never return [] when messages is non-empty; keep the
+        # newest turn so LLM providers do not reject an empty conversation.
+        return messages[-1:]
     return truncated
 
 

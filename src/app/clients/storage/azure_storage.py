@@ -60,50 +60,52 @@ class AzureBlobStorage(StorageProvider):
             self._service_client = BlobServiceClient.from_connection_string(self._connection_string)
         return self._service_client.get_container_client(self._container_name)
 
+    @staticmethod
+    def _validate_blob_path(path: str) -> str:
+        """Validate Azure blob path against traversal/absolute-path escapes (P1-7 10.3)."""
+        if not path or ".." in path.split("/") or path.startswith("/") or path.startswith("\\"):
+            raise ValueError(f"Invalid blob path: {path!r}")
+        return path
+
     async def upload(
         self,
         file: BinaryIO,
         path: str,
         mime_type: str,
     ) -> StorageResult:
-        """Upload a file to Azure Blob Storage.
-
-        Args:
-            file: File-like object to upload.
-            path: Target path (blob name) in storage.
-            mime_type: MIME type of the file.
-
-        Returns:
-            StorageResult with success status and details.
-        """
+        """Upload a file to Azure Blob Storage."""
         try:
+            safe_path = self._validate_blob_path(path)
             container = await self._get_container_client()
-            blob_client = container.get_blob_client(path)
+            blob_client = container.get_blob_client(safe_path)
 
             # Read file content in thread pool to prevent blocking
             import asyncio
 
+            uploaded_bytes = 0
+
             # Stream the file in chunks to prevent memory exhaustion
             async def file_chunk_generator():
+                nonlocal uploaded_bytes
                 while True:
                     chunk = await asyncio.to_thread(file.read, 1024 * 1024)  # 1MB chunks
                     if not chunk:
                         break
+                    uploaded_bytes += len(chunk)
                     yield chunk
 
-            # Determine size for Azure Blob Storage upload. `length` is
-            # authoritative for the SDK, so a fabricated value truncates the
-            # blob silently: a previous `getattr(file, "length", 0)` fallback
-            # uploaded a 0-length blob and reported success. Never guess —
-            # `None` lets the SDK count what the generator actually yields,
-            # mirroring the S3 provider's explicit-size-then-tell approach.
             size: int | None = getattr(file, "size", None)
-            if size is None and hasattr(file, "seek"):
-                current_pos = await asyncio.to_thread(file.tell)
-                await asyncio.to_thread(file.seek, 0, 2)
-                end_pos = await asyncio.to_thread(file.tell)
-                size = end_pos - current_pos
-                await asyncio.to_thread(file.seek, current_pos)
+            if hasattr(file, "seek"):
+                try:
+                    await asyncio.to_thread(file.seek, 0)
+                except (OSError, ValueError):
+                    pass
+                if size is None:
+                    current_pos = await asyncio.to_thread(file.tell)
+                    await asyncio.to_thread(file.seek, 0, 2)
+                    end_pos = await asyncio.to_thread(file.tell)
+                    size = end_pos - current_pos
+                    await asyncio.to_thread(file.seek, current_pos)
 
             # Upload with content type
             await blob_client.upload_blob(
@@ -113,45 +115,34 @@ class AzureBlobStorage(StorageProvider):
                 content_settings=ContentSettings(content_type=mime_type),
             )
 
-            logger.info("Uploaded blob", path=path, size=size)
-            return StorageResult(success=True, path=path, size=size)
+            actual_size = uploaded_bytes if uploaded_bytes > 0 or size == 0 else size
+            logger.info("Uploaded blob", path=safe_path, size=actual_size)
+            return StorageResult(success=True, path=safe_path, size=actual_size)
 
         except Exception as e:
             logger.error("Failed to upload blob", path=path, error=e)
             return StorageResult(success=False, path=path, error=str(e))
 
     async def download(self, path: str) -> AsyncGenerator[bytes]:
-        """Download a file from Azure Blob Storage.
-
-        Args:
-            path: Path (blob name) to the file in storage.
-
-        Yields:
-            Chunks of file content.
-        """
+        """Download a file from Azure Blob Storage."""
+        safe_path = self._validate_blob_path(path)
         container = await self._get_container_client()
-        blob_client = container.get_blob_client(path)
+        blob_client = container.get_blob_client(safe_path)
 
         stream = await blob_client.download_blob()
         async for chunk in stream.chunks():
             yield chunk
 
     async def delete(self, path: str) -> StorageResult:
-        """Delete a file from Azure Blob Storage.
-
-        Args:
-            path: Path (blob name) to the file in storage.
-
-        Returns:
-            StorageResult with success status.
-        """
+        """Delete a file from Azure Blob Storage."""
         try:
+            safe_path = self._validate_blob_path(path)
             container = await self._get_container_client()
-            blob_client = container.get_blob_client(path)
+            blob_client = container.get_blob_client(safe_path)
             await blob_client.delete_blob()
 
-            logger.info("Deleted blob:", path=path)
-            return StorageResult(success=True, path=path)
+            logger.info("Deleted blob:", path=safe_path)
+            return StorageResult(success=True, path=safe_path)
 
         except ResourceNotFoundError:
             logger.warning("Blob not found for deletion:", path=path)
@@ -162,34 +153,21 @@ class AzureBlobStorage(StorageProvider):
             return StorageResult(success=False, path=path, error=str(e))
 
     async def exists(self, path: str) -> bool:
-        """Check if a blob exists.
-
-        Args:
-            path: Path (blob name) to check.
-
-        Returns:
-            True if blob exists, False otherwise.
-        """
+        """Check if a blob exists."""
         try:
+            safe_path = self._validate_blob_path(path)
             container = await self._get_container_client()
-            blob_client = container.get_blob_client(path)
+            blob_client = container.get_blob_client(safe_path)
             await blob_client.get_blob_properties()
             return True
         except ResourceNotFoundError:
             return False
 
     async def get_url(self, path: str, expires_in: int = 3600) -> str:
-        """Get a signed URL (SAS token) for temporary access.
-
-        Args:
-            path: Path (blob name) to the file.
-            expires_in: URL expiration in seconds (default: 1 hour).
-
-        Returns:
-            Signed URL with SAS token for temporary access.
-        """
+        """Get a signed URL (SAS token) for temporary access."""
+        safe_path = self._validate_blob_path(path)
         container = await self._get_container_client()
-        blob_client = container.get_blob_client(path)
+        blob_client = container.get_blob_client(safe_path)
 
         # Use cached account name and key (parsed once in __init__)
         # Generate SAS token
