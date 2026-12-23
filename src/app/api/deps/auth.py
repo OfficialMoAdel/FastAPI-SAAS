@@ -471,7 +471,10 @@ def api_key_scope_allows(scopes: Any, method: str, path: str) -> bool:
             continue
         resource = lowered
         break
-    return bool(resource) and f"{required}:{resource}" in normalized
+    return bool(resource) and (
+        f"{required}:{resource}" in normalized
+        or (required == "read" and f"write:{resource}" in normalized)
+    )
 
 
 def enforce_api_key_scope(user: AuthenticatedUser, request: Request | None) -> None:
@@ -541,8 +544,17 @@ async def resolve_principal(
     if current_tenant is None:
         current_tenant = get_current_tenant()
 
-    # 1. API-Key flavor
+    # 1. P1-2 (16.2): Reject ambiguous dual credentials (Bearer + X-API-Key) with 400
+    # so admission metering and principal authentication never disagree on identity.
     has_api_key = "X-API-Key" in request.headers if request is not None else False
+    has_bearer_header = (
+        request.headers.get("Authorization", "").lower().startswith("bearer ")
+        if request is not None
+        else False
+    )
+    if has_api_key and (has_bearer_header or bool(token)):
+        raise denial(DenialReason.AMBIGUOUS_CREDENTIALS)
+
     if has_api_key:
         if db is None:
             from src.app.core.db.database import get_db_context
@@ -641,6 +653,64 @@ async def get_current_user(
     return auth_context.user
 
 
+async def _load_multi_org_member_user_by_id(
+    db: AsyncSession,
+    user_id: int,
+    target_tenant_id: Any,
+) -> dict[str, Any] | None:
+    """Resolve an external multi-org member by user_id for API-key auth (P1-2 16.3)."""
+    from sqlalchemy import select
+    from sqlalchemy.orm import joinedload
+
+    from src.app.core.db.rls import bypass_rls
+    from src.app.modules.tenants.models import TenantMembership
+    from src.app.modules.users.models import User
+
+    async with bypass_rls(db, reason="Multi-org active workspace API-key auth resolution"):
+        stmt = (
+            select(User)
+            .options(joinedload(User.tier))
+            .join(TenantMembership, TenantMembership.user_id == User.id)
+            .where(
+                User.id == user_id,
+                User.is_deleted.is_(False),
+                TenantMembership.tenant_id == target_tenant_id,
+                TenantMembership.status == "active",
+            )
+            .limit(1)
+        )
+        member = (await db.execute(stmt)).unique().scalar_one_or_none()
+    if member is None or not isinstance(getattr(member, "id", None), int):
+        return None
+    return {
+        "id": member.id,
+        "uuid": getattr(member, "uuid", None),
+        "created_at": member.created_at,
+        "updated_at": member.updated_at,
+        "name": member.name,
+        "username": member.username,
+        "email": member.email,
+        "profile_image_url": member.profile_image_url,
+        "tenant_id": target_tenant_id,
+        "tier_id": member.tier_id,
+        "is_superuser": member.is_superuser,
+        "is_deleted": member.is_deleted,
+        "is_active": member.is_active,
+        "is_email_verified": member.is_email_verified,
+        "token_version": member.token_version,
+        "tier": (
+            {
+                "id": member.tier.id,
+                "created_at": member.tier.created_at,
+                "updated_at": member.tier.updated_at,
+                "name": member.tier.name,
+            }
+            if member.tier
+            else None
+        ),
+    }
+
+
 async def get_user_by_api_key(
     api_key: Annotated[str | None, Depends(api_key_scheme)],
     db: Annotated[AsyncSession, Depends(async_get_db)],
@@ -684,13 +754,19 @@ async def get_user_by_api_key(
     directory = UserDirectory(db)
     found = await directory.by_id(key_info["user_id"])
 
-    if not found:
-        return None
+    if found:
+        # by_id returns UserRead: dump then add the API-key keys.
+        user_dict = found.model_dump()
+    else:
+        # P1-2 (16.3): Support external multi-org members holding an API key
+        # issued inside a workspace they joined via TenantMembership.
+        multi_org_user = await _load_multi_org_member_user_by_id(db, key_info["user_id"], current_tenant.tenant_id)
+        if not multi_org_user:
+            return None
+        user_dict = multi_org_user
 
-    # by_id returns UserRead: dump then add the API-key keys.
-    user_dict = found.model_dump()
-
-    if user_dict.get("is_active", True) and not user_dict.get("is_deleted", False):
+    # P1-2 (16.3): Fail closed on missing is_active (matching bearer path at line 304).
+    if user_dict.get("is_active", False) and not user_dict.get("is_deleted", False):
         user_dict["api_key_scopes"] = key_info.get("scopes", [])
         user_dict["api_key_id"] = key_info.get("key_id")
         return AuthenticatedUser(**user_dict)  # type: ignore[arg-type]

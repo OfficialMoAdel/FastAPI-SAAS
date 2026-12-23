@@ -83,13 +83,15 @@ async def test_chunked_body_too_large_raises_413() -> None:
     assert send_calls[0]["status"] == 413
 
 
-async def test_invalid_content_length_falls_through_to_stream() -> None:
+async def test_invalid_content_length_returns_400() -> None:
+    """P1-2 (15.3): Malformed Content-Length must be rejected with 400 (RFC 9110/9112)."""
     app = AsyncMock()
     middleware = RequestBodyLimitMiddleware(app, DEFAULT_MAX)
     scope = await _make_scope(headers=[(b"content-length", b"not-a-number")])
     send_calls = []
     await _run_middleware(middleware, scope, [b"ok"], send_calls)
-    app.assert_awaited_once()
+    app.assert_not_awaited()
+    assert send_calls[0]["status"] == 400
 
 
 # =============================================================================

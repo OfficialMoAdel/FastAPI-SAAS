@@ -18,6 +18,7 @@ from uuid import UUID
 
 from cachetools import TTLCache
 from fastapi import Depends, Request
+from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -60,11 +61,50 @@ _bitmask_lock = asyncio.Lock()
 _BITMASK_L1_TTL = 30.0
 _BITMASK_L1_MAXSIZE = 2048
 _BITMASK_L1_INVALIDATION_CHANNEL = "perms:bitmask:l1_invalidate"
-_bitmask_l1: TTLCache[tuple[int, str], int] = TTLCache(maxsize=_BITMASK_L1_MAXSIZE, ttl=_BITMASK_L1_TTL)
+_bitmask_epoch: int = 0
+
+
+class _EpochTrackingTTLCache(TTLCache[tuple[int, str], int]):
+    """TTLCache that bumps ``_bitmask_epoch`` on every pop/clear (local OR Pub/Sub).
+
+    P1-2 (17.2): Ensures any in-flight L1 or Redis bitmask fill that started
+    before an invalidation (local or broadcast) detects the epoch advance and
+    skips writing back stale permissions.
+    """
+
+    def pop(self, key: tuple[int, str], *args: Any) -> Any:  # type: ignore[override]
+        global _bitmask_epoch
+        _bitmask_epoch += 1
+        return super().pop(key, *args)
+
+    def clear(self) -> None:
+        global _bitmask_epoch
+        _bitmask_epoch += 1
+        super().clear()
+
+
+_bitmask_l1: TTLCache[tuple[int, str], int] = _EpochTrackingTTLCache(
+    maxsize=_BITMASK_L1_MAXSIZE, ttl=_BITMASK_L1_TTL
+)
 
 
 def _bitmask_l1_key(user_id: int, tenant_id: int | UUID) -> tuple[int, str]:
     return (int(user_id), str(tenant_id))
+
+
+def _get_bitmask_gen_key(user_id: int, tenant_id: int | UUID) -> str:
+    """Per-(tenant, user) Redis generation counter preventing stale L2 write-back (P1-2 17.2)."""
+    return f"perms:bitmask:gen:{tenant_id}:{user_id}"
+
+
+def _decode_bitmask_gen(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="ignore")
+    if isinstance(raw, str | int):
+        return str(raw)
+    return None
 
 
 # The seam owns the grammar. PairKeyCodec is the fail-SAFE codec: an unparseable
@@ -188,12 +228,14 @@ async def get_cached_permissions_bitmask(
 
     cache_key = _get_bitmask_cache_key(user_id, tenant_id)
     if redis_client is not None:
+        l1_epoch = _bitmask_epoch
         try:
             cached = await redis_client.get(cache_key)
             if cached is not None:
                 # Decode bytes to int
                 mask = int(cached.decode() if isinstance(cached, bytes) else cached)
-                _bitmask_l1[l1_key] = mask
+                if _bitmask_epoch == l1_epoch:
+                    _bitmask_l1[l1_key] = mask
                 return mask
         except Exception as e:
             logger.warning(
@@ -202,6 +244,8 @@ async def get_cached_permissions_bitmask(
                 tenant_id=tenant_id,
                 error=str(e),
             )
+            # Redis read failed — skip further Redis probes/writes in the fallback task.
+            redis_client = None
 
     # Query from database — singleflight: concurrent misses on this key
     # share one join; only the winner queries + backfills the cache.
@@ -247,12 +291,42 @@ async def _compute_and_cache_bitmask(
     same defect class already fixed there.
     """
     from src.app.core.db.database import local_session
+    from src.app.core.db.rls import rls_context
 
+    l1_key = _bitmask_l1_key(user_id, tenant_id)
+    epoch_before = _bitmask_epoch
+    gen_key = _get_bitmask_gen_key(user_id, tenant_id)
+    gen_before: str | None = None
+    if redis_client is not None:
+        try:
+            gen_before = _decode_bitmask_gen(await redis_client.get(gen_key))
+        except (RedisError, OSError, TimeoutError, ValueError, TypeError):
+            gen_before = None
+
+    # P1-2 (17.1): Explicitly bind PostgreSQL rls_context on the singleflight
+    # session so callers without an ambient tenant (or targeting another tenant)
+    # do not read 0 rows under FORCE ROW LEVEL SECURITY and cache mask = 0.
     async with local_session() as session:
-        permissions = await get_user_permissions(user_id, tenant_id, session)
+        async with rls_context(session, str(tenant_id)):
+            permissions = await get_user_permissions(user_id, tenant_id, session)
 
     # Encode to bitmask
     mask = PermissionBitmask.encode(permissions)
+
+    # P1-2 (17.2): Skip L2/L1 write-back if an invalidation landed while our DB
+    # join was in flight (prevents resurrecting revoked permissions for 300s).
+    stale = _bitmask_epoch != epoch_before
+    if not stale and redis_client is not None:
+        try:
+            gen_after = _decode_bitmask_gen(await redis_client.get(gen_key))
+            if gen_after != gen_before:
+                stale = True
+        except (RedisError, OSError, TimeoutError, ValueError, TypeError):
+            pass
+
+    if stale:
+        logger.debug("bitmask_cache_fill_skipped_stale_epoch", user_id=user_id, tenant_id=str(tenant_id))
+        return mask
 
     # Cache the bitmask
     if redis_client is not None:
@@ -265,8 +339,9 @@ async def _compute_and_cache_bitmask(
                 tenant_id=tenant_id,
                 error=str(e),
             )
-    # Writer-visible immediately: L1 backfill even when Redis is down.
-    _bitmask_l1[_bitmask_l1_key(user_id, tenant_id)] = mask
+    # Writer-visible immediately: L1 backfill even when Redis is down (re-check epoch after await).
+    if _bitmask_epoch == epoch_before:
+        _bitmask_l1[l1_key] = mask
 
     return mask
 
@@ -460,6 +535,14 @@ async def invalidate_user_permissions_cache(user_id: int, tenant_id: int | UUID)
     bitmask_cache_key = _get_bitmask_cache_key(user_id, tenant_id)
 
     try:
+        # P1-2 (17.2): Bump Redis generation counter BEFORE deleting the bitmask
+        # so any concurrent DB recomputation sees gen_after != gen_before and
+        # skips write-back. Delete stays last before L1 publish (P3-4 invariant).
+        gen_key = _get_bitmask_gen_key(user_id, tenant_id)
+        if hasattr(redis_client, "incr"):
+            await redis_client.incr(gen_key)
+            if hasattr(redis_client, "expire"):
+                await redis_client.expire(gen_key, PERMISSIONS_CACHE_TTL * 2)
         # Delete cache
         await redis_client.delete(bitmask_cache_key)
     except Exception as e:
@@ -522,6 +605,11 @@ async def invalidate_users_permissions_cache_batch(user_ids: list[int], tenant_i
         # round-trip (one RTT for all users).
         async with redis_client.pipeline(transaction=False) as pipe:
             for user_id in user_ids:
+                gen_key = _get_bitmask_gen_key(user_id, tenant_id)
+                if hasattr(pipe, "incr"):
+                    pipe.incr(gen_key)
+                    if hasattr(pipe, "expire"):
+                        pipe.expire(gen_key, PERMISSIONS_CACHE_TTL * 2)
                 bitmask_cache_key = _get_bitmask_cache_key(user_id, tenant_id)
                 pipe.delete(bitmask_cache_key)
             await pipe.execute()

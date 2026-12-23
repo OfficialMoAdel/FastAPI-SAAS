@@ -78,6 +78,13 @@ class RateLimitMiddleware:
         if outcome.action == "passthrough":
             await self.app(scope, receive, send)
             return
+        if outcome.action == "reject_invalid":
+            response = middleware_reject(
+                "invalid_input",
+                message="Provide either Authorization Bearer token or X-API-Key, not both.",
+            )
+            await response(scope, receive, send)
+            return
         if outcome.action == "reject_banned":
             ban_info = outcome.ban_info
             if ban_info is None:

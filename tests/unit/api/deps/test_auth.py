@@ -444,6 +444,7 @@ async def test_get_user_by_api_key_user_not_found() -> None:
         patch("src.app.modules.api_keys.service.APIKeyService") as mock_svc_cls,
         patch("src.app.api.deps.auth.get_current_tenant", return_value=_bound_tenant()),
         patch("src.app.api.deps.auth.UserDirectory") as mock_ud,
+        patch("src.app.api.deps.auth._load_multi_org_member_user_by_id", new=AsyncMock(return_value=None)),
     ):
         svc = mock_svc_cls.return_value
         svc.validate_api_key = AsyncMock(return_value=key_info)

@@ -56,6 +56,7 @@ from src.app.shared.exceptions import (
     ServiceUnavailableError,
     TenantContextError,
     UnauthorizedError,
+    ValidationError,
 )
 
 logger = get_logger(__name__)
@@ -173,6 +174,7 @@ class DenialReason(StrEnum):
     """Why a principal resolution was refused — the keys of :data:`DENIAL_TABLE`."""
 
     NO_CREDENTIAL = "no_credential"
+    AMBIGUOUS_CREDENTIALS = "ambiguous_credentials"
     INVALID_CREDENTIAL = "invalid_credential"
     INVALID_API_KEY = "invalid_api_key"
     API_KEY_TENANT_MISMATCH = "api_key_tenant_mismatch"
@@ -207,6 +209,9 @@ class Denial:
 DENIAL_TABLE: Mapping[DenialReason, Denial] = MappingProxyType(
     {
         DenialReason.NO_CREDENTIAL: Denial(UnauthorizedError, "User not authenticated."),
+        DenialReason.AMBIGUOUS_CREDENTIALS: Denial(
+            ValidationError, "Provide either Authorization Bearer token or X-API-Key, not both."
+        ),
         DenialReason.INVALID_CREDENTIAL: Denial(UnauthorizedError, "User not authenticated."),
         DenialReason.INVALID_API_KEY: Denial(UnauthorizedError, "Invalid API key."),
         DenialReason.API_KEY_TENANT_MISMATCH: Denial(

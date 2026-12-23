@@ -163,11 +163,13 @@ async def test_get_cached_permissions_bitmask_concurrent_miss_singleflight(mock_
     fake_redis = AsyncMock()
     fake_redis.get.return_value = None
     gate = asyncio.Event()
+    started = asyncio.Event()
     calls = 0
 
     async def _slow_query(*args):
         nonlocal calls
         calls += 1
+        started.set()
         await gate.wait()
         return {"users:read"}
 
@@ -176,8 +178,7 @@ async def test_get_cached_permissions_bitmask_concurrent_miss_singleflight(mock_
         patch.object(rbac_deps, "get_user_permissions", AsyncMock(side_effect=_slow_query)),
     ):
         tasks = [asyncio.create_task(rbac_deps.get_cached_permissions_bitmask(1, TENANT_ID)) for _ in range(5)]
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        await asyncio.wait_for(started.wait(), timeout=2.0)
         assert calls == 1
         gate.set()
         masks = await asyncio.gather(*tasks)

@@ -56,7 +56,7 @@ _REFRESH_BUDGET_PATHS: frozenset[str] = frozenset({"/api/v1/account/refresh", "/
 
 @dataclass(frozen=True)
 class AdmissionOutcome:
-    action: Literal["passthrough", "reject_banned", "admit", "limited", "reject_auto_ban"]
+    action: Literal["passthrough", "reject_banned", "reject_invalid", "admit", "limited", "reject_auto_ban"]
     client_ip: str
     verdict: RateLimitVerdict | None = None
     ban_info: BanInfo | None = None
@@ -89,24 +89,8 @@ class _RateLimitContext(NamedTuple):
 
 
 class RequestAdmissionService:
-    async def evaluate(self, request: Request) -> AdmissionOutcome:
-        # P2.3.2: Resolve client IP directly (IPFilterMiddleware removed).
-        client_ip = get_client_ip(request)
-        # R1-OPT: request.url.path is already parsed; re-serializing and
-        # re-parsing the full URL per request returned an identical result.
-        norm_path = request.url.path.rstrip("/").lower() or "/"
-        if request.method == "OPTIONS":
-            return await self._passthrough_unless_banned(client_ip)
-        if is_path_exempt(norm_path):
-            if norm_path in _BAN_CHECKED_EXEMPT_PREFIXES or norm_path.startswith(
-                tuple(f"{prefix}/" for prefix in _BAN_CHECKED_EXEMPT_PREFIXES)
-            ):
-                return await self._passthrough_unless_banned(client_ip)
-            return AdmissionOutcome("passthrough", client_ip)
-        # P0-B (15.1): Enforce manual IP blacklist (`IP_BLACKLIST_ENABLED`) and
-        # optional whitelist bypass in ONE `check_ip_status` lookup per request.
-        # Previously `IPFilterMiddleware` was removed and the remaining lookup ran
-        # only under `IP_WHITELIST_ENABLED=True` while discarding `_is_blacklisted`.
+    async def _evaluate_ip_filter(self, request: Request, client_ip: str) -> AdmissionOutcome | None:
+        """Enforce manual IP blacklist and optional whitelist counter-bypass in one Redis pipeline."""
         want_whitelist = bool(settings.security.IP_WHITELIST_BYPASS_RATE_LIMIT)
         has_state_wl = hasattr(request.state, "ip_whitelisted")
         need_blacklist = bool(settings.security.IP_BLACKLIST_ENABLED)
@@ -157,6 +141,27 @@ class RequestAdmissionService:
                     bypassed=True,
                 ),
             )
+        return None
+
+    async def evaluate(self, request: Request) -> AdmissionOutcome:
+        # P2.3.2: Resolve client IP directly (IPFilterMiddleware removed).
+        client_ip = get_client_ip(request)
+        # R1-OPT: request.url.path is already parsed; re-serializing and
+        # re-parsing the full URL per request returned an identical result.
+        norm_path = request.url.path.rstrip("/").lower() or "/"
+        if request.method == "OPTIONS":
+            return await self._passthrough_unless_banned(client_ip)
+        if is_path_exempt(norm_path):
+            if norm_path in _BAN_CHECKED_EXEMPT_PREFIXES or norm_path.startswith(
+                tuple(f"{prefix}/" for prefix in _BAN_CHECKED_EXEMPT_PREFIXES)
+            ):
+                return await self._passthrough_unless_banned(client_ip)
+            return AdmissionOutcome("passthrough", client_ip)
+        # P0-B (15.1): Enforce manual IP blacklist (`IP_BLACKLIST_ENABLED`) and
+        # optional whitelist bypass in ONE `check_ip_status` lookup per request.
+        ip_filter_outcome = await self._evaluate_ip_filter(request, client_ip)
+        if ip_filter_outcome is not None:
+            return ip_filter_outcome
 
         # C1: refresh endpoints get an identity-keyed security budget at the
         # edge (early 429 + Retry-After) instead of an unconditional skip.
@@ -165,6 +170,12 @@ class RequestAdmissionService:
         # still caps them (defense-in-depth).
         if norm_path in _REFRESH_BUDGET_PATHS:
             return await self._evaluate_refresh_budget(client_ip)
+
+        # P1-2 (16.2): Reject dual credentials (Bearer + X-API-Key) with 400 at
+        # the admission edge so metering and resolve_principal can never diverge.
+        if "x-api-key" in request.headers and request.headers.get("Authorization", "").lower().startswith("bearer "):
+            logger.warning("ambiguous_dual_credentials_rejected", client_ip=client_ip, path=norm_path)
+            return AdmissionOutcome("reject_invalid", client_ip)
 
         ctx = await self._get_rate_limit_config(request)
         degraded = False

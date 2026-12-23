@@ -232,6 +232,13 @@ class TenantMiddleware:
             return
 
         if not getattr(tenant, "is_active", True):
+            # P1-2 (3.1): Exempt paths (e.g. /api/v1/health, /api/v1/tenants/{id} reactivation)
+            # and OPTIONS must pass through with NO_TENANT, matching missing/invalid header paths.
+            if is_path_exempt(path) or request.method == "OPTIONS":
+                with bound_tenant(NO_TENANT):
+                    await self.app(scope, receive, send)
+                return
+
             logger.warning("tenant_resolution_failed_inactive", tenant_slug=tenant_slug)
             from src.app.core.errors import middleware_reject
 

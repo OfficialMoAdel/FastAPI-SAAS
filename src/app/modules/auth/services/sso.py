@@ -393,6 +393,7 @@ class SSOService:
                 tenant_result = await crud_tenants.get(db, id=tenant_id)
                 if tenant_result:
                     # tenant_result may be dict or model - handle both
+                    resolved_tenant: Any
                     if isinstance(tenant_result, dict):
                         # Need to fetch actual model for set_current_tenant
                         from sqlalchemy import select
@@ -401,13 +402,16 @@ class SSOService:
 
                         query = select(TenantModel).where(TenantModel.id == tenant_id)
                         result = await db.execute(query)
-                        tenant_model = result.scalar_one_or_none()
-                        if tenant_model:
-                            set_current_tenant(cast(TenantLike, tenant_model))
-                        else:
+                        resolved_tenant = result.scalar_one_or_none()
+                        if not resolved_tenant:
                             raise ValidationError("Tenant context not found")
                     else:
-                        set_current_tenant(cast(TenantLike, tenant_result))
+                        resolved_tenant = tenant_result
+                    # P1-2 (8.3): /account/sso is tenant-exempt so TenantMiddleware
+                    # did not check tenant liveness. Reject deactivated tenants here.
+                    if not getattr(resolved_tenant, "is_active", False):
+                        raise ForbiddenError("Tenant is inactive")
+                    set_current_tenant(cast(TenantLike, resolved_tenant))
                 else:
                     raise ValidationError("Tenant context not found")
 
@@ -457,6 +461,8 @@ class SSOService:
             current_tenant = get_current_tenant()
             if not current_tenant:
                 raise ValidationError("Cannot process SSO login without tenant context")
+            if getattr(current_tenant, "is_active", True) is False:
+                raise ForbiddenError("Tenant is inactive")
 
             # P0-C1 (8.1): /api/v1/account/sso is tenant-exempt, so the DB connection
             # checked out earlier for crud_tenants.get() carries app.current_tenant_id = ''.

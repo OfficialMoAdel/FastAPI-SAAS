@@ -44,11 +44,13 @@ class RequestBodyLimitMiddleware:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
 
-        # SECURITY FIX: Prevent HTTP Request Smuggling via multiple Content-Length headers
-        # P2 FIX (code-review): reject ALL multiples — proxies/CDNs differ on
-        # first-vs-last wins, so even identical duplicates leave an
-        # interpretation gap.
-        content_lengths = [value for name, value in scope.get("headers", []) if name == b"content-length"]
+        # SECURITY FIX + P1-2 (15.3): Prevent HTTP Request Smuggling via multiple
+        # Content-Length headers, CL+TE conflicts, or negative/malformed Content-Length.
+        headers = scope.get("headers", [])
+        content_lengths = [value for name, value in headers if name.lower() == b"content-length"]
+        transfer_encodings = [
+            value for name, value in headers if name.lower() == b"transfer-encoding" and value.strip()
+        ]
 
         if len(content_lengths) > 1:
             logger.warning(
@@ -60,23 +62,42 @@ class RequestBodyLimitMiddleware:
             await self._send_400(scope, receive, send, b"Bad Request - Multiple Content-Length headers")
             return
 
-        content_length = content_lengths[0] if content_lengths else b""
+        if content_lengths and transfer_encodings:
+            logger.warning(
+                "conflicting_content_length_and_transfer_encoding",
+                path=scope.get("path", ""),
+                client=scope.get("client", ["unknown"])[0] if scope.get("client") else "unknown",
+            )
+            await self._send_400(
+                scope,
+                receive,
+                send,
+                b"Bad Request - Conflicting Content-Length and Transfer-Encoding headers",
+            )
+            return
 
-        if content_length:
-            try:
-                length = int(content_length)
-                if length > self.max_body_size:
-                    logger.warning(
-                        "request_body_too_large",
-                        content_length=length,
-                        max_size=self.max_body_size,
-                        path=scope.get("path", ""),
-                        client=scope.get("client", ["unknown"])[0] if scope.get("client") else "unknown",
-                    )
-                    await self._send_413(scope, receive, send)
-                    return
-            except ValueError:
-                pass  # Invalid Content-Length header, continue to stream check
+        if content_lengths:
+            raw_cl = content_lengths[0].strip()
+            # RFC 9110 §8.6: Content-Length = 1*DIGIT (non-negative ASCII integer only)
+            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+                logger.warning(
+                    "invalid_content_length_header",
+                    path=scope.get("path", ""),
+                    client=scope.get("client", ["unknown"])[0] if scope.get("client") else "unknown",
+                )
+                await self._send_400(scope, receive, send, b"Bad Request - Invalid Content-Length header")
+                return
+            length = int(raw_cl)
+            if length > self.max_body_size:
+                logger.warning(
+                    "request_body_too_large",
+                    content_length=length,
+                    max_size=self.max_body_size,
+                    path=scope.get("path", ""),
+                    client=scope.get("client", ["unknown"])[0] if scope.get("client") else "unknown",
+                )
+                await self._send_413(scope, receive, send)
+                return
 
         bytes_received = 0
         max_size = self.max_body_size
