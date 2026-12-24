@@ -2,12 +2,13 @@
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from fastcrud import PaginatedListResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep, get_current_superuser
 from src.app.core.db.database import async_get_db
+from src.app.core.pagination import MAX_PER_PAGE
 from src.app.core.schemas import MessageResponse
 from src.app.modules.rate_limits.schemas import RateLimitCreate, RateLimitRead, RateLimitUpdate
 from src.app.modules.rate_limits.service import RateLimitService
@@ -44,8 +45,8 @@ async def read_rate_limits(
     ctx: RequestContextDep,
     tier_name: str,
     service: RateLimitService = Depends(get_rate_limit_service),
-    page: int = 1,
-    per_page: int = 10,
+    page: int = Query(1, ge=1, description="Page number"),
+    per_page: int = Query(10, ge=1, le=MAX_PER_PAGE, description="Page size"),
 ) -> Any:
     """Get paginated rate limits for a tier (authenticated).
 

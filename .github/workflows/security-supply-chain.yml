@@ -12,10 +12,10 @@ jobs:
     name: Secret scanning (gitleaks)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0 # full history for secret detection
-      - uses: gitleaks/gitleaks-action@v2
+      - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.7
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -23,15 +23,15 @@ jobs:
     name: Dependency audit (pip-audit)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
       - name: Install uv
         run: pipx install uv
       - name: Audit locked dependencies
         run: |
-          uv export --project src --format requirements-txt --no-hashes --no-emit-project -o requirements.txt
+          uv export --format requirements-txt --no-hashes --no-emit-project -o requirements.txt
           pipx install pip-audit
           pip-audit -r requirements.txt --strict
 
@@ -39,8 +39,8 @@ jobs:
     name: Architecture contract (import-linter)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
       - name: Install uv + dev dependencies
@@ -49,7 +49,7 @@ jobs:
         # lockfile a developer gets locally, which is the point of declaring it.
         run: |
           pipx install uv
-          cd src && uv sync --dev
+          uv sync --frozen --dev
       - name: Enforce layer contract (core must not import modules/api/middleware)
         # H-5: the committed .importlinter carries the contract with the 26
         # pre-existing violations explicitly ignore_imports-ed. CI now FAILS
@@ -85,7 +85,7 @@ jobs:
     name: Guard against tracked .env files (C-1)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0 # full history so the check sees every tracked path
       - name: Fail if any .env file (except *.example) is tracked

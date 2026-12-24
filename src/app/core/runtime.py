@@ -46,10 +46,39 @@ async def compose_phases(
     policies without embedding either policy in this mechanism.
     """
     boot_started = time.perf_counter()
+    started_phases: list[StartupPhase] = []
+
+    async def _run_teardowns(phases_to_stop: Sequence[StartupPhase], *, context: str) -> None:
+        for phase in reversed(phases_to_stop):
+            if phase.teardown is None:
+                continue
+            try:
+                await phase.teardown()
+            except Exception as exc:
+                logger.error(
+                    "phase_teardown_failed",
+                    phase=phase.name,
+                    context=context,
+                    error=str(exc),
+                    exc_info=True,
+                )
+        for teardown in tail:
+            try:
+                await teardown()
+            except Exception as exc:
+                logger.error(
+                    "tail_teardown_failed",
+                    callback=getattr(teardown, "__name__", repr(teardown)),
+                    context=context,
+                    error=str(exc),
+                    exc_info=True,
+                )
+
     try:
         for phase in phases:
             phase_started = time.perf_counter()
             await phase.startup()
+            started_phases.append(phase)
             elapsed_ms = (time.perf_counter() - phase_started) * 1000
             logger.info(
                 "startup_phase_completed",
@@ -66,11 +95,9 @@ async def compose_phases(
                 )
     except BaseException:  # noqa: BLE001 - cancelled startup must still run teardown before propagating
         if teardown_on_startup_failure:
-            for phase in reversed(phases):
-                if phase.teardown is not None:
-                    await phase.teardown()
-            for teardown in tail:
-                await teardown()
+            # P1-C (31.3): Only tear down phases that actually started, and isolate
+            # per-hook errors so all cleanup hooks execute and the boot error surfaces.
+            await _run_teardowns(started_phases, context="startup_failure")
         raise
     try:
         logger.info(
@@ -80,8 +107,4 @@ async def compose_phases(
         )
         yield
     finally:
-        for phase in reversed(phases):
-            if phase.teardown is not None:
-                await phase.teardown()
-        for teardown in tail:
-            await teardown()
+        await _run_teardowns(started_phases, context="shutdown")

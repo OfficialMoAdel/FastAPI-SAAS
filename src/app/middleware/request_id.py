@@ -10,6 +10,7 @@ import logging
 import re
 import uuid
 
+import structlog
 from fastapi import Request
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -107,16 +108,22 @@ class RequestIDMiddleware:
         # Store in request state for downstream access
         set_request_id(request.state, request_id)
 
-        # Log request with ID
-        # F-3(a): Guard required. Our level-aware wrapper (`core/logger.py`) allows this check
-        # to skip calls and eager kwargs construction when disabled. Without it, requests pay
-        # full processor chain overhead for log records discarded at WARNING.
-        if logger.is_enabled_for(logging.DEBUG):
-            logger.debug(
-                "Request started",
-                request_id=request_id,
-                method=request.method,
-                path=scope["path"],
-            )
+        # P1-D (34.1): Bind request_id into structlog contextvars so all
+        # downstream service and error logs include it automatically.
+        structlog.contextvars.bind_contextvars(request_id=request_id)
+        try:
+            # Log request with ID
+            # F-3(a): Guard required. Our level-aware wrapper (`core/logger.py`) allows this check
+            # to skip calls and eager kwargs construction when disabled. Without it, requests pay
+            # full processor chain overhead for log records discarded at WARNING.
+            if logger.is_enabled_for(logging.DEBUG):
+                logger.debug(
+                    "Request started",
+                    request_id=request_id,
+                    method=request.method,
+                    path=scope["path"],
+                )
 
-        await self.app(scope, receive, wrap_send_with_request_id(send, request_id))
+            await self.app(scope, receive, wrap_send_with_request_id(send, request_id))
+        finally:
+            structlog.contextvars.unbind_contextvars("request_id")

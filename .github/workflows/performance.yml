@@ -24,10 +24,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
-  issues: write
-  pull-requests: write
-  actions: read
+  contents: read
 
 concurrency:
   group: perf-benchmarks-${{ github.ref }}
@@ -46,6 +43,9 @@ jobs:
     name: Run Performance Benchmarks
     if: github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
 
     services:
       redis:
@@ -74,24 +74,24 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@6b9c6063ab60458d3540a57f4b23920b039395d8 # v4.2.0
         with:
           version: latest
+          enable-cache: true
 
       - name: Install dependencies
         run: |
-          uv sync --frozen || uv sync
+          uv sync --frozen
           uv pip install pytest-benchmark
 
       - name: Prepare directories
@@ -243,7 +243,7 @@ jobs:
 
       - name: Upload benchmark results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: benchmark-results-${{ github.sha }}
           path: |
@@ -266,7 +266,7 @@ jobs:
 
       - name: Comment on PR with results
         if: always() && github.event_name == 'pull_request'
-        uses: actions/github-script@v7
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         env:
           REGRESSION_THRESHOLD: ${{ env.BENCHMARK_REGRESSION_THRESHOLD }}
         with:
@@ -351,24 +351,24 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@6b9c6063ab60458d3540a57f4b23920b039395d8 # v4.2.0
         with:
           version: latest
+          enable-cache: true
 
       - name: Install dependencies
         run: |
-          uv sync --frozen || uv sync
+          uv sync --frozen
 
       - name: Assert uvloop installed (u0ko platform claim)
         # AMD A-9 (FastAPI_saas-u0ko): this arm's platform claim is ubuntu +
@@ -434,7 +434,7 @@ jobs:
 
       - name: Upload microbenchmark results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: microbench-run-${{ github.sha }}
           path: |
@@ -450,7 +450,7 @@ jobs:
 
     steps:
       - name: Download current results
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: benchmark-results-${{ github.sha }}
           path: ./results
@@ -462,7 +462,7 @@ jobs:
           cp ./results/compare-summary.md benchmark-history/${{ github.sha }}-summary.md || true
 
       - name: Upload history snapshot
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: benchmark-history-${{ github.sha }}
           path: benchmark-history/

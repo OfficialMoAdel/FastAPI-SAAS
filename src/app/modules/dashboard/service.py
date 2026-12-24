@@ -27,6 +27,7 @@ from src.app.modules.dashboard.schemas import (
     UserMetrics,
 )
 from src.app.modules.users.models import User
+from src.app.modules.webhooks.models import WebhookDelivery
 
 logger = get_logger(__name__)
 
@@ -133,24 +134,44 @@ class DashboardService:
             AuditLog.created_at >= start,
             AuditLog.created_at <= end_date,
         )
-        login_actions = AuditLog.action.in_(LOGIN_AUDIT_ACTIONS)
-        # `details ->> 'success'` is text, and a row with no `success` key must
-        # NOT count as a failure — the coalesce keeps the missing case from
-        # silently flipping the count (same expression trail.py uses).
+        # P1-B (27.2): Exclude failed login attempts (details->>'success' == 'false')
+        # from successful logins and active_users so brute-force traffic never
+        # inflates activity counts.
+        success_text = func.coalesce(AuditLog.details["success"].astext, "true")
+        successful_logins = and_(
+            AuditLog.action.in_(LOGIN_AUDIT_ACTIONS),
+            success_text != "false",
+        )
         failed_auth = and_(
             AuditLog.action == LOGIN_AUDIT_ACTIONS[0],
-            func.coalesce(AuditLog.details["success"].astext, "true") == "false",
+            success_text == "false",
         )
         return (
             select(
-                func.count(AuditLog.id).filter(login_actions).label("logins"),
+                func.count(AuditLog.id).filter(successful_logins).label("logins"),
                 func.count(AuditLog.id).label("api_calls"),
                 func.count(AuditLog.id).filter(failed_auth).label("failed_auth"),
-                func.count(AuditLog.id).filter(AuditLog.action.like("webhook.%")).label("webhook_deliveries"),
-                func.count(func.distinct(AuditLog.user_id)).filter(login_actions).label("active_users"),
+                func.count(func.distinct(AuditLog.user_id)).filter(successful_logins).label("active_users"),
             )
             .where(*window)
             .subquery()
+        )
+
+    @staticmethod
+    def _webhook_deliveries_subquery(
+        start: datetime | ColumnElement[datetime],
+        end_date: datetime,
+        tenant_id: str,
+    ):
+        """Scalar subquery counting real rows in ``webhook_deliveries`` (P1-B 27.2)."""
+        return (
+            select(func.count(WebhookDelivery.id))
+            .where(
+                criterion(WebhookDelivery, tenant_id),
+                WebhookDelivery.created_at >= start,
+                WebhookDelivery.created_at <= end_date,
+            )
+            .scalar_subquery()
         )
 
     @staticmethod
@@ -245,14 +266,15 @@ class DashboardService:
         tenant_id: str,
     ) -> tuple:
         """Build the 3 revenue-aggregate scalar subqueries (no I/O)."""
-        # Total Revenue (sum of all successful billing amounts / 100 to convert cents)
+        # P1-B (27.2): Net Revenue includes negative refund rows (status='refunded')
+        # alongside charges (status='succeeded') so refunds are not silently dropped.
         total_rev_sub = (
             select(func.sum(BillingRecord.amount_cents))
             .where(
                 criterion(BillingRecord, tenant_id),
                 BillingRecord.created_at >= start,
                 BillingRecord.created_at <= end_date,
-                BillingRecord.status == "succeeded",
+                BillingRecord.status.in_(("succeeded", "refunded")),
             )
             .scalar_subquery()
         )
@@ -309,7 +331,7 @@ class DashboardService:
         and is stated in the schema descriptions so it cannot be
         misread as a per-range-active-user figure.
         """
-        total_cents = row[offset] or 0
+        total_cents = max(0, row[offset] or 0)
         total_revenue = total_cents / 100.0
         total_subs = row[offset + 1] or 0
         mrr = float(row[offset + 2] or 0.0)
@@ -360,7 +382,7 @@ class DashboardService:
             audit.c.logins,
             audit.c.api_calls,
             audit.c.failed_auth,
-            audit.c.webhook_deliveries,
+            self._webhook_deliveries_subquery(start, end_date, tenant_id).label("webhook_deliveries"),
         ]
         if include_min_created:
             columns.append(self._min_created_subquery(tenant_id))

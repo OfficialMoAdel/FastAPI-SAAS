@@ -331,6 +331,37 @@ async def get_notification_by_id(
     return result.scalar_one_or_none()
 
 
+def html_to_plain_text(html_content: str) -> str:
+    """Convert rendered HTML email into a clean plaintext alternative preserving links (P1-E 42.3)."""
+    import html as html_lib
+    import re
+
+    # Drop <style> and <script> blocks entirely
+    text = re.sub(r"<(style|script)\b[^>]*>.*?</\1>", "", html_content, flags=re.IGNORECASE | re.DOTALL)
+    # Preserve hyperlinks as "label (url)" unless label already equals url
+    def _replace_anchor(match: re.Match[str]) -> str:
+        href = match.group(1).strip()
+        label = re.sub(r"<[^>]+>", "", match.group(2)).strip()
+        if not label or label == href:
+            return href
+        return f"{label} ({href})"
+
+    text = re.sub(
+        r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+        _replace_anchor,
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    # Turn block boundaries and line breaks into newlines
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"</(p|div|li|h[1-6]|tr)>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html_lib.unescape(text)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    non_empty = [line for line in lines if line]
+    return "\n".join(non_empty)
+
+
 async def send_email_task(
     ctx: dict[str, Any],
     notification_id: str,
@@ -354,7 +385,12 @@ async def send_email_task(
         async def _run_with_context() -> None:
             service = service_cls(db)
             provider = provider_factory()
-            message = EmailMessage(to_email=to_email, subject=subject, html_content=html_content)
+            message = EmailMessage(
+                to_email=to_email,
+                subject=subject,
+                html_content=html_content,
+                text_content=html_to_plain_text(html_content),
+            )
 
             try:
                 async def _send_with_check() -> bool:

@@ -56,13 +56,19 @@ class GoogleProvider(BaseOAuthProvider):
             headers={"Authorization": f"Bearer {access_token}"},
         )
 
+        # P1-A (25.3): Require a non-empty OIDC subject claim ('sub').
+        raw_sub = data.get("sub")
+        if raw_sub is None or not str(raw_sub).strip():
+            raise ValueError("Google userinfo response missing required 'sub' field")
+        provider_user_id = str(raw_sub).strip()
+
         # Normalize to internal structure (using a simple object for now as per test expectation)
         class UserInfo:
-            def __init__(self, data):
-                self.provider_user_id = data.get("sub")
+            def __init__(self, data: dict[str, Any], user_id: str):
+                self.provider_user_id = user_id
                 self.email = data.get("email")
                 self.email_verified = data.get("email_verified")
                 self.name = data.get("name")
                 self.picture = data.get("picture")
 
-        return UserInfo(data)
+        return UserInfo(data, provider_user_id)

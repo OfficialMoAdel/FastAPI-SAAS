@@ -265,20 +265,25 @@ def login_activity_subquery(
         A scalar subquery usable inside ``select(...)`` column lists.
     """
     base = [criterion(AuditLog, tenant_id), AuditLog.created_at >= start, AuditLog.created_at <= end]
+    success_text = func.coalesce(AuditLog.details["success"].astext, "true")
     if metric == "active_users":
         stmt = select(func.count(func.distinct(AuditLog.user_id))).where(
             *base,
             AuditLog.action.in_(LOGIN_AUDIT_ACTIONS),
+            success_text != "false",
         )
     elif metric == "failed_auth":
-        success_text = func.coalesce(AuditLog.details["success"].astext, "true")
         stmt = select(func.count(AuditLog.id)).where(
             *base,
             AuditLog.action == LOGIN_AUDIT_ACTIONS[0],
             success_text == "false",
         )
     else:  # "logins"
-        stmt = select(func.count(AuditLog.id)).where(*base, AuditLog.action.in_(LOGIN_AUDIT_ACTIONS))
+        stmt = select(func.count(AuditLog.id)).where(
+            *base,
+            AuditLog.action.in_(LOGIN_AUDIT_ACTIONS),
+            success_text != "false",
+        )
     return stmt.scalar_subquery()
 
 

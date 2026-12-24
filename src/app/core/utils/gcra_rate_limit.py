@@ -33,6 +33,7 @@ class GCRARateLimitResult(NamedTuple):
     remaining: int
     retry_after: float  # Seconds until next request allowed
     reset_at: float  # Unix timestamp when limit resets
+    degraded: bool = False  # True when Redis was unavailable or errored
 
 
 class GCRARateLimiter:
@@ -123,6 +124,7 @@ class GCRARateLimiter:
                 remaining=limit if fail_open else 0,
                 retry_after=0.0,
                 reset_at=0.0,
+                degraded=True,
             )
 
         try:
@@ -177,6 +179,7 @@ class GCRARateLimiter:
                 remaining=limit if fail_open else 0,
                 retry_after=0.0,
                 reset_at=0.0,
+                degraded=True,
             )
 
     async def reset(self, key: str) -> bool:

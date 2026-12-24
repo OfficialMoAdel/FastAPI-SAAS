@@ -9,9 +9,10 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from jinja2 import FileSystemLoader, Template, TemplateError, TemplateNotFound, TemplateSyntaxError
+from jinja2 import FileSystemLoader, Template, TemplateError, TemplateNotFound, TemplateSyntaxError, meta
 from jinja2.sandbox import SandboxedEnvironment
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
@@ -35,6 +36,15 @@ AUTH_CRITICAL_TEMPLATES: frozenset[str] = frozenset(
         "password_reset",
     }
 )
+
+# P1-B (28.4): Mandatory placeholders for auth-critical email overrides so a
+# tenant override cannot silently drop verification/reset/invite links.
+CRITICAL_TEMPLATE_REQUIRED_PLACEHOLDERS: dict[str, tuple[str, ...]] = {
+    "email_verification": ("verification_link",),
+    "invitation": ("invite_url",),
+    "magic_link": ("magic_link_url",),
+    "password_reset": ("reset_link",),
+}
 
 # Validated at boot so missing or syntax-broken built-in templates fail fast.
 REQUIRED_EMAIL_TEMPLATES: frozenset[str] = AUTH_CRITICAL_TEMPLATES | frozenset(
@@ -80,12 +90,19 @@ def validate_required_email_templates() -> list[str]:
     return validated
 
 
+def validate_subject_override(subject_override: str | None) -> None:
+    """Reject CR/LF header injection in email subject overrides (P1-B 28.4)."""
+    if subject_override is not None and ("\r" in subject_override or "\n" in subject_override):
+        raise ValidationError("subject_override must not contain CR or LF characters")
+
+
 def validate_override_content(template_name: str, content: str) -> None:
     """Compile-check a tenant template override in the sandboxed environment before persistence."""
     env = _svc_attr("jinja_env", jinja_env)
     log = _svc_attr("logger", logger)
     try:
-        env.from_string(content)
+        parsed_ast = env.parse(content)
+        compiled = env.from_string(content)
     except TemplateSyntaxError as exc:
         log.warning(
             "template_override_syntax_error",
@@ -101,6 +118,25 @@ def validate_override_content(template_name: str, content: str) -> None:
         raise ValidationError(
             f"Template override for '{template_name}' could not be compiled: {exc}"
         ) from exc
+
+    required_vars = CRITICAL_TEMPLATE_REQUIRED_PLACEHOLDERS.get(template_name)
+    if required_vars:
+        undeclared = meta.find_undeclared_variables(parsed_ast)
+        missing = [var for var in required_vars if var not in undeclared]
+        if missing:
+            raise ValidationError(
+                f"Template override for auth-critical template '{template_name}' is missing required "
+                f"placeholder(s): {', '.join(missing)}"
+            )
+        # Smoke-render inside sandbox to catch runtime/security errors before persisting.
+        sample_ctx = {var: f"https://example.invalid/{var}" for var in undeclared}
+        try:
+            compiled.render(**sample_ctx)
+        except Exception as exc:
+            log.warning("template_override_render_error", template_name=template_name, error=str(exc))
+            raise ValidationError(
+                f"Template override for '{template_name}' failed sandbox render check: {exc}"
+            ) from exc
 
 
 async def get_template_content(
@@ -161,10 +197,27 @@ async def get_template_content(
 
 
 def render_template_source(template_content: str, context: dict[str, Any]) -> str:
-    """Compile (via content-hash cache) and render a Jinja2 template in the sandbox."""
+    """Compile (via content-hash cache) and render a Jinja2 template in the sandbox.
+
+    P1-E (42.3): Injects sensible base defaults (``app_name``, ``current_year``,
+    ``subject``, ``tenant_name``) without overriding explicit caller-supplied values.
+    """
+    from datetime import UTC, datetime
+
+    from src.app.core.config import settings
+
     env = _svc_attr("jinja_env", jinja_env)
     compiled_cache: dict[str, Template] = _svc_attr("_COMPILED_TEMPLATE_CACHE", _COMPILED_TEMPLATE_CACHE)
     max_cached: int = _svc_attr("_MAX_CACHED_TEMPLATES", _MAX_CACHED_TEMPLATES)
+
+    app_name = settings.app.APP_NAME or "Application"
+    defaults: dict[str, Any] = {
+        "app_name": app_name,
+        "tenant_name": app_name,
+        "current_year": datetime.now(UTC).year,
+        "subject": app_name,
+    }
+    merged_context = {**defaults, **context}
 
     cache_key = hashlib.sha256(template_content.encode("utf-8")).hexdigest()
     template = compiled_cache.get(cache_key)
@@ -173,7 +226,7 @@ def render_template_source(template_content: str, context: dict[str, Any]) -> st
         if len(compiled_cache) >= max_cached:
             compiled_cache.pop(next(iter(compiled_cache)))
         compiled_cache[cache_key] = template
-    return template.render(**context)
+    return template.render(**merged_context)
 
 
 async def list_template_overrides(
@@ -199,6 +252,7 @@ async def upsert_template_override(
 ) -> EmailTemplateOverride:
     """Compile-validate and create or update a tenant email template override."""
     invalidate_cache = _svc_attr("invalidate_template_cache", invalidate_template_cache)
+    validate_subject_override(subject_override)
     validate_override_content(template_name, content)
 
     query = select(EmailTemplateOverride).where(EmailTemplateOverride.template_name == template_name)
@@ -225,7 +279,27 @@ async def upsert_template_override(
         content=content,
     )
     db.add(override)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        # P1-B (28.4): Concurrent insert race on (tenant_id, template_name) —
+        # rollback and update the winning row instead of returning 500.
+        await db.rollback()
+        retry_res = await execute_scoped(
+            query,
+            db=db,
+            model=EmailTemplateOverride,
+            scope=ExplicitTenant(tenant_id, reason="legacy-criterion:EmailTemplateOverride"),
+        )
+        existing_after_race: EmailTemplateOverride | None = retry_res.scalar_one_or_none()
+        if existing_after_race is None:
+            raise
+        existing_after_race.subject_override = subject_override
+        existing_after_race.content = content
+        await db.commit()
+        await db.refresh(existing_after_race)
+        await invalidate_cache(tenant_id, template_name)
+        return existing_after_race
     await db.refresh(override)
     await invalidate_cache(tenant_id, template_name)
     return override

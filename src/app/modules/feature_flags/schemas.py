@@ -3,7 +3,7 @@
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from src.app.modules._base import BaseCreate, BaseList, BaseRead, BaseUpdate
 
@@ -37,11 +37,27 @@ class FeatureFlagUpdateRequest(BaseModel):
     enabled: bool | None = Field(None, description="Enable or disable the feature")
     value: Any | None = Field(None, description="Optional value for the feature (for non-boolean flags)")
 
+    @model_validator(mode="after")
+    def validate_at_least_one_field(self) -> "FeatureFlagUpdateRequest":
+        if self.value is None and self.enabled is None:
+            raise ValueError("Either 'value' or 'enabled' must be provided")
+        return self
+
+
+MAX_BULK_FEATURE_FLAGS = 100
+
 
 class FeatureFlagBulkUpdateRequest(BaseModel):
     """Schema for bulk updating feature flags."""
 
     feature_flags: dict[str, Any] = Field(..., description="Complete feature flags object to set")
+
+    @field_validator("feature_flags")
+    @classmethod
+    def validate_bulk_limit(cls, v: dict[str, Any]) -> dict[str, Any]:
+        if len(v) > MAX_BULK_FEATURE_FLAGS:
+            raise ValueError(f"Cannot update more than {MAX_BULK_FEATURE_FLAGS} feature flags in a single request")
+        return v
 
 
 # =============================================================================
@@ -52,9 +68,9 @@ class FeatureFlagBulkUpdateRequest(BaseModel):
 class FeatureFlagBase(BaseModel):
     """Base schema for FeatureFlag with common fields."""
 
-    key: str = Field(..., min_length=1, max_length=255, description="Unique flag key")
+    key: str = Field(..., min_length=1, max_length=100, description="Unique flag key")
     description: str | None = Field(None, max_length=500, description="Flag description")
-    default_value: bool = Field(True, description="Default enabled state")
+    default_value: bool = Field(False, description="Default enabled state")
     value_type: str = Field("boolean", description="Type of flag value")
     flag_metadata: dict[str, Any] | None = Field(None, description="Additional metadata")
     is_system: bool = Field(False, description="Whether this is a system flag")
@@ -69,7 +85,7 @@ class FeatureFlagCreate(FeatureFlagBase, BaseCreate):
 class FeatureFlagUpdate(BaseUpdate):
     """Schema for updating a feature flag."""
 
-    key: str | None = Field(None, min_length=1, max_length=255)
+    key: str | None = Field(None, min_length=1, max_length=100)
     description: str | None = None
     default_value: bool | None = None
     value_type: str | None = None
@@ -113,6 +129,7 @@ class FeatureFlagOverrideBase(BaseModel):
         if isinstance(data, dict):
             val = data.get("custom_value")
             if val is not None and not isinstance(val, dict):
+                data = dict(data)
                 if isinstance(val, bool):
                     data["custom_value"] = {"enabled": val}
                 else:

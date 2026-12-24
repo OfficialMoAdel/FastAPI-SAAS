@@ -13,8 +13,11 @@ Removing the delegation (the report's later big-bang step) is deliberately NOT
 done in this increment.
 """
 
+import ipaddress
 import os
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -27,8 +30,14 @@ from dotenv import load_dotenv
 # set). Keys in the dotenv file are equally explicit operator choices.
 _RAW_ENV_KEYS: frozenset[str] = frozenset(os.environ.keys())
 
-# Load .env into os.environ before child BaseSettings classes instantiate.
-_load_dotenv_result = load_dotenv(verbose=False)  # bool: file found or not
+# P1-D (40.4): Resolve explicit .env paths relative to repo root instead of
+# depending on process CWD.
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+_ENV_CANDIDATES = (_REPO_ROOT / "src" / ".env", _REPO_ROOT / ".env")
+_load_dotenv_result = False
+for _env_path in _ENV_CANDIDATES:
+    if _env_path.is_file():
+        _load_dotenv_result = bool(load_dotenv(dotenv_path=_env_path, verbose=False)) or _load_dotenv_result
 _RAW_ENV_KEYS = _RAW_ENV_KEYS | frozenset(os.environ.keys())
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -158,19 +167,40 @@ class Settings(BaseSettings):
                 "Specify explicit origins for production."
             )
 
-        # P1-7: localhost origins in production/staging are almost always a
-        # misconfiguration (leftover dev defaults). Promote the prior
-        # warning to a hard fail so operators can't ship dev origins to prod
-        # by accident. Mirrors the wildcard-`*` behavior at lines 127-132.
+        # P1-7 / P1-D (40.4): Parse CORS origins structurally via urlparse +
+        # ipaddress so "null", LOCALHOST, 127.0.0.2, [::ffff:127.0.0.1], and
+        # 0.0.0.0 are rejected in production/staging without false-positiving on
+        # valid hosts containing "localhost" or public IPv6 literals.
         if env in ("production", "staging"):
-            localhost_markers = ("localhost", "127.0.0.1", "0.0.0.0", "::1")
-            localhost_origins = [
-                origin for origin in self.cors.CORS_ORIGINS if any(marker in origin for marker in localhost_markers)
-            ]
-            if localhost_origins:
+            disallowed_origins: list[str] = []
+            for origin in self.cors.CORS_ORIGINS:
+                stripped = origin.strip()
+                if stripped.lower() == "null":
+                    disallowed_origins.append(origin)
+                    continue
+                parsed = urlparse(stripped if "://" in stripped else f"http://{stripped}")
+                hostname = (parsed.hostname or "").strip().lower()
+                if not hostname:
+                    disallowed_origins.append(origin)
+                    continue
+                if hostname == "localhost" or hostname.endswith(".localhost"):
+                    disallowed_origins.append(origin)
+                    continue
+                try:
+                    ip = ipaddress.ip_address(hostname)
+                except ValueError:
+                    continue
+                ipv4_mapped = getattr(ip, "ipv4_mapped", None)
+                if (
+                    ip.is_loopback
+                    or ip.is_unspecified
+                    or (ipv4_mapped is not None and (ipv4_mapped.is_loopback or ipv4_mapped.is_unspecified))
+                ):
+                    disallowed_origins.append(origin)
+            if disallowed_origins:
                 raise ValueError(
-                    f"SECURITY ERROR (S-6): CORS_ORIGINS contains localhost origins in {env}: {localhost_origins}. "
-                    "Restrict CORS_ORIGINS to your real deployment origins."
+                    f"SECURITY ERROR (S-6): CORS_ORIGINS contains disallowed local/null origins in {env}: "
+                    f"{disallowed_origins}. Restrict CORS_ORIGINS to your real deployment origins."
                 )
 
         return self

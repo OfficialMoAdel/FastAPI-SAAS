@@ -36,9 +36,18 @@ IS_PRODUCTION = settings.env.ENVIRONMENT == EnvironmentOption.PRODUCTION
 # lifespan teardown so buffered records flush before process exit.
 _log_listener: QueueListener | None = None
 
+# P1-D (34.3): Bounded queue prevents OOM during disk stalls or log storms.
+LOG_QUEUE_MAXSIZE: int = 10_000
+_dropped_log_records: int = 0
+
+
+def get_dropped_log_records() -> int:
+    """Return total log records dropped due to bounded queue overflow."""
+    return _dropped_log_records
+
 
 class _PassThroughQueueHandler(QueueHandler):
-    """QueueHandler that preserves structlog event dicts.
+    """QueueHandler that preserves structlog event dicts and drops on overflow.
 
     CPython's QueueHandler.prepare() formats the record with the queue
     handler's own (stdlib) formatter and writes the resulting string back
@@ -68,6 +77,14 @@ class _PassThroughQueueHandler(QueueHandler):
         record.exc_info = None
         record.stack_info = None
         return record
+
+    def enqueue(self, record: logging.LogRecord) -> None:
+        """Non-blocking enqueue; drops and counts on overflow instead of OOM/blocking."""
+        global _dropped_log_records
+        try:
+            self.queue.put_nowait(record)
+        except queue.Full:
+            _dropped_log_records += 1
 
 
 def get_log_level() -> int:
@@ -177,36 +194,53 @@ def setup_logging() -> None:
         ],
     )
 
-    # Console handler
+    # Console handler (stdout is the default in production/container deployments)
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setFormatter(formatter)
     console_handler.setLevel(log_level)
 
-    # File handler with rotation
-    file_handler = RotatingFileHandler(
-        LOG_FILE_PATH,
-        maxBytes=10 * 1024 * 1024,  # 10MB
-        backupCount=5,
-    )
-    file_handler.setFormatter(formatter)
-    file_handler.setLevel(log_level)
+    listener_handlers: list[logging.Handler] = [console_handler]
+
+    # P1-D (34.3): Default to stdout-only in production/staging so multi-worker
+    # Uvicorn processes never corrupt a shared RotatingFileHandler. When file
+    # logging is explicitly enabled (or in local dev), use a per-PID log file.
+    is_prod_or_staging = settings.env.ENVIRONMENT in (EnvironmentOption.PRODUCTION, EnvironmentOption.STAGING)
+    file_enabled = settings.app.LOG_FILE_ENABLED
+    if file_enabled is None:
+        file_enabled = not is_prod_or_staging
+    if file_enabled:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        pid_log_path = os.path.join(LOG_DIR, f"app.{os.getpid()}.log")
+        file_handler = RotatingFileHandler(
+            pid_log_path,
+            maxBytes=10 * 1024 * 1024,  # 10MB
+            backupCount=5,
+        )
+        file_handler.setFormatter(formatter)
+        file_handler.setLevel(log_level)
+        listener_handlers.append(file_handler)
 
     # Configure root logger
-    # K1: request threads only enqueue records; the console + rotating-file
-    # handlers run on a dedicated QueueListener thread, so disk/console I/O
-    # never blocks the event loop or request handlers.
+    # K1: request threads only enqueue records; the listener handlers run on a
+    # dedicated QueueListener thread, so disk/console I/O never blocks requests.
     global _log_listener
     if _log_listener is not None:
+        old_handlers = list(_log_listener.handlers)
         _log_listener.stop()
         _log_listener = None
-    log_queue: queue.Queue[logging.LogRecord] = queue.Queue(-1)
+        for handler in old_handlers:
+            handler.close()
+
+    log_queue: queue.Queue[logging.LogRecord] = queue.Queue(maxsize=LOG_QUEUE_MAXSIZE)
     queue_handler = _PassThroughQueueHandler(log_queue)
     queue_handler.setLevel(log_level)
     root_logger = logging.getLogger()
     root_logger.setLevel(log_level)
-    root_logger.handlers.clear()
+    for old_handler in list(root_logger.handlers):
+        root_logger.removeHandler(old_handler)
+        old_handler.close()
     root_logger.addHandler(queue_handler)
-    _log_listener = QueueListener(log_queue, console_handler, file_handler)
+    _log_listener = QueueListener(log_queue, *listener_handlers)
     _log_listener.start()
 
     # Reduce noise from third-party libraries
@@ -216,15 +250,18 @@ def setup_logging() -> None:
 
 
 def shutdown_logging() -> None:
-    """Stop the background log listener, flushing buffered records.
+    """Stop the background log listener, flushing buffered records and closing handlers.
 
     Called from the lifespan teardown. Safe to call when logging was never
     set up or was already shut down.
     """
     global _log_listener
     if _log_listener is not None:
+        old_handlers = list(_log_listener.handlers)
         _log_listener.stop()
         _log_listener = None
+        for handler in old_handlers:
+            handler.close()
 
 
 def get_logger(name: str | None = None) -> structlog.typing.FilteringBoundLogger:

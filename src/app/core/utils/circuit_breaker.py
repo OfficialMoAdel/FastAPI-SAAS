@@ -50,6 +50,7 @@ class CircuitBreaker:
     # (DeprecationWarning / RuntimeError on Python >= 3.10). Created lazily so
     # it always binds to the running loop.
     _lock: asyncio.Lock | None = field(default=None, init=False)
+    _lock_loop: asyncio.AbstractEventLoop | None = field(default=None, init=False)
     # Without this, concurrent callers all probe at once and the breaker stops
     # protecting the recovering service.
     _probe_in_progress: bool = field(default=False, init=False)
@@ -69,9 +70,14 @@ class CircuitBreaker:
     _probe_token: int = field(default=0, init=False)
 
     def _get_lock(self) -> asyncio.Lock:
-        """Return the internal asyncio.Lock, creating it lazily on first access."""
-        if self._lock is None:
+        """Return the internal asyncio.Lock bound to the current running event loop."""
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if self._lock is None or (running_loop is not None and self._lock_loop is not running_loop):
             self._lock = asyncio.Lock()
+            self._lock_loop = running_loop
         return self._lock
 
     @property
@@ -142,7 +148,7 @@ class CircuitBreaker:
                         breaker=self.name,
                         success_threshold=self.success_threshold,
                     )
-                    record_circuit_breaker_transition("closed")
+                    record_circuit_breaker_transition("closed", breaker=self.name)
             elif previous_state == CircuitState.CLOSED and self._failure_count:
                 # A success in CLOSED proves the dependency healthy; reset
                 # here or failures accumulate for the breaker's lifetime.
@@ -183,7 +189,7 @@ class CircuitBreaker:
                     breaker=self.name,
                     error=str(error),
                 )
-                record_circuit_breaker_transition("open")
+                record_circuit_breaker_transition("open", breaker=self.name)
             elif previous_state == CircuitState.OPEN:
                 # Straggler admitted before OPEN. Touching the timestamp
                 # here would extend OPEN per in-flight call and starve the
@@ -199,7 +205,7 @@ class CircuitBreaker:
                         failure_threshold=self.failure_threshold,
                         error=str(error),
                     )
-                    record_circuit_breaker_transition("open")
+                    record_circuit_breaker_transition("open", breaker=self.name)
 
     def _open(self) -> None:
         """Open the circuit (start rejecting requests)."""
@@ -226,9 +232,18 @@ class CircuitBreaker:
         # after the reset (the ABA case). Clearing `_probe_in_progress` above is
         # what invalidates the outstanding lease.
 
+    async def reset_async(self) -> None:
+        """Reset circuit to closed state under the breaker's own lock (P1-C 36.3)."""
+        async with self._get_lock():
+            self.reset()
+
     def reset_lock(self) -> None:
         """Fresh lock for a new event loop (test isolation)."""
         self._lock = asyncio.Lock()
+        try:
+            self._lock_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._lock_loop = None
 
     def try_acquire_probe(self) -> int | None:
         """Try to acquire the HALF_OPEN probe slot (non-blocking; caller holds the lock).

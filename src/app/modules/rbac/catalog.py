@@ -107,22 +107,33 @@ async def reconcile_permission_catalog(
     created: tuple[str, ...] = ()
 
     if missing and not dry_run:
-        # Dialect-agnostic insert: the test suite runs on sqlite+aiosqlite while
-        # production runs on Postgres, so a Postgres-only ON CONFLICT upsert
-        # would make this untestable. Rows are added one at a time and an
-        # IntegrityError (a concurrent writer won the unique slug index) is
-        # downgraded to a rollback-and-continue, so repeated or parallel
-        # startups converge instead of raising.
+        # P1-A (26.3): Insert each missing permission inside an independent
+        # SAVEPOINT (dialect-agnostic for SQLite and PostgreSQL) so a concurrent
+        # startup race on one slug never rolls back the rest of the batch and
+        # ``created`` accurately reports only the rows this call inserted.
+        missing_set = set(missing)
+        inserted: list[str] = []
+        conflicts = 0
         for permission in Permission:
-            if permission.value not in set(missing):
+            if permission.value not in missing_set:
                 continue
-            db.add(permission_model(slug=permission.value, description=_description(permission)))
-        try:
+            try:
+                async with db.begin_nested():
+                    db.add(permission_model(slug=permission.value, description=_description(permission)))
+                    await db.flush()
+                inserted.append(permission.value)
+            except IntegrityError:
+                conflicts += 1
+        if inserted:
             await db.commit()
-        except IntegrityError:
-            await db.rollback()
-            logger.warning("permission_catalog_reconcile_conflict", missing=len(missing))
-        created = missing
+        if conflicts:
+            logger.warning(
+                "permission_catalog_reconcile_conflict",
+                missing=len(missing),
+                inserted=len(inserted),
+                conflicts=conflicts,
+            )
+        created = tuple(sorted(inserted))
         logger.info(
             "permission_catalog_reconciled",
             created=len(created),

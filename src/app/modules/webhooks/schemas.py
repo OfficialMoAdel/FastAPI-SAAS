@@ -1,12 +1,17 @@
 """Pydantic schemas for webhooks."""
 
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field, HttpUrl, field_validator
+from pydantic import BaseModel, Field, HttpUrl, UrlConstraints, field_validator
 
+from src.app.core.json_utils import json_dumps
 from src.app.modules._base import BaseCreate, BaseList, BaseReadUUID, BaseUpdate
+
+# P1-E (39.2): Match DB String(2048) column bound (default HttpUrl allows 2083 chars).
+WebhookHttpUrl = Annotated[HttpUrl, UrlConstraints(max_length=2048)]
+MAX_WEBHOOK_TEST_PAYLOAD_BYTES = 65_536
 
 # =============================================================================
 # Webhook Endpoint Schemas
@@ -16,8 +21,10 @@ from src.app.modules._base import BaseCreate, BaseList, BaseReadUUID, BaseUpdate
 class WebhookEndpointBase(BaseModel):
     """Base webhook endpoint schema."""
 
-    url: HttpUrl = Field(..., description="Webhook URL to POST events to (HTTPS required)")
-    event_type: str = Field(..., description="Event type to subscribe to (e.g., 'user.created')")
+    url: WebhookHttpUrl = Field(..., description="Webhook URL to POST events to (HTTPS required)")
+    event_type: str = Field(
+        ..., min_length=1, max_length=100, description="Event type to subscribe to (e.g., 'user.created')"
+    )
     is_active: bool = Field(True, description="Whether webhook is active")
 
     @field_validator("url")
@@ -32,21 +39,26 @@ class WebhookEndpointBase(BaseModel):
 class WebhookEndpointCreate(WebhookEndpointBase, BaseCreate):
     """Schema for creating webhook endpoint."""
 
-    tenant_id: UUID | None = Field(None, description="Tenant ID (populated from request context if not provided)")
     secret: str | None = Field(
-        None, description="Optional custom secret for signature (auto-generated if not provided)"
+        None,
+        max_length=255,
+        description="Optional custom secret for signature (auto-generated if not provided)",
     )
-    signing_secret: str | None = Field(None, description="Per-endpoint signing secret (auto-generated if not provided)")
+    signing_secret: str | None = Field(
+        None,
+        max_length=255,
+        description="Per-endpoint signing secret (auto-generated if not provided)",
+    )
 
 
 class WebhookEndpointUpdate(BaseUpdate):
     """Schema for updating webhook endpoint."""
 
-    url: HttpUrl | None = None
-    event_type: str | None = None
+    url: WebhookHttpUrl | None = None
+    event_type: str | None = Field(None, min_length=1, max_length=100)
     is_active: bool | None = None
-    secret: str | None = Field(None, description="New secret (regenerates signature)")
-    signing_secret: str | None = Field(None, description="New signing secret")
+    secret: str | None = Field(None, max_length=255, description="New secret (regenerates signature)")
+    signing_secret: str | None = Field(None, max_length=255, description="New signing secret")
 
     @field_validator("url")
     @classmethod
@@ -158,8 +170,16 @@ class WebhookDeliveryFilter(BaseModel):
 class WebhookTestRequest(BaseModel):
     """Schema for testing webhook endpoint."""
 
-    event_type: str = Field(..., description="Event type to simulate")
-    payload: dict[str, Any] = Field(default_factory=dict, description="Test payload")
+    event_type: str = Field(..., min_length=1, max_length=100, description="Event type to simulate")
+    payload: dict[str, Any] = Field(default_factory=dict, description="Test payload (max 64 KiB serialized)")
+
+    @field_validator("payload")
+    @classmethod
+    def validate_payload_size(cls, v: dict[str, Any]) -> dict[str, Any]:
+        encoded = json_dumps(v)
+        if len(encoded) > MAX_WEBHOOK_TEST_PAYLOAD_BYTES:
+            raise ValueError(f"Webhook test payload exceeds maximum size of {MAX_WEBHOOK_TEST_PAYLOAD_BYTES} bytes")
+        return v
 
 
 # =============================================================================

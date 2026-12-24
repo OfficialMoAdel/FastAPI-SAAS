@@ -141,13 +141,17 @@ def decode_keyset_cursor(cursor: str) -> tuple[datetime, int | str]:
     """
     try:
         raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
-        created_at_str, _, id_str = raw.rpartition("|")
+        created_at_str, sep, id_str = raw.rpartition("|")
+        if sep != "|" or not id_str:
+            raise ValueError("Missing delimiter or empty id in keyset cursor")
         created_at = datetime.fromisoformat(created_at_str)
+        if created_at.tzinfo is None:
+            raise ValueError("Keyset cursor timestamp must be timezone-aware")
+        # P1-C (30.3): Require ASCII digits so non-ASCII Unicode digits like "²"
+        # never crash int() outside the try block.
+        row_id: int | str = int(id_str) if (id_str.isascii() and id_str.isdigit()) else id_str
     except (ValueError, UnicodeDecodeError, binascii.Error) as e:
         raise ValueError(f"Malformed keyset cursor: {cursor[:32]!r}") from e
-    # Numeric ids (the integer PKs most sites use) round-trip as ints so
-    # SQLAlchemy binds them against Integer columns directly.
-    row_id: int | str = int(id_str) if id_str.isdigit() else id_str
     return created_at, row_id
 
 

@@ -40,6 +40,10 @@ class Tenant(Base):
     """
 
     __tablename__ = "tenants"
+    __table_args__ = (
+        # P1-E (37.3): Enforce case-insensitive slug uniqueness at the DB level.
+        Index("uq_tenants_lower_slug", text("lower(slug)"), unique=True),
+    )
 
     id: Mapped[uuid_pkg.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -163,6 +167,14 @@ class TenantMembership(Base, kw_only=True):
         CheckConstraint("status IN ('active', 'suspended', 'revoked')", name="ck_tenant_memberships_status_valid"),
         Index("idx_tenant_memberships_user_status", "user_id", "status"),
         Index("idx_tenant_memberships_tenant_status", "tenant_id", "status"),
+        # P1-E (37.3): Guarantee at most one default workspace per user.
+        Index(
+            "uq_tenant_memberships_user_default",
+            "user_id",
+            unique=True,
+            postgresql_where=text("is_default = true"),
+            sqlite_where=text("is_default = 1"),
+        ),
     )
 
     id: Mapped[uuid_pkg.UUID] = mapped_column(

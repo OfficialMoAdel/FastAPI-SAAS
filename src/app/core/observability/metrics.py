@@ -6,6 +6,7 @@ depth), and cumulative histograms in ``core/observability/metrics.py``.
 
 from __future__ import annotations
 
+import threading
 from bisect import bisect_left
 from dataclasses import dataclass
 from typing import Any
@@ -32,10 +33,20 @@ class HistogramBuckets:
     )
 
 
+def _format_prom_labels(labels: tuple[tuple[str, str], ...]) -> str:
+    """Format Prometheus label pairs with RFC-compliant escaping."""
+    parts: list[str] = []
+    for k, v in labels:
+        escaped = v.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+        parts.append(f'{k}="{escaped}"')
+    return "{" + ",".join(parts) + "}"
+
+
 class ApplicationMetrics:
-    """In-memory Prometheus-format metrics registry for core platform telemetry."""
+    """Thread-safe in-memory Prometheus-format metrics registry for core platform telemetry."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._counters: dict[str, float] = {
             "r1_event_idempotency_checks_total": 0,
             "r1_event_idempotency_duplicates_total": 0,
@@ -94,92 +105,163 @@ class ApplicationMetrics:
             },
         }
 
+        # P1-D (40.3): Per-label series for multi-instance metrics (circuit breakers,
+        # security fail-open operations) so distinct instances never overwrite each other.
+        self._labeled_counters: dict[str, dict[tuple[tuple[str, str], ...], float]] = {
+            "r1_circuit_breaker_opens_total": {},
+            "r1_circuit_breaker_closes_total": {},
+            "r1_security_fail_open_total": {},
+        }
+        self._labeled_gauges: dict[str, dict[tuple[tuple[str, str], ...], float]] = {
+            "r1_circuit_breaker_state": {},
+        }
+
     def inc_counter(self, name: str, value: float = 1.0) -> None:
-        if name in self._counters:
-            self._counters[name] += value
-        else:
-            logger.warning("unknown_counter", name=name)
+        with self._lock:
+            if name in self._counters:
+                self._counters[name] += value
+            else:
+                logger.warning("unknown_counter", name=name)
+
+    def inc_labeled_counter(self, name: str, labels: dict[str, str], value: float = 1.0) -> None:
+        key = tuple(sorted((str(k), str(v)) for k, v in labels.items()))
+        with self._lock:
+            if name in self._counters:
+                self._counters[name] += value
+            series = self._labeled_counters.get(name)
+            if series is not None:
+                series[key] = series.get(key, 0.0) + value
+            elif name not in self._counters:
+                logger.warning("unknown_counter", name=name)
 
     def get_counter(self, name: str) -> float:
-        return self._counters.get(name, 0.0)
+        with self._lock:
+            return self._counters.get(name, 0.0)
+
+    def get_labeled_counter(self, name: str, labels: dict[str, str]) -> float:
+        key = tuple(sorted((str(k), str(v)) for k, v in labels.items()))
+        with self._lock:
+            return self._labeled_counters.get(name, {}).get(key, 0.0)
 
     def set_gauge(self, name: str, value: float) -> None:
-        if name in self._gauges:
-            self._gauges[name] = value
-        else:
-            logger.warning("unknown_gauge", name=name)
+        with self._lock:
+            if name in self._gauges:
+                self._gauges[name] = value
+            else:
+                logger.warning("unknown_gauge", name=name)
+
+    def set_labeled_gauge(self, name: str, labels: dict[str, str], value: float) -> None:
+        key = tuple(sorted((str(k), str(v)) for k, v in labels.items()))
+        with self._lock:
+            series = self._labeled_gauges.get(name)
+            if series is not None:
+                series[key] = value
+                if name in self._gauges:
+                    # Preserve aggregate gauge as the worst-case state across breakers
+                    # so one closing breaker never masks an open breaker.
+                    self._gauges[name] = max(series.values()) if series else value
+            elif name in self._gauges:
+                self._gauges[name] = value
+            else:
+                logger.warning("unknown_gauge", name=name)
 
     def get_gauge(self, name: str) -> float:
-        return self._gauges.get(name, 0.0)
+        with self._lock:
+            return self._gauges.get(name, 0.0)
+
+    def get_labeled_gauge(self, name: str, labels: dict[str, str]) -> float:
+        key = tuple(sorted((str(k), str(v)) for k, v in labels.items()))
+        with self._lock:
+            return self._labeled_gauges.get(name, {}).get(key, 0.0)
 
     def observe_histogram(self, name: str, value: float) -> None:
         """Record an observation in a cumulative Prometheus histogram (O(log B) bisect)."""
-        hist = self._histograms.get(name)
-        if hist is None:
-            logger.warning("unknown_histogram", name=name)
-            return
+        with self._lock:
+            hist = self._histograms.get(name)
+            if hist is None:
+                logger.warning("unknown_histogram", name=name)
+                return
 
-        boundaries: tuple[float, ...] = hist["boundaries"]
-        if value != value:  # NaN — no bucket fires
-            match_count = 0
-        else:
-            match_count = len(boundaries) - bisect_left(boundaries, value)
+            boundaries: tuple[float, ...] = hist["boundaries"]
+            if value != value:  # NaN — no bucket fires
+                match_count = 0
+            else:
+                match_count = len(boundaries) - bisect_left(boundaries, value)
 
-        hist["sum"] += value
-        hist["count"] += 1
-        buckets = hist["buckets"]
-        for boundary in boundaries[len(boundaries) - match_count :]:
-            buckets[boundary] += 1
+            hist["sum"] += value
+            hist["count"] += 1
+            buckets = hist["buckets"]
+            for boundary in boundaries[len(boundaries) - match_count :]:
+                buckets[boundary] += 1
 
     def get_histogram(self, name: str) -> dict[str, Any]:
-        return self._histograms.get(name, {})
+        with self._lock:
+            hist = self._histograms.get(name)
+            return dict(hist) if hist is not None else {}
 
     def export_prometheus(self) -> str:
-        """Export all counters, gauges, and histograms in Prometheus text exposition format."""
+        """Export all counters, gauges, and histograms in Prometheus text exposition 0.0.4 format."""
         lines: list[str] = []
 
-        for name, value in self._counters.items():
-            lines.append(f"# TYPE {name} counter")
-            lines.append(f"{name} {value}")
+        with self._lock:
+            for name, value in self._counters.items():
+                lines.append(f"# TYPE {name} counter")
+                labeled = self._labeled_counters.get(name)
+                if labeled:
+                    for labels, lval in sorted(labeled.items()):
+                        lines.append(f"{name}{_format_prom_labels(labels)} {lval}")
+                else:
+                    lines.append(f"{name} {value}")
 
-        for name, value in self._gauges.items():
-            lines.append(f"# TYPE {name} gauge")
-            lines.append(f"{name} {value}")
+            for name, value in self._gauges.items():
+                lines.append(f"# TYPE {name} gauge")
+                labeled = self._labeled_gauges.get(name)
+                if labeled:
+                    for labels, lval in sorted(labeled.items()):
+                        lines.append(f"{name}{_format_prom_labels(labels)} {lval}")
+                else:
+                    lines.append(f"{name} {value}")
 
-        for name, data in self._histograms.items():
-            lines.append(f"# TYPE {name} histogram")
-            for boundary, count in sorted(data["buckets"].items()):
-                lines.append(f'{name}_bucket{{le="{boundary}"}} {count}')
-            lines.append(f'{name}_bucket{{le="+Inf"}} {data["count"]}')
-            lines.append(f"{name}_sum {data['sum']}")
-            lines.append(f"{name}_count {data['count']}")
+            for name, data in self._histograms.items():
+                lines.append(f"# TYPE {name} histogram")
+                for boundary, count in sorted(data["buckets"].items()):
+                    lines.append(f'{name}_bucket{{le="{boundary}"}} {count}')
+                lines.append(f'{name}_bucket{{le="+Inf"}} {data["count"]}')
+                lines.append(f"{name}_sum {data['sum']}")
+                lines.append(f"{name}_count {data['count']}")
 
-        return "\n".join(lines)
+        return "\n".join(lines) + "\n"
 
     def get_all_metrics(self) -> dict[str, Any]:
-        return {
-            "counters": dict(self._counters),
-            "gauges": dict(self._gauges),
-            "histograms": {
-                name: {
-                    "sum": data["sum"],
-                    "count": data["count"],
-                    "mean": data["sum"] / data["count"] if data["count"] > 0 else 0,
-                }
-                for name, data in self._histograms.items()
-            },
-        }
+        with self._lock:
+            return {
+                "counters": dict(self._counters),
+                "gauges": dict(self._gauges),
+                "histograms": {
+                    name: {
+                        "sum": data["sum"],
+                        "count": data["count"],
+                        "mean": data["sum"] / data["count"] if data["count"] > 0 else 0,
+                    }
+                    for name, data in self._histograms.items()
+                },
+            }
 
     def reset(self) -> None:
-        for name in self._counters:
-            self._counters[name] = 0
-        for name in self._gauges:
-            self._gauges[name] = 0
-        for name in self._histograms:
-            self._histograms[name]["sum"] = 0
-            self._histograms[name]["count"] = 0
-            for boundary in self._histograms[name]["buckets"]:
-                self._histograms[name]["buckets"][boundary] = 0
+        with self._lock:
+            for name in self._counters:
+                self._counters[name] = 0
+            for name in self._gauges:
+                self._gauges[name] = 0
+            for series in self._labeled_counters.values():
+                series.clear()
+            for series in self._labeled_gauges.values():
+                series.clear()
+            for name in self._histograms:
+                self._histograms[name]["sum"] = 0
+                self._histograms[name]["count"] = 0
+                for boundary in self._histograms[name]["buckets"]:
+                    self._histograms[name]["buckets"][boundary] = 0
 
 
 # Backward-compatible class alias
@@ -249,19 +331,19 @@ def record_passkey_query(latency_seconds: float) -> None:
     metrics.observe_histogram("r1_passkey_query_latency_seconds", latency_seconds)
 
 
-def update_circuit_breaker_state(state: str) -> None:
+def update_circuit_breaker_state(state: str, breaker: str = "default") -> None:
     state_map = {"closed": 0, "open": 1, "half_open": 2}
     value = state_map.get(state.lower(), 0)
-    get_metrics().set_gauge("r1_circuit_breaker_state", float(value))
+    get_metrics().set_labeled_gauge("r1_circuit_breaker_state", {"breaker": breaker}, float(value))
 
 
-def record_circuit_breaker_transition(to_state: str) -> None:
+def record_circuit_breaker_transition(to_state: str, breaker: str = "default") -> None:
     metrics = get_metrics()
     if to_state == "open":
-        metrics.inc_counter("r1_circuit_breaker_opens_total")
+        metrics.inc_labeled_counter("r1_circuit_breaker_opens_total", {"breaker": breaker})
     elif to_state == "closed":
-        metrics.inc_counter("r1_circuit_breaker_closes_total")
-    update_circuit_breaker_state(to_state)
+        metrics.inc_labeled_counter("r1_circuit_breaker_closes_total", {"breaker": breaker})
+    update_circuit_breaker_state(to_state, breaker=breaker)
 
 
 def record_tenant_l1_publish_failed() -> None:
@@ -269,7 +351,7 @@ def record_tenant_l1_publish_failed() -> None:
 
 
 def record_fail_open(operation: str) -> None:
-    get_metrics().inc_counter("r1_security_fail_open_total")
+    get_metrics().inc_labeled_counter("r1_security_fail_open_total", {"operation": operation or "unknown"})
 
 
 def update_db_pool_gauges(

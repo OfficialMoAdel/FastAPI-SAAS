@@ -126,16 +126,22 @@ def upgrade() -> None:
     op.execute("CREATE SCHEMA IF NOT EXISTS auth")
 
     # 2. Create function to get current tenant ID from session context
+    # P1-E (37.4): Pin search_path on SECURITY DEFINER functions.
     op.execute(
         """
         CREATE OR REPLACE FUNCTION auth.current_tenant_id()
-        RETURNS UUID AS $$
+        RETURNS UUID
+        LANGUAGE plpgsql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, auth
+        AS $$
         BEGIN
             RETURN NULLIF(current_setting('app.current_tenant_id', true), '')::UUID;
         EXCEPTION WHEN OTHERS THEN
             RETURN NULL;
         END;
-        $$ LANGUAGE plpgsql STABLE SECURITY DEFINER;
+        $$;
         """
     )
 
@@ -143,13 +149,18 @@ def upgrade() -> None:
     op.execute(
         """
         CREATE OR REPLACE FUNCTION auth.bypass_rls()
-        RETURNS BOOLEAN AS $$
+        RETURNS BOOLEAN
+        LANGUAGE plpgsql
+        STABLE
+        SECURITY DEFINER
+        SET search_path = pg_catalog, auth
+        AS $$
         BEGIN
             RETURN current_setting('app.bypass_rls', true) = 'true';
         EXCEPTION WHEN OTHERS THEN
             RETURN false;
         END;
-        $$ LANGUAGE plpgsql STABLE SECURITY DEFINER;
+        $$;
         """
     )
 

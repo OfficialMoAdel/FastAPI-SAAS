@@ -904,6 +904,14 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         if not old_key.is_active:
             raise ForbiddenError("Cannot rotate a revoked key")
 
+        now = datetime.now(UTC)
+        if old_key.expires_at is not None and isinstance(old_key.expires_at, datetime):
+            old_expires_at = old_key.expires_at
+            if old_expires_at.tzinfo is None:
+                old_expires_at = old_expires_at.replace(tzinfo=UTC)
+            if old_expires_at <= now:
+                raise ForbiddenError("Cannot rotate an expired key")
+
         api_key = old_key
         api_key_name = api_key.name
         api_key_scopes = api_key.scopes
@@ -917,9 +925,13 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         #   - New key: valid immediately (valid_from=None)
         #   - Old key: expires_at = min(now + grace_period, original_expires_at)  (auto-expires after grace window)
         capped_grace_days = min(max(0, grace_period_days), MAX_GRACE_PERIOD_DAYS)
-        grace_expires_at = datetime.now(UTC) + timedelta(days=capped_grace_days)
-        if api_key_expires_at and isinstance(api_key_expires_at, datetime) and api_key_expires_at < grace_expires_at:
-            grace_expires_at = api_key_expires_at
+        grace_expires_at = now + timedelta(days=capped_grace_days)
+        if api_key_expires_at and isinstance(api_key_expires_at, datetime):
+            comparable_expires_at = (
+                api_key_expires_at.replace(tzinfo=UTC) if api_key_expires_at.tzinfo is None else api_key_expires_at
+            )
+            if comparable_expires_at < grace_expires_at:
+                grace_expires_at = api_key_expires_at
 
         # Generate the new key
         full_key, prefix, hashed_key = self._generate_key()
@@ -927,9 +939,12 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         # Create new key record — valid immediately (no valid_from restriction)
         import re
 
-        # Prevent unbounded name growth on repeated rotations (K-R1-02)
+        # P1-A (32.2): Strip any prior rotation suffix and append a short UTC date
+        # + random hex suffix so repeated rotations never collide on
+        # ``uq_api_key_name_tenant`` while staying within the 100-char column cap.
         base_name = re.sub(r" \(Rotated.*\)$", "", api_key_name)
-        new_name = f"{base_name[:80]} (Rotated)"
+        rotation_suffix = f"{now.strftime('%Y%m%d')}-{secrets.token_hex(3)}"
+        new_name = f"{base_name[:72]} (Rotated {rotation_suffix})"
 
         # K-R1-02: the rotated name is derived deterministically from the
         # base name, so rotating a key that was itself produced by a

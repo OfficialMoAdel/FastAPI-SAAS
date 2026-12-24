@@ -22,9 +22,11 @@ context, delegates, and shapes the response. The core singletons
 service, not from here.
 """
 
+import ipaddress
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, status
+from pydantic import IPvAnyAddress
 from structlog import get_logger
 
 from src.app.api.deps import get_current_superuser
@@ -43,6 +45,7 @@ from src.app.modules.security.schemas import (
     ViolationStats,
 )
 from src.app.modules.security.service import SecurityService, get_security_service
+from src.app.shared.exceptions import ServiceUnavailableError, ValidationError
 
 router = APIRouter(prefix="/security", tags=["security"])
 
@@ -82,15 +85,15 @@ async def add_ip_to_whitelist(
         expires_at=request.expires_at,
         added_by=current_user.id,
     )
+    if not success:
+        raise ServiceUnavailableError(f"Failed to add IP {request.ip_address} to whitelist")
 
     return IPListUpdateResponse(
-        success=success,
+        success=True,
         ip_address=request.ip_address,
         list_type="whitelist",
         action="added",
-        message=f"IP {request.ip_address} added to whitelist"
-        if success
-        else f"Failed to add IP {request.ip_address} to whitelist",
+        message=f"IP {request.ip_address} added to whitelist",
     )
 
 
@@ -100,8 +103,8 @@ async def add_ip_to_whitelist(
     dependencies=[Depends(get_current_superuser)],
 )
 async def remove_ip_from_whitelist(
-    ip_address: str,
-    current_user: Annotated[AuthenticatedUser, Depends(get_current_superuser)],  # noqa: ARG001
+    ip_address: IPvAnyAddress,
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_superuser)],
     service: SecurityServiceDep,
 ) -> IPListUpdateResponse:
     """Remove an IP address from the whitelist.
@@ -110,14 +113,21 @@ async def remove_ip_from_whitelist(
 
     - **ip_address**: IPv4 or IPv6 address to remove
     """
-    success = await service.remove_from_whitelist(ip_address)
+    try:
+        normalized_ip = str(ipaddress.ip_address(str(ip_address)))
+    except ValueError as exc:
+        raise ValidationError(f"Invalid IP address format: {ip_address}") from exc
+
+    success = await service.remove_from_whitelist(normalized_ip, actor_id=current_user.id)
 
     return IPListUpdateResponse(
         success=success,
-        ip_address=ip_address,
+        ip_address=normalized_ip,
         list_type="whitelist",
         action="removed",
-        message=f"IP {ip_address} removed from whitelist" if success else f"IP {ip_address} was not in whitelist",
+        message=f"IP {normalized_ip} removed from whitelist"
+        if success
+        else f"IP {normalized_ip} was not in whitelist",
     )
 
 
@@ -147,15 +157,15 @@ async def add_ip_to_blacklist(
         expires_at=request.expires_at,
         added_by=current_user.id,
     )
+    if not success:
+        raise ServiceUnavailableError(f"Failed to add IP {request.ip_address} to blacklist")
 
     return IPListUpdateResponse(
-        success=success,
+        success=True,
         ip_address=request.ip_address,
         list_type="blacklist",
         action="added",
-        message=f"IP {request.ip_address} added to blacklist"
-        if success
-        else f"Failed to add IP {request.ip_address} to blacklist",
+        message=f"IP {request.ip_address} added to blacklist",
     )
 
 
@@ -165,8 +175,8 @@ async def add_ip_to_blacklist(
     dependencies=[Depends(get_current_superuser)],
 )
 async def remove_ip_from_blacklist(
-    ip_address: str,
-    current_user: Annotated[AuthenticatedUser, Depends(get_current_superuser)],  # noqa: ARG001
+    ip_address: IPvAnyAddress,
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_superuser)],
     service: SecurityServiceDep,
 ) -> IPListUpdateResponse:
     """Remove an IP address from the blacklist.
@@ -175,14 +185,21 @@ async def remove_ip_from_blacklist(
 
     - **ip_address**: IPv4 or IPv6 address to remove
     """
-    success = await service.remove_from_blacklist(ip_address)
+    try:
+        normalized_ip = str(ipaddress.ip_address(str(ip_address)))
+    except ValueError as exc:
+        raise ValidationError(f"Invalid IP address format: {ip_address}") from exc
+
+    success = await service.remove_from_blacklist(normalized_ip, actor_id=current_user.id)
 
     return IPListUpdateResponse(
         success=success,
-        ip_address=ip_address,
+        ip_address=normalized_ip,
         list_type="blacklist",
         action="removed",
-        message=f"IP {ip_address} removed from blacklist" if success else f"IP {ip_address} was not in blacklist",
+        message=f"IP {normalized_ip} removed from blacklist"
+        if success
+        else f"IP {normalized_ip} was not in blacklist",
     )
 
 
@@ -345,6 +362,7 @@ async def manually_ban_ip(
     success = await service.ban_ip(
         request.ip_address,
         reason=request.reason or f"Manual ban by admin {current_user.id}",
+        actor_id=current_user.id,
     )
 
     return BanActionResponse(
@@ -362,7 +380,7 @@ async def manually_ban_ip(
 )
 async def unban_ip_address(
     ip_address: str,
-    current_user: Annotated[AuthenticatedUser, Depends(get_current_superuser)],  # noqa: ARG001
+    current_user: Annotated[AuthenticatedUser, Depends(get_current_superuser)],
     service: SecurityServiceDep,
 ) -> BanActionResponse:
     """Remove ban from an IP address.
@@ -379,7 +397,7 @@ async def unban_ip_address(
             message=f"Invalid IP address format: {ip_address}",
         )
 
-    success = await service.unban_ip(ip_address)
+    success = await service.unban_ip(ip_address, actor_id=current_user.id)
 
     return BanActionResponse(
         success=success,

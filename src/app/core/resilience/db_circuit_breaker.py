@@ -124,5 +124,7 @@ async def db_circuit_guard() -> AsyncIterator[None]:
         # traffic until the breaker is reset or the process restarts. A
         # client disconnect or a request timeout is enough to trigger it.
         if probe_token is not None:
-            await db_circuit.clear_probe_async(probe_token)
+            # P1-C (36.3): Release probe synchronously without an await point so
+            # a second cancellation cannot wedge db_circuit in HALF_OPEN.
+            db_circuit.release_probe(probe_token)
         raise

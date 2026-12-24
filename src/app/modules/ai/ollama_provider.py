@@ -204,6 +204,8 @@ class OllamaProvider(AIProvider):
         try:
             client = self._get_client()
             async with client.stream("POST", "/api/chat", json=payload) as response:
+                if response.is_error:
+                    await response.aread()
                 response.raise_for_status()
                 async for line in response.aiter_lines():
                     if not line.strip():

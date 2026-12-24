@@ -248,6 +248,7 @@ class AuthService:
         user_id: int | None = None,
         reason: str | None = None,
         *,
+        action: str = "auth.login",
         ip_address: str | None = None,
         user_agent: str | None = None,
     ) -> None:
@@ -256,7 +257,7 @@ class AuthService:
         resolved_ua = user_agent or (request.headers.get("user-agent") if hasattr(request, "headers") else None)
         try:
             await audit(
-                action="auth.login",
+                action=action,
                 entity_type="user",
                 entity_id=user_id,
                 tenant_id=tenant_id,
@@ -389,13 +390,18 @@ class AuthService:
         )
 
         if mfa_response is not None:
-            # Return partial authentication response
+            # P1-A (25.2): Emit a distinct MFA-challenge audit action rather than
+            # auth.login(success=True) so incomplete/abandoned MFA challenges are
+            # never counted as completed logins (TokenIssuer emits auth.login once
+            # MFA verification succeeds).
             await self._publish_login_audit(
                 request,
                 username,
                 True,
                 tenant_id=user["tenant_id"],
                 user_id=user["id"],
+                reason="mfa_required",
+                action="auth.mfa_challenge_issued",
                 ip_address=ip_address,
                 user_agent=user_agent,
             )

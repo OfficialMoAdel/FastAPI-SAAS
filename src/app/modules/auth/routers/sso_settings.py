@@ -15,6 +15,7 @@ from src.app.core.pagination import (
 from src.app.modules._base.service import fetch_page_with_total
 from src.app.modules.auth.crud import crud_sso_settings
 from src.app.modules.auth.schemas import (
+    SSOProvider,
     SSOSettingsCreate,
     SSOSettingsList,
     SSOSettingsRead,
@@ -93,23 +94,18 @@ async def list_sso_settings(
     )
 
 
-@router.get("/available-providers", response_model=list[str])
+@router.get(
+    "/available-providers",
+    response_model=list[str],
+    dependencies=[Depends(get_current_superuser)],
+)
 async def list_available_providers() -> Any:
-    """Get list of available SSO providers.
+    """Get list of available SSO providers (superuser only).
 
-    Returns a static list of SSO providers that can be configured.
-    This endpoint is accessible to superusers for setting up new SSO providers.
+    P1-B (38.2): Protected with ``get_current_superuser`` and derived from
+    :class:`SSOProvider` so only actually implemented providers are advertised.
     """
-    return [
-        "google",
-        "github",
-        "apple",
-        "microsoft",
-        "facebook",
-        "gitlab",
-        "bitbucket",
-        "slack",
-    ]
+    return [provider.value for provider in SSOProvider]
 
 
 @router.get(
@@ -125,7 +121,7 @@ async def get_sso_settings(
     """Get SSO settings for a specific provider (superuser only)."""
     from src.app.modules.auth.services.sso_settings import sso_settings_service
 
-    settings = await sso_settings_service.get_decrypted_settings(ctx.db, provider)
+    settings = await sso_settings_service.get_settings_by_provider(ctx.db, provider)
     if not settings:
         raise ModelNotFoundError("SSO settings", provider, message=f"SSO settings for provider {provider} not found")
     return settings

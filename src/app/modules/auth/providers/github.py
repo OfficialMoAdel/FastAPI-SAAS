@@ -1,5 +1,7 @@
 from typing import Any
 
+import httpx
+
 from src.app.modules.auth.providers.base import BaseOAuthProvider
 
 
@@ -62,11 +64,18 @@ class GitHubProvider(BaseOAuthProvider):
             },
         )
 
+        # P1-A (25.3): Validate required provider ID before normalizing so missing
+        # IDs never collapse into literal "None" and merge unrelated SSO accounts.
+        raw_id = data.get("id")
+        if raw_id is None or not str(raw_id).strip():
+            raise ValueError("GitHub userinfo response missing required 'id' field")
+        provider_user_id = str(raw_id).strip()
+
         # Try to get user emails (requires user:email scope)
         email_verified = False
         try:
             # GitHub emails endpoint returns a list, not a dict
-            # We need to use sso_http_get directly and handle the list response
+            # We need to use the shared SSO HTTP client directly and handle the list response
             from src.app.modules.auth.http_client import get_sso_http_client
 
             client = await get_sso_http_client()
@@ -89,18 +98,22 @@ class GitHubProvider(BaseOAuthProvider):
             if primary_email:
                 data["email"] = primary_email
             data["email_verified"] = email_verified
-        except Exception:
-            # Email endpoint failed, use None
+        except httpx.HTTPStatusError as exc:
+            # P1-A (25.3): Only treat 403/404 (missing user:email scope or unavailable
+            # email resource) as non-fatal. Let 5xx, 401, 429, timeouts, and network
+            # RequestErrors propagate so callers surface 502/504 instead of 400.
+            if exc.response.status_code not in (403, 404):
+                raise
             data["email"] = None
             data["email_verified"] = False
 
         # Normalize to internal structure
         class UserInfo:
-            def __init__(self, data):
-                self.provider_user_id = str(data.get("id"))
+            def __init__(self, data: dict[str, Any], user_id: str):
+                self.provider_user_id = user_id
                 self.email = data.get("email")
                 self.email_verified = data.get("email_verified")
                 self.name = data.get("name") or data.get("login")  # Use login if name is None
                 self.picture = data.get("avatar_url")
 
-        return UserInfo(data)
+        return UserInfo(data, provider_user_id)

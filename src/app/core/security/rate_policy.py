@@ -155,6 +155,11 @@ async def consume(
     try:
         result = await gcra.check_rate_limit(key, limit, period, fail_closed=fail_closed)
         retry_after = int(math.ceil(result.retry_after)) if result.is_limited else 0
+        if getattr(result, "degraded", False):
+            from src.app.core.observability.metrics import record_fail_open
+
+            record_fail_open("rate_limit:gcra_degraded")
+            return result.is_limited, result.remaining, retry_after, True
         return result.is_limited, result.remaining, retry_after, False
     except Exception as exc:
         from src.app.core.observability.metrics import record_fail_open

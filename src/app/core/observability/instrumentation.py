@@ -91,6 +91,19 @@ def setup_opentelemetry(
             skipped=("sdk",),
         )
 
+    # P1-D (34.2): Check idempotency guard BEFORE instantiating TracerProvider
+    # or BatchSpanProcessor so repeated calls never leak background exporter threads.
+    if _active_provider is not None:
+        logger.debug("opentelemetry_already_initialized", service_name=service_name)
+        return ObservabilityReport(
+            enabled=True,
+            sdk_available=True,
+            service_name=service_name,
+            otlp_endpoint=otlp_endpoint,
+            instrumented=(),
+            skipped=(),
+        )
+
     from opentelemetry import trace
 
     sample_ratio = float(getattr(obs, "OTEL_SAMPLE_RATIO", 1.0))
@@ -113,17 +126,6 @@ def setup_opentelemetry(
             provider.add_span_processor(sdk_export.BatchSpanProcessor(exporter))
         else:
             logger.warning("otel_otlp_exporter_not_installed", endpoint=otlp_endpoint)
-
-    if _active_provider is not None:
-        logger.debug("opentelemetry_already_initialized", service_name=service_name)
-        return ObservabilityReport(
-            enabled=True,
-            sdk_available=True,
-            service_name=service_name,
-            otlp_endpoint=otlp_endpoint,
-            instrumented=(),
-            skipped=(),
-        )
 
     trace.set_tracer_provider(provider)
     _active_provider = provider

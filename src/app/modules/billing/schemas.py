@@ -360,6 +360,8 @@ class CheckoutCreate(BaseCreate):
             url = getattr(self, field_name)
             if url:
                 parsed_url = urlparse(str(url))
+                if parsed_url.scheme != parsed_frontend.scheme:
+                    raise ValueError(f"{field_name} scheme must match frontend URL scheme ({parsed_frontend.scheme})")
                 if parsed_url.netloc != parsed_frontend.netloc:
                     raise ValueError(f"{field_name} must match frontend domain")
         return self

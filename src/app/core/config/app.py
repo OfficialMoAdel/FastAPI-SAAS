@@ -24,6 +24,10 @@ class AppSettings(BaseSettings):
     # LOG_DIR defaults to the repo-root logs/ directory.
     LOG_LEVEL: str = Field(default="INFO", description="Root log level (DEBUG/INFO/WARNING/ERROR/CRITICAL)")
     LOG_DIR: str = Field(default=str(_DEFAULT_LOG_DIR), description="Directory for rotating file logs (LOG_DIR)")
+    LOG_FILE_ENABLED: bool | None = Field(
+        default=None,
+        description="Enable per-PID rotating file logs (defaults to False in production/staging, True in local)",
+    )
     # P-M9: token blacklist boot-time warmup loads every active blacklisted
     # token — O(total sessions). Cap the warmup set to the most-recent N rows;
     # tokens beyond the cap fall back to the on-demand DB check on first use.

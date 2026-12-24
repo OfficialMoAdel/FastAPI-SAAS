@@ -57,8 +57,8 @@ def orjson_dumps_default(obj: Any) -> Any:
     if isinstance(obj, datetime | date):
         return obj.isoformat()
     if isinstance(obj, BaseModel):
-        return obj.model_dump(mode="python")
-    if isinstance(obj, set):
+        return obj.model_dump(mode="json")
+    if isinstance(obj, set | frozenset):
         return list(obj)
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 

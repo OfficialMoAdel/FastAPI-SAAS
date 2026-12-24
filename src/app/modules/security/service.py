@@ -174,17 +174,47 @@ class SecurityService:
         expires_at: Any | None,
         added_by: int,
     ) -> bool:
-        """Add an IP to the whitelist. Returns whether it was added."""
-        return await ip_filter_service.add_to_whitelist(
+        """Add an IP to the whitelist and emit an audit trail on success."""
+        success = await ip_filter_service.add_to_whitelist(
             ip_address=ip_address,
             reason=reason,
             expires_at=expires_at,
             added_by=added_by,
         )
+        if success:
+            await audit(
+                action="security.ip_whitelist_added",
+                entity_type="ip_filter",
+                entity_id=ip_address,
+                tenant_id=None,
+                user_id=added_by,
+                details={
+                    "ip_address": ip_address,
+                    "reason": reason,
+                    "expires_at": (
+                        expires_at.isoformat()
+                        if expires_at is not None and hasattr(expires_at, "isoformat")
+                        else expires_at
+                    ),
+                },
+                guarantee=AuditGuarantee.BEST_EFFORT,
+            )
+        return success
 
-    async def remove_from_whitelist(self, ip_address: str) -> bool:
-        """Remove an IP from the whitelist. Returns whether it was there."""
-        return await ip_filter_service.remove_from_whitelist(ip_address)
+    async def remove_from_whitelist(self, ip_address: str, *, actor_id: int | None = None) -> bool:
+        """Remove an IP from the whitelist and emit an audit trail on success."""
+        success = await ip_filter_service.remove_from_whitelist(ip_address)
+        if success:
+            await audit(
+                action="security.ip_whitelist_removed",
+                entity_type="ip_filter",
+                entity_id=ip_address,
+                tenant_id=None,
+                user_id=actor_id,
+                details={"ip_address": ip_address},
+                guarantee=AuditGuarantee.BEST_EFFORT,
+            )
+        return success
 
     async def add_to_blacklist(
         self,
@@ -194,17 +224,47 @@ class SecurityService:
         expires_at: Any | None,
         added_by: int,
     ) -> bool:
-        """Add an IP to the blacklist. Returns whether it was added."""
-        return await ip_filter_service.add_to_blacklist(
+        """Add an IP to the blacklist and emit an audit trail on success."""
+        success = await ip_filter_service.add_to_blacklist(
             ip_address=ip_address,
             reason=reason,
             expires_at=expires_at,
             added_by=added_by,
         )
+        if success:
+            await audit(
+                action="security.ip_blacklist_added",
+                entity_type="ip_filter",
+                entity_id=ip_address,
+                tenant_id=None,
+                user_id=added_by,
+                details={
+                    "ip_address": ip_address,
+                    "reason": reason,
+                    "expires_at": (
+                        expires_at.isoformat()
+                        if expires_at is not None and hasattr(expires_at, "isoformat")
+                        else expires_at
+                    ),
+                },
+                guarantee=AuditGuarantee.BEST_EFFORT,
+            )
+        return success
 
-    async def remove_from_blacklist(self, ip_address: str) -> bool:
-        """Remove an IP from the blacklist. Returns whether it was there."""
-        return await ip_filter_service.remove_from_blacklist(ip_address)
+    async def remove_from_blacklist(self, ip_address: str, *, actor_id: int | None = None) -> bool:
+        """Remove an IP from the blacklist and emit an audit trail on success."""
+        success = await ip_filter_service.remove_from_blacklist(ip_address)
+        if success:
+            await audit(
+                action="security.ip_blacklist_removed",
+                entity_type="ip_filter",
+                entity_id=ip_address,
+                tenant_id=None,
+                user_id=actor_id,
+                details={"ip_address": ip_address},
+                guarantee=AuditGuarantee.BEST_EFFORT,
+            )
+        return success
 
     async def get_ip_lists(self) -> IPListsResponse:
         """Return both IP lists with the current filter configuration."""
@@ -350,13 +410,35 @@ class SecurityService:
         ]
         return BannedIPsResponse(banned_ips=banned, total_count=len(banned))
 
-    async def ban_ip(self, ip_address: str, *, reason: str) -> bool:
-        """Ban an IP manually. Returns whether the ban was applied."""
-        return await ban_ip(ip_address, reason=reason)
+    async def ban_ip(self, ip_address: str, *, reason: str, actor_id: int | None = None) -> bool:
+        """Ban an IP manually and emit an audit trail on success."""
+        success = await ban_ip(ip_address, reason=reason)
+        if success:
+            await audit(
+                action="security.ip_banned",
+                entity_type="auto_ban",
+                entity_id=ip_address,
+                tenant_id=None,
+                user_id=actor_id,
+                details={"ip_address": ip_address, "reason": reason},
+                guarantee=AuditGuarantee.BEST_EFFORT,
+            )
+        return success
 
-    async def unban_ip(self, ip_address: str) -> bool:
-        """Remove a ban. Returns whether the IP was actually banned."""
-        return await unban_ip(ip_address)
+    async def unban_ip(self, ip_address: str, *, actor_id: int | None = None) -> bool:
+        """Remove a ban and emit an audit trail on success."""
+        success = await unban_ip(ip_address)
+        if success:
+            await audit(
+                action="security.ip_unbanned",
+                entity_type="auto_ban",
+                entity_id=ip_address,
+                tenant_id=None,
+                user_id=actor_id,
+                details={"ip_address": ip_address},
+                guarantee=AuditGuarantee.BEST_EFFORT,
+            )
+        return success
 
     async def get_violation_statistics(self) -> ViolationStats:
         """Return aggregate violation statistics across all tracked IPs."""

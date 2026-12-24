@@ -126,7 +126,7 @@ async def list_notifications(
 )
 async def list_template_overrides(
     ctx: RequestContextDep,
-    limit: int = Query(100, ge=1, le=1000, description="Page size"),
+    limit: int = Query(100, ge=1, le=MAX_PER_PAGE, description="Page size"),
     offset: int = Query(0, ge=0, description="Page offset"),
 ) -> Any:
     """List all email template overrides for the current tenant with pagination."""

@@ -19,6 +19,7 @@ from src.app.api.deps.auth import (
 )
 from src.app.api.deps.request_context import get_request_context
 from src.app.core.config import settings
+from src.app.core.principal import get_auth_context
 
 
 def build_custom_openapi(app: FastAPI) -> dict[str, Any]:
@@ -45,7 +46,7 @@ def build_custom_openapi(app: FastAPI) -> dict[str, Any]:
                 "type": "http",
                 "scheme": "bearer",
                 "bearerFormat": "JWT",
-                "description": "Enter JWT token obtained from /api/v1/auth/login",
+                "description": "Enter JWT token obtained from /api/v1/account/login",
             },
             "ApiKeyAuth": {
                 "type": "apiKey",
@@ -57,14 +58,19 @@ def build_custom_openapi(app: FastAPI) -> dict[str, Any]:
     )
 
     # Identify (path, method) pairs that explicitly depend on authentication.
-    # HARDENED: compare against CANONICAL callables imported from their owning modules
+    # HARDENED: compare against CANONICAL callables imported from their owning modules.
+    # P1-E (39.3): Exclude get_optional_user (optional auth is not mandatory), include
+    # get_auth_context (used by tenants/rbac routes), and track superuser-only routes
+    # so they advertise bearerAuth only (API keys are explicitly rejected on superuser routes).
     protected: set[tuple[str, str]] = set()
+    superuser_only: set[tuple[str, str]] = set()
+    superuser_id = id(get_current_superuser)
     auth_callables = {
         id(fn)
         for fn in (
             get_current_user,
             get_current_superuser,
-            get_optional_user,
+            get_auth_context,
             get_user_by_api_key,
             get_request_context,
         )
@@ -83,6 +89,8 @@ def build_custom_openapi(app: FastAPI) -> dict[str, Any]:
         # false picture of what is authenticated.
         #
         # Walk the dependant graph so signature-level dependencies count too.
+        optional_auth_id = id(get_optional_user)
+
         def _iter_dependant(dependant: Any) -> Any:
             seen: set[int] = set()
             stack = [dependant]
@@ -91,6 +99,9 @@ def build_custom_openapi(app: FastAPI) -> dict[str, Any]:
                 if node is None or id(node) in seen:
                     continue
                 seen.add(id(node))
+                # Do not descend into optional-auth subtrees (they catch auth errors).
+                if id(getattr(node, "call", None)) == optional_auth_id:
+                    continue
                 yield node
                 stack.extend(getattr(node, "dependencies", None) or [])
 
@@ -103,27 +114,29 @@ def build_custom_openapi(app: FastAPI) -> dict[str, Any]:
             if call is not None:
                 dep_candidates.append(call)
 
+        route_is_protected = False
+        route_is_superuser = False
         for dep in dep_candidates:
-            # `isinstance(dep, Security)` only ever matched the router-level
-            # params; a dependant's `.call` is never a params object. Both
-            # shapes are normalised to a bare callable here so ONE branch can
-            # classify them - previously the bare-callable case failed the
-            # `hasattr(dep, "dependency")` guard and silently matched nothing,
-            # which is why this walk added exactly zero routes.
             fn = dep.dependency if (hasattr(dep, "dependency") and callable(dep.dependency)) else dep
             if not callable(fn):
                 continue
 
-            if isinstance(dep, Security) or id(fn) in auth_callables:
-                is_auth_dep = True
+            if id(fn) == superuser_id:
+                route_is_protected = True
+                route_is_superuser = True
+            elif isinstance(dep, Security) or id(fn) in auth_callables:
+                route_is_protected = True
             else:
                 qualname = f"{getattr(fn, '__module__', '')}.{getattr(fn, '__qualname__', '')}"
-                is_auth_dep = qualname.startswith("src.app.core.rbac.dependencies.requires_permission")
+                if qualname.startswith("src.app.core.rbac.dependencies.requires_permission"):
+                    route_is_protected = True
 
-            if is_auth_dep and hasattr(route, "path"):
-                for http_method in getattr(route, "methods", set()) or set():
-                    protected.add((route.path, http_method.upper()))
-                break
+        if route_is_protected and hasattr(route, "path"):
+            for http_method in getattr(route, "methods", set()) or set():
+                key = (route.path, http_method.upper())
+                protected.add(key)
+                if route_is_superuser:
+                    superuser_only.add(key)
 
     # Apply security only to protected routes (keyed by path AND method, so a
     # public GET on a path with a protected POST is not marked secured).
@@ -133,11 +146,11 @@ def build_custom_openapi(app: FastAPI) -> dict[str, Any]:
         for method_name, method in path_item.items():
             if not isinstance(method, dict):
                 continue
-            if method.get("security"):
-                continue
-            if (path_str, method_name.upper()) in protected:
-                method.setdefault("security", []).append({"bearerAuth": []})
-                method["security"].append({"ApiKeyAuth": []})
+            key = (path_str, method_name.upper())
+            if key in superuser_only:
+                method["security"] = [{"bearerAuth": []}]
+            elif key in protected:
+                method["security"] = [{"bearerAuth": []}, {"ApiKeyAuth": []}]
 
     app.openapi_schema = openapi_schema
     return app.openapi_schema

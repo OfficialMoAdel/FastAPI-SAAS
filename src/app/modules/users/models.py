@@ -37,18 +37,19 @@ if TYPE_CHECKING:
 class User(Base, kw_only=True):
     __tablename__ = "users"
     __table_args__ = (
-        # SECURITY FIX: Use partial unique indexes to allow re-registration of soft-deleted emails/usernames
-        # This prevents "unique constraint slots" being occupied by deleted records.
+        # P1-E (37.3): Case-insensitive partial unique indexes on lower(email) and
+        # lower(username) prevent concurrent mixed-case duplicate registrations
+        # while allowing soft-deleted users to re-register.
         Index(
             "uq_user_email_tenant",
-            "email",
+            text("lower(email)"),
             "tenant_id",
             unique=True,
             postgresql_where=text("is_deleted = false"),
         ),
         Index(
             "uq_user_username_tenant",
-            "username",
+            text("lower(username)"),
             "tenant_id",
             unique=True,
             postgresql_where=text("is_deleted = false"),
@@ -107,11 +108,13 @@ class User(Base, kw_only=True):
         viewonly=True,
         lazy="noload",
     )
+    # P1-E (37.3): DB FKs on notifications.user_id and files.user_id use
+    # ON DELETE SET NULL; match with passive_deletes=True (no delete-orphan).
     notifications: Mapped[list["Notification"]] = relationship(
-        back_populates="user", init=False, cascade="all, delete-orphan", lazy="noload"
+        back_populates="user", init=False, passive_deletes=True, lazy="noload"
     )
     files: Mapped[list["File"]] = relationship(
-        back_populates="user", init=False, cascade="all, delete-orphan", lazy="noload"
+        back_populates="user", init=False, passive_deletes=True, lazy="noload"
     )
     api_keys: Mapped[list["APIKey"]] = relationship(
         back_populates="user", init=False, cascade="all, delete-orphan", lazy="noload"

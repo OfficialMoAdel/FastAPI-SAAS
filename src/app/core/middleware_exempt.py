@@ -11,16 +11,29 @@ in O(1) and union cheaply with their own.
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 
-# Paths that are universally exempt from attack_detection, ip_filter, and
-# tenant resolution: docs/openapi (unauthenticated), health/live/ready
-# (orchestrator probes), and the well-known Stripe-style webhook receivers.
-COMMON_EXEMPT_PATHS: frozenset[str] = frozenset(
+_MULTI_SLASH_RE = re.compile(r"/{2,}")
+
+# P1-D (40.4): Exact-only endpoints (webhooks, openapi schema) must NEVER
+# implicitly exempt arbitrary subpaths such as /api/v1/billing/webhook/anything.
+COMMON_EXEMPT_EXACT_PATHS: frozenset[str] = frozenset(
+    {
+        "/openapi.json",
+        # S8 FIX: webhook endpoints receive third-party payloads that may
+        # contain SQL-like strings. The receiving endpoints verify signatures
+        # independently (e.g. Stripe HMAC).
+        "/api/v1/billing/webhook",
+        "/api/v1/webhooks/stripe",
+    }
+)
+
+# Prefix-eligible common paths (docs assets, health probes).
+COMMON_EXEMPT_PREFIX_PATHS: frozenset[str] = frozenset(
     {
         "/docs",
         "/redoc",
-        "/openapi.json",
         # tenant.py and attack_detection.py diverge on whether health lives
         # at /health or /api/v1/health; we accept both.
         "/health",
@@ -31,19 +44,19 @@ COMMON_EXEMPT_PATHS: frozenset[str] = frozenset(
         "/api/v1/health/ready",
         "/api/v1/ready",
         "/ready",
-        # H-1: /metrics REMOVED from the common exempt set. The metrics
-        # endpoints are superuser-gated (api/monitoring.py) and live under
-        # /api/metrics[...]; leaving bare /metrics exempt let anonymous
-        # scrapers bypass ip_filter, attack detection, AND tenant middleware.
-        # Real metrics paths are NOT exempt (they never were) — this entry
-        # only matched stray bare-/metrics probes.
-        # S8 FIX: webhook endpoints receive third-party payloads that may
-        # contain SQL-like strings. The receiving endpoints verify signatures
-        # independently (e.g. Stripe HMAC).
-        "/api/v1/billing/webhook",
-        "/api/v1/webhooks/stripe",
     }
 )
+
+# Paths that are universally exempt from attack_detection, ip_filter, and
+# tenant resolution: docs/openapi (unauthenticated), health/live/ready
+# (orchestrator probes), and the well-known Stripe-style webhook receivers.
+# H-1: /metrics REMOVED from the common exempt set (superuser-gated).
+COMMON_EXEMPT_PATHS: frozenset[str] = COMMON_EXEMPT_EXACT_PATHS | COMMON_EXEMPT_PREFIX_PATHS
+
+
+def _normalize_path(path: str) -> str:
+    """Collapse repeated slashes (e.g. ``//api/v1/health`` -> ``/api/v1/health``)."""
+    return _MULTI_SLASH_RE.sub("/", path) if "//" in path else path
 
 
 def is_path_exempt(
@@ -54,23 +67,18 @@ def is_path_exempt(
     """Return True if path is in the base set or the middleware's extras.
 
     Per-middleware modules call this with their own extra paths; the
-    base set is checked once.
-
-    P2 micro: prefix checks run C-speed ``str.startswith(tuple)`` over
-    memoized ``prefix + "/"`` tuples (one entry per distinct set — all
-    in-repo callers pass module-level frozensets), replacing the
-    per-request f-string + Python loop.
+    base set is checked once. Exact-only endpoints in
+    :data:`COMMON_EXEMPT_EXACT_PATHS` never match arbitrary subpaths.
     """
-    if path in base or path in additional:
+    normalized = _normalize_path(path)
+    if normalized in base or normalized in additional:
         return True
-    # Common case: sub-paths of an exempt prefix (e.g. /metrics/foo).
-    # Mirrors the existing prefix-startswith checks in the three middlewares.
-    if path.startswith(_prefix_tuple(base)):
+    if normalized.startswith(_prefix_tuple(base)):
         return True
-    return bool(additional) and path.startswith(_prefix_tuple(additional))
+    return bool(additional) and normalized.startswith(_prefix_tuple(additional))
 
 
 @lru_cache(maxsize=16)
 def _prefix_tuple(paths: frozenset[str]) -> tuple[str, ...]:
-    """Memoized ``prefix + "/"`` tuple for C-speed startswith checks."""
-    return tuple(f"{prefix}/" for prefix in paths)
+    """Memoized ``prefix + "/"`` tuple for C-speed startswith checks (excluding exact-only paths)."""
+    return tuple(f"{prefix}/" for prefix in paths if prefix not in COMMON_EXEMPT_EXACT_PATHS)

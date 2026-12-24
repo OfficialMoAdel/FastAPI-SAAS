@@ -166,22 +166,32 @@ class JobMonitoringService:
 
             await pipe.execute()  # type: ignore[misc]
 
-    async def record_job_failure(self, job_id: str, function_name: str, error: str) -> None:
+    async def record_job_failure(
+        self,
+        job_id: str,
+        function_name: str,
+        error: str,
+        *,
+        stage_dlq: bool = True,
+    ) -> None:
         """
         Record a failed job execution.
+
+        P1-C (29.2): ``stage_dlq=False`` records the failure metric without
+        pushing an intermediate retry attempt into ``arq:dlq``.
         """
         client = get_redis()
         if not client:
             return
 
-        dlq = DeadLetterQueue(redis_client=client)
-        dlq_entry = dlq.arq_entry(job_id, function_name, error)
-
         async with client.pipeline() as pipe:
             key = f"{JOB_STATS_PREFIX}{function_name}"
 
             pipe.hincrby(key, "failed", 1)
-            dlq.stage(pipe, dlq_entry)
+            if stage_dlq:
+                dlq = DeadLetterQueue(redis_client=client)
+                dlq_entry = dlq.arq_entry(job_id, function_name, error)
+                dlq.stage(pipe, dlq_entry)
 
             await pipe.execute()  # type: ignore[misc]
 

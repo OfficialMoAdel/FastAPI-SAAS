@@ -59,7 +59,7 @@ class TimestampMixin(MappedAsDataclass):
 
 
 class SoftDeleteMixin(MappedAsDataclass):
-    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, init=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, init=False)
     is_deleted: Mapped[bool] = mapped_column(Boolean, insert_default=False, init=False)
 
 

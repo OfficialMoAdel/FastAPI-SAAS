@@ -7,7 +7,7 @@ import json
 from collections.abc import AsyncGenerator
 from typing import Any
 
-from httpx import AsyncClient
+from httpx import AsyncClient, Limits
 
 from src.app.core.logger import get_logger
 from src.app.modules.ai.providers import (
@@ -53,12 +53,17 @@ class OpenAIProvider(AIProvider):
         return "openai"
 
     def _get_client(self) -> AsyncClient:
-        """Get or create HTTP client."""
-        if self._client is None:
+        """Get or create HTTP client with bounded connection pool (P1-C 29.3)."""
+        if self._client is None or self._client.is_closed:
             self._client = AsyncClient(
                 base_url=self.base_url,
                 headers={"Authorization": f"Bearer {self.api_key}"},
                 timeout=self.timeout,
+                limits=Limits(
+                    max_connections=100,
+                    max_keepalive_connections=20,
+                    keepalive_expiry=30.0,
+                ),
             )
         return self._client
 
@@ -174,6 +179,8 @@ class OpenAIProvider(AIProvider):
         try:
             client = self._get_client()
             async with client.stream("POST", "/chat/completions", json=payload) as response:
+                if response.is_error:
+                    await response.aread()
                 response.raise_for_status()
                 async for line in response.aiter_lines():
                     if line.startswith("data: "):

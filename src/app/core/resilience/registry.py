@@ -78,15 +78,17 @@ class CircuitBreakerRegistry:
     def __init__(self) -> None:
         self._breakers: dict[str, CircuitBreakerSpec] = {}
         self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
 
     def _get_lock(self) -> asyncio.Lock:
-        """Get or create lock in current event loop.
-
-        Lazy initialization prevents lock binding to wrong event loop
-        when registry singleton is created at import time.
-        """
-        if self._lock is None:
+        """Get or create lock bound to the current running event loop (P1-C 36.3)."""
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if self._lock is None or (running_loop is not None and self._lock_loop is not running_loop):
             self._lock = asyncio.Lock()
+            self._lock_loop = running_loop
         return self._lock
 
     def register(
@@ -272,7 +274,7 @@ class CircuitBreakerRegistry:
             return False
 
         async with self._get_lock():
-            spec.breaker.reset()
+            await spec.breaker.reset_async()
 
         logger.info("circuit_breaker_reset", name=name)
         if broadcast:
@@ -288,7 +290,7 @@ class CircuitBreakerRegistry:
         """
         async with self._get_lock():
             for spec in self._breakers.values():
-                spec.breaker.reset()
+                await spec.breaker.reset_async()
 
         count = len(self._breakers)
         logger.info("circuit_breakers_reset_all", count=count)

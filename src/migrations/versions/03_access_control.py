@@ -44,14 +44,16 @@ def upgrade() -> None:
     #
     # Roles are created empty below, so this ensures all declared permissions are
     # available for operators to grant from a clean database.
+    # P1-E (37.4): Use --sql offline-safe SQL statements via op.execute() so
+    # `alembic upgrade head --sql` works cleanly without a live DB bind.
     from src.app.core.rbac.permissions import Permission as _PermissionEnum
 
-    op.get_bind().execute(
-        sa.text(
-            "INSERT INTO permissions (slug, description) VALUES (:slug, :description) ON CONFLICT (slug) DO NOTHING"
-        ),
-        [{"slug": p.value, "description": p.name.replace("_", " ").title()} for p in _PermissionEnum],
-    )
+    for _perm in _PermissionEnum:
+        _slug = _perm.value.replace("'", "''")
+        _desc = _perm.name.replace("_", " ").title().replace("'", "''")
+        op.execute(
+            f"INSERT INTO permissions (slug, description) VALUES ('{_slug}', '{_desc}') ON CONFLICT (slug) DO NOTHING"
+        )
 
     # ===== ROLES =====
     op.create_table(
@@ -237,14 +239,4 @@ def downgrade() -> None:
     op.drop_table("user_roles")
     op.drop_table("role_permissions")
     op.drop_table("roles")
-    op.execute(
-        """
-        DELETE FROM permissions WHERE slug IN (
-            'users:read', 'users:manage', 'roles:read', 'roles:manage', 'roles:assign',
-            'posts:read', 'posts:manage', 'files:read', 'files:manage', 'billing:read',
-            'billing:manage', 'settings:read', 'settings:manage', 'audit:read',
-            'webhooks:read', 'webhooks:manage', 'api_keys:read', 'api_keys:manage'
-        )
-        """
-    )
     op.drop_table("permissions")

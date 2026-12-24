@@ -74,11 +74,13 @@ class TestTheAuditWindowIsScannedOnce:
 
     async def test_all_five_aggregates_live_in_that_one_scan(self) -> None:
         sql = _compiled(await _merged_statement())
-        # Each of the five is present, and none of them opens its own FROM.
+        # Four audit aggregates live in the single audit_logs scan; webhook_deliveries
+        # now reads from the real webhook_deliveries table (P1-B 27.2).
         for name in ("AS logins", "AS api_calls", "AS failed_auth", "AS webhook_deliveries", "AS active_users"):
             assert name in sql, f"missing aggregate {name}"
-        assert sql.count("FILTER (WHERE") == 4, (
-            "four of the five aggregates are conditional (api_calls is the unfiltered superset)"
+        assert "FROM webhook_deliveries" in sql
+        assert sql.count("FILTER (WHERE") == 3, (
+            "three of the four audit_logs aggregates are conditional (api_calls is the unfiltered superset)"
         )
 
     async def test_the_window_predicate_is_the_shared_index_prefix(self) -> None:
@@ -137,33 +139,30 @@ class TestTheAggregatesAreUnchanged:
         assert "coalesce((audit_logs.details ->> 'success'), 'true') = 'false'" in sql
 
     async def test_webhook_predicate_is_the_prefix_like(self) -> None:
-        """webhook.% must stay a prefix LIKE, never %..% (btree-friendly)."""
+        """P1-B (27.2): webhook_deliveries reads from webhook_deliveries, not audit_logs."""
         sql = _compiled(await _merged_statement())
-        assert "audit_logs.action LIKE 'webhook.%%'" in sql
-        assert "%webhook%" not in sql
+        assert "FROM webhook_deliveries" in sql
+        assert "audit_logs.action LIKE 'webhook.%%'" not in sql
 
     async def test_active_users_is_a_distinct_count_of_the_same_rows(self) -> None:
         sql = _compiled(await _merged_statement())
         assert (
             "count(distinct(audit_logs.user_id)) "
-            "FILTER (WHERE audit_logs.action IN ('auth.login', 'auth.sso_login')" in sql
+            "FILTER (WHERE audit_logs.action IN ('auth.login', 'auth.sso_login') "
+            "AND coalesce((audit_logs.details ->> 'success'), 'true') != 'false')" in sql
         )
 
     async def test_api_calls_is_the_unfiltered_superset(self) -> None:
-        """api_calls has no action filter — it is the broadest of the five."""
+        """api_calls has no action filter — it is the broadest of the audit aggregates."""
         sql = _compiled(await _merged_statement())
         assert "count(audit_logs.id) AS api_calls" in sql
-        # ...and no FILTER is attached to it: the api_calls column is the bare
-        # count, the other four carry a FILTER.
         assert "count(audit_logs.id) FILTER (WHERE audit_logs.action" not in sql.replace(
-            "count(audit_logs.id) FILTER (WHERE audit_logs.action IN ('auth.login', 'auth.sso_login')) AS logins",
+            "count(audit_logs.id) FILTER (WHERE audit_logs.action IN ('auth.login', 'auth.sso_login') "
+            "AND coalesce((audit_logs.details ->> 'success'), 'true') != 'false') AS logins",
             "",
         ).replace(
             "count(audit_logs.id) FILTER (WHERE audit_logs.action = 'auth.login' "
             "AND coalesce((audit_logs.details ->> 'success'), 'true') = 'false') AS failed_auth",
-            "",
-        ).replace(
-            "count(audit_logs.id) FILTER (WHERE audit_logs.action LIKE 'webhook.%%') AS webhook_deliveries",
             "",
         )
 

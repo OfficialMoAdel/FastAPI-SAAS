@@ -8,7 +8,7 @@ import uuid as uuid_pkg
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -97,13 +97,18 @@ class AISettings(Base):
     """
 
     __tablename__ = "ai_settings"
+    __table_args__ = (
+        # P1-E (37.3): Scope uniqueness to (tenant_id, user_id) instead of global user_id
+        # so multi-org users can store AI preferences per workspace.
+        UniqueConstraint("tenant_id", "user_id", name="uq_ai_settings_tenant_user"),
+    )
 
     id: Mapped[int] = mapped_column(autoincrement=True, primary_key=True, init=False)
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
     )
     user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), index=True, unique=True, nullable=False
+        ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
     )
 
     # P1.2.7: Width 128 matches AIModelType (max_length=128) and 06_ai_features.py.

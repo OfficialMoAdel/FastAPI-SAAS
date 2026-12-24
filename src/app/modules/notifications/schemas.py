@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from src.app.modules._base import BaseCreate, BaseList, BaseReadUUID, BaseUpdate
 
@@ -59,6 +59,12 @@ class NotificationList(BaseList[NotificationRead]):
 NotificationListResponse = NotificationList
 
 
+def _reject_subject_crlf(value: str | None) -> str | None:
+    if value is not None and ("\r" in value or "\n" in value):
+        raise ValueError("subject_override must not contain CR or LF characters")
+    return value
+
+
 class NotificationSendRequest(BaseModel):
     """Schema for sending notification via API."""
 
@@ -66,6 +72,11 @@ class NotificationSendRequest(BaseModel):
     to_email: EmailStr = Field(..., description="Recipient email address")
     context: dict[str, Any] = Field(default_factory=dict, description="Variables for template rendering")
     subject_override: str | None = Field(None, description="Override default subject")
+
+    @field_validator("subject_override")
+    @classmethod
+    def validate_subject_override(cls, v: str | None) -> str | None:
+        return _reject_subject_crlf(v)
 
 
 # =============================================================================
@@ -81,11 +92,16 @@ class EmailTemplateOverrideBase(BaseModel):
     # Limit content to 50KB to prevent DoS
     content: str = Field(..., max_length=51200, description="HTML template content (max 50KB)")
 
+    @field_validator("subject_override")
+    @classmethod
+    def validate_subject_override(cls, v: str | None) -> str | None:
+        return _reject_subject_crlf(v)
+
 
 class EmailTemplateOverrideCreate(EmailTemplateOverrideBase, BaseCreate):
     """Schema for creating email template override."""
 
-    tenant_id: UUID
+    tenant_id: UUID | None = None
 
 
 class EmailTemplateOverrideUpdate(BaseUpdate):
@@ -93,6 +109,11 @@ class EmailTemplateOverrideUpdate(BaseUpdate):
 
     subject_override: str | None = None
     content: str | None = Field(None, max_length=51200)
+
+    @field_validator("subject_override")
+    @classmethod
+    def validate_subject_override(cls, v: str | None) -> str | None:
+        return _reject_subject_crlf(v)
 
 
 class EmailTemplateOverrideRead(BaseReadUUID):

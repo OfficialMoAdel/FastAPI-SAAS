@@ -85,5 +85,6 @@ async def test_startup_failure_runs_full_teardown_when_flagged() -> None:
             teardown_on_startup_failure=True,
         ):
             pass
-    # factory semantics: legacy finally ran every close even on failure
-    assert log == ["start:a", "start:b", "stop:c", "stop:b", "stop:a", "tail"]
+    # P1-C (31.3): Only phases that successfully started ("a") are torn down on
+    # startup failure — failed ("b") and unstarted ("c") phases are skipped.
+    assert log == ["start:a", "start:b", "stop:a", "tail"]

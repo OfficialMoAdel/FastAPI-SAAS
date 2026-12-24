@@ -13,7 +13,7 @@ from src.app.modules.feature_flags.schemas import (
     FeatureFlagsResponse,
     FeatureFlagUpdateRequest,
 )
-from src.app.modules.feature_flags.service import FeatureFlagService
+from src.app.modules.feature_flags.service import FeatureFlagService, parse_flag_bool
 
 router = APIRouter(prefix="/features", tags=["features"])
 
@@ -98,7 +98,7 @@ async def update_feature_flag(
 
     return FeatureFlagCheckResponse(
         flag_name=flag_name,
-        enabled=value if isinstance(value, bool) else (str(value).lower() not in ("false", "0", "no", "")),
+        enabled=parse_flag_bool(value),
         value=value,
     )
 

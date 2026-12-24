@@ -234,6 +234,11 @@ async def decode_verified_token(
     It does NOT check blacklist, user existence, or token type; those are
     policy concerns owned by callers.
     """
+    # P1-A (33.3): Reject oversized tokens before computing HMAC cache keys or
+    # invoking jwt.decode so unauthenticated callers cannot trigger CPU DoS.
+    if not validate_jwt_length(token):
+        return None
+
     kwargs: dict[str, Any] = {"audience": JWT_AUDIENCE}
     if verify_issuer:
         kwargs["issuer"] = settings.crypt.JWT_ISSUER
@@ -301,7 +306,7 @@ async def extract_jwt_claims_to_state(request: Request) -> dict[str, Any] | None
     authorization = request.headers.get("Authorization")
     token = extract_token_from_header(authorization)
 
-    if not token:
+    if not token or not validate_jwt_length(token):
         return None
 
     payload = await decode_jwt_token(token)

@@ -88,13 +88,14 @@ from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from src.app.core.config import settings
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.logger import get_logger
-from src.app.core.security.encryption import CredentialEncryption
+from src.app.core.security.encryption import get_encryption
 from src.app.core.tenancy.context import (  # noqa: F401 — get_current_tenant re-exported for test patch targets
     get_current_tenant,
     require_active_tenant,
@@ -222,7 +223,7 @@ class StripeSettingsService(TenantScopedService):
     def __init__(self, db: AsyncSession, tenant_id: int | UUID | None = None) -> None:
         self.db = db
         self.tenant_id = tenant_id
-        self._encryption = CredentialEncryption()
+        self._encryption = get_encryption()
 
     async def get_settings(self) -> dict[str, Any] | None:
         """Get Stripe settings for the current tenant.
@@ -254,9 +255,12 @@ class StripeSettingsService(TenantScopedService):
 
         update_data = data.model_dump(exclude_unset=True)
 
-        # Encrypt the secret key if provided
-        if "stripe_secret_key" in update_data and update_data["stripe_secret_key"]:
-            encrypted = self._encryption.encrypt_column(update_data.pop("stripe_secret_key"))
+        # P1-B (28.2): Always pop stripe_secret_key before checking truthiness so
+        # {"stripe_secret_key": ""} or {"stripe_secret_key": null} never leaks an
+        # invalid column into StripeSettingsCreateInternal / crud_stripe_settings.update.
+        raw_secret_key = update_data.pop("stripe_secret_key", None)
+        if raw_secret_key:
+            encrypted = self._encryption.encrypt_column(raw_secret_key)
             # encrypt_column returns a string, store as-is (not .encode())
             update_data["encrypted_secret_key"] = encrypted
 
@@ -267,14 +271,24 @@ class StripeSettingsService(TenantScopedService):
 
         if stripe_settings_record is None:
             # Create new settings
-            update_data["tenant_id"] = tid
+            create_payload = {**update_data, "tenant_id": tid}
             # Create object must be a Pydantic model for FastCRUD
-            create_obj = StripeSettingsCreateInternal(**update_data)
-            create_result = await crud_stripe_settings.create(
-                db=self.db,
-                object=create_obj,
-                schema_to_select=StripeSettingsRead,
-            )
+            create_obj = StripeSettingsCreateInternal(**create_payload)
+            try:
+                create_result = await crud_stripe_settings.create(
+                    db=self.db,
+                    object=create_obj,
+                    schema_to_select=StripeSettingsRead,
+                )
+            except IntegrityError:
+                # Concurrent create race for the same tenant_id: rollback and update the winning row.
+                await self.db.rollback()
+                existing = await crud_stripe_settings.get(db=self.db, tenant_id=tid)
+                if existing is None:
+                    raise
+                await crud_stripe_settings.update(db=self.db, object=update_data, id=existing["id"])
+                existing.update(update_data)
+                create_result = existing
             # K5 / P0-C1 (23.1): new key material — drop cached miss locally + across workers.
             from src.app.clients.billing.stripe import invalidate_stripe_api_key_cache_distributed
 
@@ -507,12 +521,20 @@ class PricingService(TenantScopedService):
         """Update a pricing tier.
 
         P2-3: Uses session refresh instead of second DB roundtrip.
+        P1-B (28.2): Loads Pricing through execute_scoped with ExplicitTenant(tid)
+        instead of unscoped db.get().
         """
-        pricing = await self.db.get(Pricing, pricing_id)
+        tid = self._resolve_tenant("Pricing", pricing_id)
+        pricing_result = await execute_scoped(
+            select(Pricing).where(Pricing.id == pricing_id),
+            db=self.db,
+            model=Pricing,
+            scope=ExplicitTenant(tid, reason="legacy-criterion:Pricing"),
+        )
+        pricing = pricing_result.scalar_one_or_none()
         if pricing is None:
             raise ModelNotFoundError("Pricing", pricing_id)
 
-        tid = self._resolve_tenant("Pricing", pricing_id)
         product = await crud_products.get(db=self.db, id=pricing.product_id, tenant_id=tid)
         if product is None:
             raise ModelNotFoundError("Pricing", pricing_id)

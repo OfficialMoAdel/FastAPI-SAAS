@@ -389,9 +389,10 @@ def import_l1_owner_modules() -> None:
     import_l1_core_owner_modules()
     from src.app.clients.billing import stripe as _stripe_client
     from src.app.modules.rbac import RoleService as _RoleService
+    from src.app.modules.storage import admin as _storage_admin
     from src.app.modules.users import cache as _users_cache
 
-    _ = (_stripe_client, _RoleService, _users_cache)
+    _ = (_stripe_client, _RoleService, _storage_admin, _users_cache)
 
 
 async def _load_security_runtime_config() -> None:
