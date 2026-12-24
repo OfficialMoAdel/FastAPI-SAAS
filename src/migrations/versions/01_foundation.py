@@ -33,7 +33,9 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id", name=op.f("pk_tenants")),
     )
     op.create_index("ix_tenants_slug", "tenants", ["slug"], unique=True)
-    op.create_index("idx_tenants_slug_lower", "tenants", [sa.text("lower(slug)")])
+    # P1-E (37.3): Enforce case-insensitive slug uniqueness at the DB level
+    # (replaces the superseded non-unique idx_tenants_slug_lower).
+    op.create_index("uq_tenants_lower_slug", "tenants", [sa.text("lower(slug)")], unique=True)
 
     # Seed system tenant (id: 00000000-0000-0000-0000-000000000000) for system-level audit logs and RLS bypass.
     # P0.2: is_active=false so it can never be routed as a live HTTP tenant while
@@ -75,7 +77,7 @@ def upgrade() -> None:
         sa.Column("hashed_password", sa.String(length=255), nullable=False),
         sa.Column("uuid", sa.UUID(), nullable=False, server_default=sa.text("gen_random_uuid()")),
         sa.Column("profile_image_url", sa.String(length=500), nullable=True),
-        sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+        sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("token_version", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("is_deleted", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("is_superuser", sa.Boolean(), nullable=False, server_default=sa.text("false")),
@@ -88,21 +90,20 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["tenant_id"], ["tenants.id"], name=op.f("fk_user_tenant_id"), ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["tier_id"], ["tier.id"], name=op.f("fk_user_tier_id"), ondelete="SET NULL"),
     )
-    # Tenant-scoped partial unique indexes matching `users/models.py __table_args__`.
+    # Tenant-scoped case-insensitive partial unique indexes matching `users/models.py __table_args__`.
     # The `WHERE is_deleted = false` clause lets soft-deleted users re-register
-    # with the same email or username. Fixes ORM drift and IntegrityError matching
-    # issues caused by the older global/non-unique indexes.
+    # with the same email or username.
     op.create_index(
         "uq_user_email_tenant",
         "users",
-        ["email", "tenant_id"],
+        [sa.text("lower(email)"), "tenant_id"],
         unique=True,
         postgresql_where=sa.text("is_deleted = false"),
     )
     op.create_index(
         "uq_user_username_tenant",
         "users",
-        ["username", "tenant_id"],
+        [sa.text("lower(username)"), "tenant_id"],
         unique=True,
         postgresql_where=sa.text("is_deleted = false"),
     )

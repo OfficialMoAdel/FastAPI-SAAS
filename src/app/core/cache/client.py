@@ -330,6 +330,21 @@ class RedisCacheAdapter:
             logger.warning("cache_exists_failed", key=key, error=str(e))
             return False
 
+    async def expire(self, key: str, ttl: int) -> bool:
+        """Refresh a key's TTL (fail-open; never fails a request on Redis outage)."""
+        from redis.exceptions import RedisError
+
+        from src.app.core.redis_provider import get_redis
+
+        client = get_redis()
+        if client is None:
+            return False
+        try:
+            return bool(await client.expire(key, ttl))
+        except (RedisError, OSError, TimeoutError, RuntimeError) as e:
+            logger.warning("cache_expire_failed", key=key, error=str(e))
+            return False
+
     @staticmethod
     def tenant_key(key: str, tenant_id: Any = None) -> str:
         return build_tenant_key(key, tenant_id)

@@ -4,7 +4,7 @@ Covers all 6 verified P1-E items from PLAN_FOR_ADVANCED_OPTIMIZATIONS_ROUND_2.md
 - 37.3: AISettings per-tenant unique (tenant_id, user_id), case-insensitive user/tenant unique indexes,
         TenantMembership partial default-workspace unique index, and passive_deletes on User.notifications/files
 - 37.4: SoftDeleteMixin.deleted_at timezone=True, offline --sql-safe 03_access_control.py without stale DELETE,
-        SET search_path on SECURITY DEFINER RLS helpers, and 10_p1e_schema_reconciliation migration
+        SET search_path on SECURITY DEFINER RLS helpers, and consolidated 01-08 origin layers
 - 39.2: CheckoutCreate scheme match (blocks http downgrade), feature_flags key/default/bulk/no-mutation bounds,
         and webhooks URL/field/payload caps + no public tenant_id on WebhookEndpointCreate
 - 39.3: OpenAPI bearerAuth login path (/api/v1/account/login), get_auth_context instead of get_optional_user,
@@ -89,7 +89,7 @@ def test_37_3_orm_multi_org_constraints_and_passive_deletes() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 37.4: SoftDeleteMixin tz-aware, --sql-safe 03, pinned search_path 08 & 10
+# 37.4: SoftDeleteMixin tz-aware, --sql-safe 03, pinned search_path 08, consolidated 01-08 layers
 # ---------------------------------------------------------------------------
 
 
@@ -98,18 +98,29 @@ def test_37_4_soft_delete_timezone_and_migrations_hardened() -> None:
     assert isinstance(col_type, DateTime)
     assert col_type.timezone is True
 
+    m01 = (REPO_ROOT / "src/migrations/versions/01_foundation.py").read_text(encoding="utf-8")
+    assert "uq_tenants_lower_slug" in m01
+    assert 'sa.text("lower(email)")' in m01
+    assert 'sa.text("lower(username)")' in m01
+    assert 'sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("false"))' in m01
+
+    m02 = (REPO_ROOT / "src/migrations/versions/02_authentication.py").read_text(encoding="utf-8")
+    assert 'sa.Column("is_enabled", sa.Boolean(), nullable=False, server_default=sa.text("true"))' in m02
+
     m03 = (REPO_ROOT / "src/migrations/versions/03_access_control.py").read_text(encoding="utf-8")
     assert "op.get_bind().execute" not in m03
     assert "DELETE FROM permissions WHERE slug IN" not in m03
+    assert "uq_tenant_invitations_pending_tenant_email" in m03
+    assert "uq_tenant_memberships_user_default" in m03
+
+    m06 = (REPO_ROOT / "src/migrations/versions/06_ai_features.py").read_text(encoding="utf-8")
+    assert "uq_ai_settings_tenant_user" in m06
+    assert 'op.create_index("ix_ai_settings_user_id", "ai_settings", ["user_id"], unique=False)' in m06
+    assert "server_default=sa.text(\"'gemma3'\")" in m06
+    assert 'server_default=sa.text("2048")' in m06
 
     m08 = (REPO_ROOT / "src/migrations/versions/08_enable_rls_policies.py").read_text(encoding="utf-8")
     assert m08.count("SET search_path = pg_catalog, auth") >= 2
-
-    m10 = (REPO_ROOT / "src/migrations/versions/10_p1e_schema_reconciliation.py").read_text(encoding="utf-8")
-    assert 'down_revision: str | None = "09_pending_invitation_unique_index"' in m10
-    assert "uq_ai_settings_tenant_user" in m10
-    assert "uq_tenant_memberships_user_default" in m10
-    assert "SET search_path = pg_catalog, auth" in m10
 
 
 # ---------------------------------------------------------------------------

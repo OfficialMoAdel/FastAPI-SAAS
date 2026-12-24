@@ -140,8 +140,9 @@ async def _verify_gdpr_step_up(
     """Flexible multi-factor step-up for irreversible GDPR Art. 17 erasure (P2-C 38.4).
 
     Never password-only so SSO-only and Passkey-only users retain full Art. 17 erasure:
-    accepts superuser override, a fresh authentication (``auth_time`` or ``iat`` within
-    15 minutes), a verified account password, or a verified TOTP code.
+    accepts superuser override, a fresh interactive authentication (immutable ``auth_time``
+    within 15 minutes — never access-token ``iat`` which refreshes on rotation), a
+    verified account password, or a verified TOTP code.
     """
     import time
 
@@ -151,13 +152,16 @@ async def _verify_gdpr_step_up(
     if ctx.is_superuser:
         return
 
-    # 1. Recent authentication (covers Passkey, SSO, Magic Link, and recent Password logins)
+    # 1. Recent authentication (covers Passkey, SSO, Magic Link, and recent Password logins).
+    # P0-B (EX-2): Require immutable ``auth_time``; never fall back to ``iat``.
     req_obj = request if request is not None else getattr(ctx, "request", None)
     jwt_payload = getattr(req_obj.state, "jwt_payload", None) if req_obj is not None else None
     if isinstance(jwt_payload, dict):
-        auth_ts = jwt_payload.get("auth_time") or jwt_payload.get("iat")
-        if isinstance(auth_ts, int | float) and (time.time() - float(auth_ts)) <= _GDPR_STEP_UP_MAX_AGE_SECONDS:
-            return
+        auth_ts = jwt_payload.get("auth_time")
+        if isinstance(auth_ts, int | float):
+            age = time.time() - float(auth_ts)
+            if -60 <= age <= _GDPR_STEP_UP_MAX_AGE_SECONDS:
+                return
 
     # 2. Password step-up (when user has a real password hash and supplied one)
     if body is not None and body.password:

@@ -124,10 +124,23 @@ class SSRFSafePoolTransport(httpx.AsyncHTTPTransport):
         backend = getattr(pool, "_network_backend", None)
         if pool is not None and backend is not None and not isinstance(backend, _PinnedIPNetworkBackend):
             pool._network_backend = _PinnedIPNetworkBackend(backend)
+        # P0-B (R0-28): Record whether IP pinning actually installed; never
+        # silently fall back to unpinned OS DNS resolution on pinned requests.
+        self._pinning_active = isinstance(getattr(pool, "_network_backend", None), _PinnedIPNetworkBackend)
+        if not self._pinning_active:
+            logger.error(
+                "webhook_ssrf_ip_pinning_unavailable",
+                pool_type=type(pool).__name__ if pool is not None else None,
+                backend_type=type(backend).__name__ if backend is not None else None,
+            )
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         resolved_ip = request.extensions.get("resolved_ip") if request.extensions else None
         if resolved_ip:
+            if not self._pinning_active:
+                raise RuntimeError(
+                    "SSRF IP pinning backend is not active on webhook HTTP transport; refusing unpinned request"
+                )
             original_host = request.url.host
             if "sni_hostname" not in request.extensions:
                 request.extensions["sni_hostname"] = original_host

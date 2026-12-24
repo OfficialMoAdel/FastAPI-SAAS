@@ -395,20 +395,64 @@ class GDPRService:
             )
         )
 
+    async def _tombstone_api_keys(self, hashed_keys: list[str]) -> None:
+        """Write Redis revocation tombstones for bulk-deleted API keys (P0-C R0-33).
+
+        Matches ``APIKeyService.revoke_api_key`` so erased users' or offboarded
+        tenants' cached keys stop authenticating immediately instead of staying
+        valid for up to ``API_KEY_CACHE_TTL`` (300s).
+        """
+        if not hashed_keys:
+            return
+        from src.app.core.json_utils import json_dumps
+        from src.app.core.redis_provider import get_redis
+        from src.app.core.security.api_key_identity import API_KEY_CACHE_TTL, api_key_cache_key
+
+        redis_client = get_redis()
+        if redis_client is None:
+            return
+        tombstone = json_dumps({"is_active": False, "revoked": True}, as_str=True)
+        try:
+            async with redis_client.pipeline(transaction=False) as pipe:
+                for hashed_key in hashed_keys:
+                    pipe.set(api_key_cache_key(hashed_key), tombstone, ex=API_KEY_CACHE_TTL)
+                await pipe.execute()
+        except (RedisError, OSError, RuntimeError, TimeoutError) as exc:
+            logger.warning(
+                "gdpr_api_key_tombstone_failed",
+                key_count=len(hashed_keys),
+                error=str(exc),
+            )
+
     async def _purge_physical_storage_objects(
         self,
         tenant_id: UUID,
         storage_paths: list[str],
+        *,
+        actor_user_id: int | None = None,
     ) -> None:
-        """Best-effort post-commit deletion of physical storage objects (P0-C2 12.1)."""
+        """Best-effort post-commit deletion of physical storage objects (P0-C2 12.1 + R0-34/R0-26)."""
         if not storage_paths:
             return
+        from src.app.core.tenancy.context import NO_TENANT
+        from src.app.core.tenancy.lifecycle import bound_tenant
         from src.app.modules.storage.admin import StorageAdminService
-        from src.app.modules.storage.errors import InvalidCredentialsError, StorageNotConfiguredError
+        from src.app.modules.storage.errors import StorageError
 
+        actor_ref = str(actor_user_id) if actor_user_id is not None else None
         try:
-            resolved = await StorageAdminService(self.db).resolve(tenant_id)
-        except (StorageNotConfiguredError, InvalidCredentialsError, OSError, RuntimeError, TimeoutError) as exc:
+            # P0-C (R0-34): Resolve storage settings inside a short audited
+            # bypass_rls + NO_TENANT context so PostgreSQL RLS does not hide
+            # the offboarded tenant's StorageSettings row and an active caller
+            # ContextVar cannot override ExplicitTenant(tenant_id).
+            with bound_tenant(NO_TENANT):
+                async with bypass_rls(
+                    self.db,
+                    reason="GDPR physical storage purge provider lookup",
+                    user_id=actor_ref,
+                ):
+                    resolved = await StorageAdminService(self.db).resolve(tenant_id)
+        except (StorageError, ValueError, TypeError, ImportError, OSError, RuntimeError, TimeoutError) as exc:
             logger.warning(
                 "gdpr_storage_purge_provider_unavailable",
                 tenant_id=str(tenant_id),
@@ -427,7 +471,7 @@ class GDPRService:
                         storage_path=path,
                         error=getattr(res, "error", "unknown"),
                     )
-            except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+            except (StorageError, OSError, RuntimeError, TimeoutError, ValueError, TypeError) as exc:
                 logger.warning(
                     "gdpr_storage_object_delete_error",
                     tenant_id=str(tenant_id),
@@ -472,6 +516,7 @@ class GDPRService:
         summary: dict[str, Any],
         extra_tenant_ids: list[UUID] | None = None,
         storage_paths: list[str] | None = None,
+        api_key_hashes: list[str] | None = None,
     ) -> None:
         try:
             await invalidate_user_sessions(
@@ -495,8 +540,13 @@ class GDPRService:
         except (RedisError, OSError, RuntimeError, TimeoutError) as exc:
             logger.warning("gdpr_anonymize_session_invalidation_failed", user_id=user_id, error=str(exc))
 
+        if api_key_hashes:
+            await self._tombstone_api_keys(api_key_hashes)
+
         if storage_paths:
-            await self._purge_physical_storage_objects(tenant_id, storage_paths)
+            await self._purge_physical_storage_objects(
+                tenant_id, storage_paths, actor_user_id=actor_user_id
+            )
 
         await audit(
             action="gdpr.user_anonymized",
@@ -619,6 +669,15 @@ class GDPRService:
                 {tid for tid in (*membership_tids, *role_tids) if tid is not None and tid != tenant_id},
                 key=str,
             )
+            user_api_key_hashes = [
+                str(h)
+                for h in (
+                    await self.db.execute(select(APIKey.hashed_key).where(APIKey.user_id == user_id))
+                )
+                .scalars()
+                .all()
+                if h
+            ]
             await self.db.execute(delete(UserRole).where(UserRole.user_id == user_id))
             await self.db.execute(delete(TenantMembership).where(TenantMembership.user_id == user_id))
             api_key_res = await self.db.execute(delete(APIKey).where(APIKey.user_id == user_id))
@@ -736,6 +795,7 @@ class GDPRService:
             "summary": summary,
             "extra_tenant_ids": extra_tenant_ids,
             "storage_paths": user_storage_paths,
+            "api_key_hashes": user_api_key_hashes,
         }
 
         if commit:
@@ -1009,6 +1069,15 @@ class GDPRService:
             )
             external_affected_user_ids = sorted({int(uid) for uid in (*ext_member_ids, *ext_role_user_ids)})
 
+            remaining_api_key_hashes = [
+                str(h)
+                for h in (
+                    await self.db.execute(select(APIKey.hashed_key).where(APIKey.tenant_id == tenant_id))
+                )
+                .scalars()
+                .all()
+                if h
+            ]
             await self.db.execute(delete(UserRole).where(UserRole.tenant_id == tenant_id))
             await self.db.execute(delete(TenantMembership).where(TenantMembership.tenant_id == tenant_id))
             await self.db.execute(delete(APIKey).where(APIKey.tenant_id == tenant_id))
@@ -1060,8 +1129,13 @@ class GDPRService:
         for side_effect_ctx in deferred_side_effects:
             await self._post_anonymize_side_effects(**side_effect_ctx)
 
+        if remaining_api_key_hashes:
+            await self._tombstone_api_keys(remaining_api_key_hashes)
+
         if remaining_storage_paths:
-            await self._purge_physical_storage_objects(tenant_id, remaining_storage_paths)
+            await self._purge_physical_storage_objects(
+                tenant_id, remaining_storage_paths, actor_user_id=actor_user_id
+            )
 
         for ext_uid in external_affected_user_ids:
             try:

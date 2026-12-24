@@ -34,6 +34,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, NamedTuple
 
+from cachetools import TTLCache
+
 from src.app.core.cache.client import cache_client
 from src.app.core.json_utils import json_loads
 from src.app.core.security.tokens import token_digest_candidates
@@ -41,6 +43,15 @@ from src.app.core.security.tokens import token_digest_candidates
 # One definition of the format; the service re-exports both names.
 API_KEY_CACHE_PREFIX = "api_key"
 API_KEY_CACHE_TTL = 300  # 5 minutes
+
+# P0-B (R0-31): Throttle sliding TTL refreshes to at most once per half-TTL
+# per key per worker so continuously polling valid keys stay warm (avoiding
+# periodic anonymous-bucket downgrades and auto-ban accumulation) without
+# adding a Redis EXPIRE RTT on every request.
+_API_KEY_TTL_REFRESH_THROTTLE: TTLCache[str, bool] = TTLCache(
+    maxsize=4096,
+    ttl=max(1, API_KEY_CACHE_TTL // 2),
+)
 
 #: Why a cached payload is not a grant. ``""`` means it IS one.
 Refusal = Literal["", "revoked", "expired", "not_yet_valid"]
@@ -192,7 +203,8 @@ async def resolve_api_key_identity(api_key: str) -> ApiKeyIdentity | None:
     """
     current_digest, legacy_digest = token_digest_candidates(api_key)
     for digest in (current_digest, legacy_digest):
-        cached = await cache_client.get(api_key_cache_key(digest))
+        cache_key = api_key_cache_key(digest)
+        cached = await cache_client.get(cache_key)
         if cached is None:
             continue
         try:
@@ -201,6 +213,12 @@ async def resolve_api_key_identity(api_key: str) -> ApiKeyIdentity | None:
             continue
         grant = read_cached_grant(parsed)
         if grant.identity is not None:
+            # P0-B (R0-31): Refresh TTL for active valid keys (never tombstones
+            # or refusals) at most once per half-TTL so active integrations do
+            # not periodically drop into the anonymous bucket / auto-ban path.
+            if cache_key not in _API_KEY_TTL_REFRESH_THROTTLE:
+                _API_KEY_TTL_REFRESH_THROTTLE[cache_key] = True
+                await cache_client.expire(cache_key, API_KEY_CACHE_TTL)
             return grant.identity
         if grant.refusal:
             return None

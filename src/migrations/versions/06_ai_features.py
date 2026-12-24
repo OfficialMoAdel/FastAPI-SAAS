@@ -70,9 +70,9 @@ def upgrade() -> None:
         sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
         sa.Column("user_id", sa.Integer(), nullable=False),
         sa.Column("tenant_id", sa.UUID(), nullable=False),
-        sa.Column("model", sa.String(length=128), nullable=False, server_default=sa.text("'gpt-4'")),
+        sa.Column("model", sa.String(length=128), nullable=False, server_default=sa.text("'gemma3'")),
         sa.Column("temperature", sa.Float(), nullable=False, server_default=sa.text("0.7")),
-        sa.Column("max_tokens", sa.Integer(), nullable=False, server_default=sa.text("4096")),
+        sa.Column("max_tokens", sa.Integer(), nullable=False, server_default=sa.text("2048")),
         sa.Column("system_prompt", sa.Text(), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=True),
@@ -81,11 +81,12 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(
             ["tenant_id"], ["tenants.id"], name=op.f("fk_ai_settings_tenant_id"), ondelete="CASCADE"
         ),
+        sa.UniqueConstraint("tenant_id", "user_id", name="uq_ai_settings_tenant_user"),
         sa.CheckConstraint("temperature >= 0.0 AND temperature <= 2.0", name=op.f("ck_ai_settings_temperature_valid")),
         sa.CheckConstraint("max_tokens >= 1 AND max_tokens <= 32000", name=op.f("ck_ai_settings_max_tokens_valid")),
     )
     op.create_index(op.f("ix_ai_settings_tenant_id"), "ai_settings", ["tenant_id"])
-    op.create_index("ix_ai_settings_user_id", "ai_settings", ["user_id"], unique=True)
+    op.create_index("ix_ai_settings_user_id", "ai_settings", ["user_id"], unique=False)
     # ===== AI_TOKEN_USAGE =====
     op.create_table(
         "ai_token_usage",

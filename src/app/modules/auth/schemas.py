@@ -389,7 +389,13 @@ class StepUpIssueRequest(BaseModel):
 
     password: str | None = Field(default=None, min_length=1, max_length=256)
     totp_token: str | None = Field(default=None, min_length=6, max_length=6, pattern=r"^\d{6}$")
-    backup_code: str | None = Field(default=None, min_length=8, max_length=16)
+    # P0-B (R1-83): Current 80-bit backup codes are 26 chars (BC-XXXXX-XXXXX-XXXXX-XXXXX).
+    backup_code: str | None = Field(default=None, min_length=8, max_length=32)
+
+    @field_validator("backup_code")
+    @classmethod
+    def normalize_backup_code(cls, v: str | None) -> str | None:
+        return _normalize_backup_code(v)
 
 
 class StepUpTokenResponse(BaseModel):

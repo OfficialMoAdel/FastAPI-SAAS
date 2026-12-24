@@ -295,7 +295,7 @@ class CircuitBreakerRegistry:
         count = len(self._breakers)
         logger.info("circuit_breakers_reset_all", count=count)
         if broadcast:
-            await _circuit_breaker_reset_channel.publish("*")
+            await _circuit_breaker_reset_channel.publish(_RESET_ALL_TOKEN)
         return count
 
     def get_stats(self) -> dict[str, Any]:
@@ -362,14 +362,24 @@ class CircuitBreakerRegistry:
 # Global singleton registry instance
 _registry: CircuitBreakerRegistry | None = None
 
-# P2-4 (23.4): Cross-worker Pub/Sub channel for administrative circuit-breaker resets.
+# P2-4 (23.4) + P0-C (R1-78/R1-41): Cross-worker Pub/Sub channel for
+# administrative circuit-breaker resets. Uses a dedicated reset-all token
+# instead of ``"*"`` (which InvalidationChannel emits on reconnect flushes)
+# and disables reconnect flushing so Redis blips never close OPEN breakers.
 _CIRCUIT_BREAKER_RESET_CHANNEL = "circuit_breaker:reset"
+_RESET_ALL_TOKEN = "ALL"
 
 
 def _on_circuit_breaker_reset_message(payload: str) -> None:
-    """Handle a cross-worker circuit breaker reset message."""
-    registry = get_registry()
+    """Handle a cross-worker circuit breaker reset message.
+
+    Ignores empty strings and ``"*"`` reconnect-flush signals so transient
+    Redis reconnects never close OPEN circuit breakers across workers.
+    """
     if not payload or payload == "*":
+        return
+    registry = get_registry()
+    if payload == _RESET_ALL_TOKEN:
         registry.reset_all_local()
     else:
         registry.reset_local(payload)
@@ -381,6 +391,7 @@ _circuit_breaker_reset_channel = register_l1_channel(
         channel=_CIRCUIT_BREAKER_RESET_CHANNEL,
         on_message=_on_circuit_breaker_reset_message,
         logger_name="circuit_breaker_reset",
+        flush_on_reconnect=False,
     ),
 )
 

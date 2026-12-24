@@ -282,8 +282,8 @@ def test_there_is_exactly_one_migration_head() -> None:
     checks the count cannot notice that it selected the wrong end of the chain.
     """
     heads = migration_heads()
-    assert heads == ["10_p1e_schema_reconciliation"], (
-        f"expected the head to be 10_p1e_schema_reconciliation, found {heads}"
+    assert heads == ["08_enable_rls_policies"], (
+        f"expected the head to be 08_enable_rls_policies, found {heads}"
     )
 
 
@@ -427,8 +427,8 @@ def test_the_creating_layer_itself_declares_the_string_columns() -> None:
     which is the earliest a reader can be warned.
     """
     heads = migration_heads()
-    assert heads == ["10_p1e_schema_reconciliation"], (
-        f"expected exactly one migration head (10_p1e_schema_reconciliation), found {heads}"
+    assert heads == ["08_enable_rls_policies"], (
+        f"expected exactly one migration head (08_enable_rls_policies), found {heads}"
     )
 
     for column in QUIET_HOURS_COLUMNS:

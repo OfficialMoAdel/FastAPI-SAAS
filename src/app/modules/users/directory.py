@@ -92,7 +92,11 @@ class UserDirectory:
         # be overwritten by this in-flight read.
         epoch_before = get_auth_info_epoch()
         user_with_tier = await crud_users.get_user_with_tier_eager(
-            db=self.db, username=username, email=email, tenant_id=tenant_id
+            db=self.db,
+            username=username,
+            email=email,
+            tenant_id=tenant_id,
+            exclude_revoked_membership=True,
         )
         if not user_with_tier:
             return None

@@ -293,10 +293,15 @@ async def chat_completion_stream(
             data = str(json_dumps(error, as_str=True))
             yield f"data: {data}\n\n"
 
-    # P2-4 (9.4): Forward X-RateLimit-* headers populated on ``response`` by
-    # RateLimitedUser onto the StreamingResponse (returning a custom Response
-    # subclass otherwise discards dependency-mutated response.headers).
-    stream_headers = dict(response.headers)
+    # P2-4 (9.4) + P0-C (R1-82): Forward ONLY rate-limit headers from the
+    # injected Response onto StreamingResponse. Copying ``dict(response.headers)``
+    # verbatim carries Starlette's default ``content-length: 0``, causing clients
+    # and proxies to truncate SSE streams at 0 bytes.
+    stream_headers = {
+        key: value
+        for key, value in response.headers.items()
+        if key.lower().startswith("x-ratelimit-") or key.lower() == "retry-after"
+    }
     stream_headers.update(
         {
             "Cache-Control": "no-cache",

@@ -9,7 +9,7 @@ post-authentication is owned by :meth:`TokenIssuer.issue_session`.
 
 import asyncio
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -94,8 +94,11 @@ class TokenIssuer:
         """
         # A3: mint ONE stable sid per session up front so access and refresh
         # tokens share it (copy data to avoid mutating caller's dict).
+        # P0-B (R1-80): mint an immutable interactive-login ``auth_time`` once
+        # here so refresh rotation can carry it without resetting step-up freshness.
         data_copy = dict(token_data)
         data_copy.setdefault("sid", str(uuid4()))
+        data_copy.setdefault("auth_time", datetime.now(UTC).timestamp())
         access_token_expires = timedelta(minutes=settings.crypt.ACCESS_TOKEN_EXPIRE_MINUTES)
         return await asyncio.gather(
             create_access_token(data=data_copy, expires_delta=access_token_expires),
@@ -125,9 +128,14 @@ class TokenIssuer:
         """
         carried = {
             key: old_refresh_payload[key]
-            for key in ("sid", "absolute_exp", "iat")
+            for key in ("sid", "absolute_exp", "iat", "auth_time")
             if old_refresh_payload.get(key) is not None
         }
+        # Back-compat for pre-rollout refresh tokens minted before ``auth_time``:
+        # refresh tokens preserve their original login ``iat`` across rotations,
+        # so promote it to ``auth_time`` without ever minting a fresh timestamp.
+        if "auth_time" not in carried and "iat" in carried:
+            carried["auth_time"] = carried["iat"]
         access_token_expires = timedelta(minutes=settings.crypt.ACCESS_TOKEN_EXPIRE_MINUTES)
         return await asyncio.gather(
             create_access_token(data={**token_data, **carried}, expires_delta=access_token_expires),

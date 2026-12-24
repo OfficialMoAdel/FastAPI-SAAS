@@ -284,9 +284,9 @@ class TestP1351MultiFactorStepUpToken:
     @pytest.mark.asyncio
     async def test_passwordless_user_with_fresh_auth_can_issue_step_up_token_while_stale_session_rejected(self) -> None:
         fresh_req = MagicMock()
-        fresh_req.state = SimpleNamespace(jwt_payload={"jti": "jti-sso-1", "iat": time.time() - 30})
+        fresh_req.state = SimpleNamespace(jwt_payload={"jti": "jti-sso-1", "auth_time": time.time() - 30})
         stale_req = MagicMock()
-        stale_req.state = SimpleNamespace(jwt_payload={"jti": "jti-sso-2", "iat": time.time() - 900})
+        stale_req.state = SimpleNamespace(jwt_payload={"jti": "jti-sso-2", "auth_time": time.time() - 900})
 
         with (
             patch("src.app.core.security.budgets.check", AsyncMock()),

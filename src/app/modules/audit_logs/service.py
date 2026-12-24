@@ -808,12 +808,22 @@ async def _execute_flush_with_isolation(
 
 
 def _is_audit_data_error(exc: BaseException) -> bool:
-    """Return True for deterministic DB constraint/data errors (poison rows), False for outages."""
-    from sqlalchemy.exc import DataError, IntegrityError, OperationalError, StatementError
+    """Return True for deterministic DB constraint/data errors (poison rows), False for outages.
 
-    if isinstance(exc, OperationalError):
+    P0-C (R0-32): ``StatementError`` is the superclass of ``DBAPIError`` (which
+    includes ``InterfaceError``, ``InternalError``, ``OperationalError``, etc.).
+    Treat only ``IntegrityError`` / ``DataError`` and pure non-DBAPI
+    ``StatementError`` (SQLAlchemy bind/parameter errors) as deterministic
+    poison-row errors so transient driver/connection failures are repushed
+    intact instead of being quarantined to the DLQ.
+    """
+    from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, StatementError
+
+    if isinstance(exc, IntegrityError | DataError):
+        return True
+    if isinstance(exc, DBAPIError):
         return False
-    return isinstance(exc, IntegrityError | DataError | StatementError)
+    return isinstance(exc, StatementError)
 
 
 async def _isolate_poison_audit_rows(
@@ -828,7 +838,7 @@ async def _isolate_poison_audit_rows(
     outage prevented isolation (signalling the caller to repush the batch intact).
     """
     from sqlalchemy import insert
-    from sqlalchemy.exc import DataError, IntegrityError, OperationalError, SQLAlchemyError, StatementError
+    from sqlalchemy.exc import SQLAlchemyError
 
     poison_payloads: list[Any] = []
     inserted_rows = 0
@@ -845,9 +855,9 @@ async def _isolate_poison_audit_rows(
                 await session.execute(insert(AuditLog).values(rows))
             inserted_rows += len(rows)
             return
-        except OperationalError:
-            raise
-        except (IntegrityError, DataError, StatementError) as row_err:
+        except SQLAlchemyError as row_err:
+            if not _is_audit_data_error(row_err):
+                raise
             if len(rows) == 1:
                 poison_payloads.append(raws[0])
                 logger.error(
@@ -866,6 +876,9 @@ async def _isolate_poison_audit_rows(
             await session.commit()
     except SQLAlchemyError as err:
         logger.error("audit_log_poison_isolation_aborted", error=str(err))
+        # P0-C (R0-22): Always roll back the outer transaction so already-released
+        # savepoint slices do not remain pending on caller-supplied sessions.
+        await session.rollback()
         return None
 
     if poison_payloads:

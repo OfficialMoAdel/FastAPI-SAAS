@@ -169,6 +169,8 @@ class SSOService:
         provider: str,
         user_info: Any,
         tenant_id: UUID,
+        *,
+        expected_user_id: int | None = None,
     ) -> Any | None:
         """Migrate a Microsoft connection from the Graph object id to OIDC ``sub``.
 
@@ -179,16 +181,46 @@ class SSOService:
         would fall into the email-collision branch — indistinguishable from a
         real takeover attempt.
 
-        P0-B (8.2) security invariants:
-        - Requires explicit ``user_info.email_verified is True`` (from a
-          signature- and issuer-verified ``id_token``). Failed verification or
-          missing claims must never relink by email.
+        P0-B (8.2 + R0-20 + R0-29 + R0-11) security invariants:
+        - Failed id_token verification (``email_verified is False``) is always
+          rejected (fail closed).
+        - Requires either ``email_verified is True`` OR (for Entra work accounts
+          that omit ``email_verified``/``xms_edov``) a signature- and issuer-
+          verified ``id_token`` ``oid`` that matches the legacy Graph UUID.
+          Absent ``email_verified`` without a verified matching ``oid`` never
+          relinks.
         - Only upgrades rows whose stored ``provider_user_id`` is a legacy Graph
           UUID; modern OIDC pairwise ``sub`` rows can never be overwritten.
-        - When ``user_info.oid`` is present from the verified ``id_token``, it
-          must match the legacy Graph object id (case-insensitively).
+        - When ``user_info.oid`` is present from the verified ``id_token``, its
+          canonical ``UUID`` value must match the legacy Graph object id.
+        - When ``expected_user_id`` is provided (``connect_mode``), ownership is
+          validated BEFORE mutating or committing the legacy row.
         """
-        if getattr(user_info, "email_verified", None) is not True:
+        email_verified = getattr(user_info, "email_verified", None)
+        if email_verified is False:
+            logger.warning(
+                "sso_microsoft_relink_rejected_unverified_email",
+                provider=provider,
+                tenant_id=str(tenant_id),
+            )
+            return None
+
+        raw_oid = getattr(user_info, "oid", None)
+        verified_oid_uuid: UUID | None = None
+        if isinstance(raw_oid, str) and raw_oid.strip():
+            try:
+                verified_oid_uuid = UUID(raw_oid.strip())
+            except ValueError:
+                logger.warning(
+                    "sso_microsoft_relink_rejected_invalid_oid",
+                    provider=provider,
+                    tenant_id=str(tenant_id),
+                )
+                return None
+
+        # Never relink on an absent email_verified claim unless a verified
+        # id_token ``oid`` is present to prove identity against the legacy UUID.
+        if email_verified is not True and verified_oid_uuid is None:
             logger.warning(
                 "sso_microsoft_relink_rejected_unverified_email",
                 provider=provider,
@@ -214,16 +246,23 @@ class SSOService:
             )
             return None
 
-        verified_oid = getattr(user_info, "oid", None)
-        if isinstance(verified_oid, str) and verified_oid:
-            if verified_oid.lower() != str(legacy.provider_user_id).lower():
-                logger.warning(
-                    "sso_microsoft_relink_rejected_oid_mismatch",
-                    provider=provider,
-                    connection_id=getattr(legacy, "id", None),
-                    tenant_id=str(tenant_id),
-                )
-                return None
+        legacy_uuid = UUID(str(legacy.provider_user_id))
+        if verified_oid_uuid is not None and verified_oid_uuid != legacy_uuid:
+            logger.warning(
+                "sso_microsoft_relink_rejected_oid_mismatch",
+                provider=provider,
+                connection_id=getattr(legacy, "id", None),
+                tenant_id=str(tenant_id),
+            )
+            return None
+
+        # P0-B (R0-20): Validate connect-mode ownership BEFORE mutating or
+        # committing the legacy row so a caller cannot re-point another user's
+        # row to their own OIDC ``sub`` before the ownership check rejects them.
+        if expected_user_id is not None and legacy.user_id != expected_user_id:
+            raise ValidationError(
+                f"This {provider.title()} account is already connected to another user"
+            )
 
         # If the sub already belongs to another row, the two identities
         # really are distinct; leave the collision path to reject.
@@ -478,30 +517,37 @@ class SSOService:
                     provider_user_id=user_info.provider_user_id,
                     tenant_id=current_tenant.id,
                 )
-                # A3 migration + P0-B (8.2): connections linked before the switch to OIDC
-                # still store the Graph object id, not the pairwise ``sub``. Only attempt
-                # email-based relinking when Microsoft's verified id_token explicitly
-                # asserted ``email_verified is True``.
+                found_user_data = None
+                connect_mode = extra_data.get("connect_mode", False)
+                connect_user_id = extra_data.get("user_id")
+                if connect_mode and not connect_user_id:
+                    raise ValidationError("Missing user ID for connect mode")
+
+                # A3 migration + P0-B (8.2 + R0-20 + R0-29): connections linked before
+                # the switch to OIDC still store the Graph object id, not pairwise ``sub``.
+                # Allow relink when Microsoft's verified id_token asserted
+                # ``email_verified is True`` OR (Entra work accounts with absent claim)
+                # carries a verified ``oid`` that matches the legacy Graph UUID.
+                email_verified_claim = getattr(user_info, "email_verified", None)
+                has_verified_oid = isinstance(getattr(user_info, "oid", None), str) and bool(
+                    getattr(user_info, "oid", "").strip()
+                )
                 if (
                     connection is None
                     and provider == SSOProvider.MICROSOFT
                     and user_info.email
-                    and getattr(user_info, "email_verified", None) is True
+                    and email_verified_claim is not False
+                    and (email_verified_claim is True or has_verified_oid)
                 ):
                     connection = await self._relink_microsoft_connection(
                         db,
                         provider,
                         user_info,
                         current_tenant.id,
+                        expected_user_id=connect_user_id if connect_mode else None,
                     )
 
-                found_user_data = None
-                connect_mode = extra_data.get("connect_mode", False)
-                connect_user_id = extra_data.get("user_id")
-
                 if connect_mode:
-                    if not connect_user_id:
-                        raise ValidationError("Missing user ID for connect mode")
 
                     if connection:
                         if connection.user_id != connect_user_id:

@@ -49,7 +49,6 @@ _PG_MANAGED_INDEXES: frozenset[str] = frozenset(
         "idx_delivery_tenant_status_created",
         "idx_files_tenant_created",
         "idx_notifications_tenant_created_id",
-        "idx_tenants_slug_lower",
         "idx_user_preferences_preferences_gin",
         "idx_user_preferences_quiet_hours",
         "idx_user_tenant_active",
@@ -62,6 +61,11 @@ _PG_MANAGED_INDEXES: frozenset[str] = frozenset(
         "ix_webhook_events_abandoned",
         "uq_billing_records_stripe_invoice",
         "uq_billing_records_stripe_refund",
+        "uq_tenant_invitations_pending_tenant_email",
+        "uq_tenant_memberships_user_default",
+        "uq_tenants_lower_slug",
+        "uq_user_email_tenant",
+        "uq_user_username_tenant",
     }
 )
 

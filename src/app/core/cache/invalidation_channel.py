@@ -25,10 +25,13 @@ class InvalidationChannel:
         channel: str,
         on_message: Callable[[str], None],
         logger_name: str | None = None,
+        *,
+        flush_on_reconnect: bool = True,
     ) -> None:
         self.channel = channel
         self.on_message = on_message
         self._logger = get_logger(logger_name or __name__)
+        self._flush_on_reconnect = flush_on_reconnect
         self._task: asyncio.Task[None] | None = None
 
     async def publish(self, payload: str | None = None) -> None:
@@ -127,7 +130,7 @@ class InvalidationChannel:
                 try:
                     await pubsub.subscribe(self.channel)
                     backoff = 0.5
-                    if needs_reconnect_flush:
+                    if needs_reconnect_flush and self._flush_on_reconnect:
                         try:
                             self.on_message("*")
                         except (ValueError, TypeError, KeyError, RuntimeError) as cb_err:

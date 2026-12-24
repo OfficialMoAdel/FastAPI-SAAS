@@ -1,6 +1,7 @@
 """Email provider interface and SMTP / InMemory integration clients."""
 
 import asyncio
+import time
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass
@@ -122,9 +123,20 @@ class _SMTPConnectionPool:
         self._idle: deque[tuple[SMTP, float]] = deque()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._semaphore: asyncio.Semaphore | None = None
+        # P0-C (R0-30/R0-04): Track the owning semaphore per checked-out
+        # connection so release()/discard() are idempotent and never release
+        # a permit onto a different loop's semaphore after an event-loop swap.
+        self._checked_out: dict[int, asyncio.Semaphore] = {}
 
-    def _ensure_loop_semaphore(self, loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
-        if self._semaphore is None or self._loop is not loop:
+    async def _ensure_loop_semaphore(self, loop: asyncio.AbstractEventLoop) -> asyncio.Semaphore:
+        if self._loop is not loop:
+            stale = list(self._idle)
+            self._idle.clear()
+            for conn, _released_at in stale:
+                await _close_quietly(conn)
+            self._loop = loop
+            self._semaphore = asyncio.Semaphore(self._max_connections)
+        elif self._semaphore is None:
             self._semaphore = asyncio.Semaphore(self._max_connections)
         return self._semaphore
 
@@ -140,20 +152,10 @@ class _SMTPConnectionPool:
         - Drops idle connections older than ``max_idle_age`` and probes
           connections idle for at least ``noop_after_idle`` via ``NOOP``.
         """
-        import time
-
         from aiosmtplib import SMTP, SMTPException
 
         loop = asyncio.get_running_loop()
-        if self._loop is not loop:
-            stale = list(self._idle)
-            self._idle.clear()
-            for conn, _released_at in stale:
-                await _close_quietly(conn)
-            self._loop = loop
-            self._semaphore = asyncio.Semaphore(self._max_connections)
-
-        semaphore = self._ensure_loop_semaphore(loop)
+        semaphore = await self._ensure_loop_semaphore(loop)
         await semaphore.acquire()
         acquired_conn = False
         try:
@@ -165,11 +167,20 @@ class _SMTPConnectionPool:
                     await _close_quietly(conn)
                     continue
                 if idle_for >= self._noop_after_idle:
+                    # P0-C (R0-10): Always close popped idle connections if NOOP
+                    # fails or is interrupted by BaseException (e.g. CancelledError).
+                    noop_ok = False
                     try:
                         await conn.noop()
+                        noop_ok = True
                     except (SMTPException, OSError, TimeoutError):
-                        await _close_quietly(conn)
+                        pass
+                    finally:
+                        if not noop_ok:
+                            await _close_quietly(conn)
+                    if not noop_ok:
                         continue
+                self._checked_out[id(conn)] = semaphore
                 acquired_conn = True
                 return conn
 
@@ -185,6 +196,7 @@ class _SMTPConnectionPool:
                 timeout=self._connect_timeout,
             )
             await conn.connect()
+            self._checked_out[id(conn)] = semaphore
             acquired_conn = True
             return conn
         finally:
@@ -193,24 +205,25 @@ class _SMTPConnectionPool:
 
     async def release(self, conn: "SMTP") -> None:
         """Return a healthy connection to the pool, or close it, and release the concurrency slot."""
-        import time
-
+        owner_sem = self._checked_out.pop(id(conn), None)
+        if owner_sem is None:
+            return
         try:
             if not conn.is_connected or len(self._idle) >= self._max_idle:
                 await _close_quietly(conn)
                 return
             self._idle.append((conn, time.monotonic()))
         finally:
-            if self._semaphore is not None:
-                self._semaphore.release()
+            owner_sem.release()
 
     async def discard(self, conn: "SMTP") -> None:
         """Close a connection without returning it to the pool and release the concurrency slot."""
+        owner_sem = self._checked_out.pop(id(conn), None)
         try:
             await _close_quietly(conn)
         finally:
-            if self._semaphore is not None:
-                self._semaphore.release()
+            if owner_sem is not None:
+                owner_sem.release()
 
     async def close_all(self) -> None:
         """Close all idle connections currently held in the pool."""
@@ -317,17 +330,15 @@ class SMTPProvider(EmailProvider):
             conn = await self._pool.acquire(self)
             try:
                 await conn.send_message(msg)
-            except Exception:  # noqa: BLE001 - deliberate: discard must run, then the error re-raises
-                # DELIBERATE (muse 22 triage). Two things must both happen, in
-                # order: a connection whose send failed has UNKNOWN session
-                # state (a partial DATA command may have been accepted), so it
-                # must never go back into the idle pool, and the original
-                # error must still reach the handler below. Catching broad is
-                # what guarantees the discard runs even for a failure we did
-                # not anticipate; the bare `raise` on the next line is what
-                # keeps the error intact. Narrowing to an SMTP exception list
-                # would leak a mid-DATA connection back into the pool, where
-                # the next send reuses a connection with unknown state.
+            except BaseException:  # noqa: BLE001 - deliberate: discard must run (including CancelledError) to return the semaphore permit, then re-raise
+                # DELIBERATE (muse 22 triage + P0-C R0-30). Two things must both
+                # happen, in order: a connection whose send failed or was cancelled
+                # has UNKNOWN session state (a partial DATA command may have been
+                # accepted), so it must never go back into the idle pool and its
+                # semaphore permit must be returned; then the original error or
+                # CancelledError must still propagate. Catching BaseException
+                # guarantees discard runs on asyncio.CancelledError as well so
+                # cancelled sends never leak pool permits and wedge email delivery.
                 await self._pool.discard(conn)
                 raise
             await self._pool.release(conn)

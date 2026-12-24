@@ -1,7 +1,7 @@
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
@@ -103,6 +103,7 @@ class CRUDUser(TenantAwareCRUD[User, UserCreateInternal, UserUpdate, UserUpdateI
         email: str | None = None,
         require_active: bool = False,
         tenant_id: int | str | UUID | None = None,
+        exclude_revoked_membership: bool = False,
     ) -> dict[str, Any] | None:
         """Get user with tier in single query using LEFT JOIN.
 
@@ -144,6 +145,21 @@ class CRUDUser(TenantAwareCRUD[User, UserCreateInternal, UserUpdate, UserUpdateI
         stmt = select(User).options(joinedload(User.tier)).where(lookup_clause, User.is_deleted.is_(False))
         if require_active:
             stmt = stmt.where(User.is_active.is_(True))
+        if exclude_revoked_membership:
+            # P0-B (R0-27): Removing a user from their home tenant transitions their
+            # TenantMembership row to REVOKED while keeping User.tenant_id intact for
+            # FK/audit history. Enforce that explicit non-active block row on primary
+            # home-tenant auth resolution so removed users cannot log back in.
+            from src.app.modules.tenants.models import TenantMembership
+
+            revoked_home_membership = exists(
+                select(1).where(
+                    TenantMembership.user_id == User.id,
+                    TenantMembership.tenant_id == User.tenant_id,
+                    TenantMembership.status != "active",
+                )
+            )
+            stmt = stmt.where(~revoked_home_membership)
         scope = ExplicitTenant(tenant_id, reason='legacy-criterion:User') if tenant_id is not None else None
         result = await execute_scoped(stmt, db=db, model=User, scope=scope)
         user = result.unique().scalar_one_or_none()

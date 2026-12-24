@@ -306,10 +306,14 @@ class ChatCompletionService:
         async def _fallback_call() -> dict[str, Any]:
             fb = await self._fallback_candidate()
             if fb is not None:
-                log.warning("Primary AI provider failed after retries, attempting fallback provider")
+                fb_model = self._resolve_fallback_model(fb, model)
+                log.warning(
+                    "Primary AI provider failed after retries, attempting fallback provider",
+                    fallback_model=fb_model,
+                )
                 return await with_retry(
                     lambda: self._invoke_chat(
-                        fb, model, turn.history, turn.temperature, turn.max_tokens, turn.system_prompt
+                        fb, fb_model, turn.history, turn.temperature, turn.max_tokens, turn.system_prompt
                     ),
                     max_attempts=3,
                     delay_seconds=0.5,
@@ -410,6 +414,7 @@ class ChatCompletionService:
         response_chunks: list[str] = []
         token_count = None
         active_provider_name = str(getattr(self.provider, "provider_name", "unknown"))
+        active_model = model
         current_tenant = get_tenant()
 
         try:
@@ -427,14 +432,17 @@ class ChatCompletionService:
                 # Never trigger fallback after partial chunks were already yielded to the client.
                 fb = await self._fallback_candidate() if not response_chunks else None
                 if fb is not None:
+                    fb_model = self._resolve_fallback_model(fb, model)
                     log.warning(
                         "Primary provider streaming failed before first chunk, attempting fallback",
                         error=str(primary_err),
+                        fallback_model=fb_model,
                     )
                     active_provider_name = str(getattr(fb, "provider_name", active_provider_name))
+                    active_model = fb_model
                     try:
                         async for chunk in self._invoke_chat_stream(
-                            fb, model, turn.history, turn.temperature, turn.max_tokens, turn.system_prompt
+                            fb, fb_model, turn.history, turn.temperature, turn.max_tokens, turn.system_prompt
                         ):
                             content = chunk.get("content", "")
                             if content:
@@ -446,7 +454,7 @@ class ChatCompletionService:
                         log.error("Fallback streaming also failed", error=str(fallback_err))
                         err_code = getattr(fallback_err, "error_code", "streaming_error")
                         err_msg = getattr(fallback_err, "message", str(fallback_err))
-                        raise ChatCompletionError(err_msg, err_code, model) from fallback_err
+                        raise ChatCompletionError(err_msg, err_code, fb_model) from fallback_err
                 else:
                     err_code = getattr(primary_err, "error_code", "streaming_error")
                     err_msg = getattr(primary_err, "message", str(primary_err))
@@ -479,7 +487,7 @@ class ChatCompletionService:
                     tenant_id_val = getattr(tenant_ctx, "id", None)
                     log_token_usage(
                         provider=provider_label,
-                        model=model,
+                        model=active_model,
                         prompt_tokens=prompt_toks,
                         completion_tokens=completion_toks,
                         user_id=user_id,
@@ -508,7 +516,7 @@ class ChatCompletionService:
                                     await AITokenUsageService.save_token_usage(
                                         usage_db,
                                         provider=provider_label,
-                                        model=model,
+                                        model=active_model,
                                         prompt_tokens=prompt_toks,
                                         completion_tokens=completion_toks,
                                         user_id=user_id,

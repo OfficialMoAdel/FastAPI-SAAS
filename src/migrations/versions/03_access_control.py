@@ -138,6 +138,16 @@ def upgrade() -> None:
     op.create_index("ix_tenant_invitations_invited_by_user_id", "tenant_invitations", ["invited_by_user_id"])
     op.create_index("ix_tenant_invitations_token_hash", "tenant_invitations", ["token_hash"], unique=True)
     op.create_index("idx_tenant_invitations_tenant_email", "tenant_invitations", ["tenant_id", "email"])
+    # P1-5 (11.3): Prevent concurrent duplicate pending invitations for the
+    # same (tenant_id, lower(email)) pair at the database level.
+    op.create_index(
+        "uq_tenant_invitations_pending_tenant_email",
+        "tenant_invitations",
+        ["tenant_id", sa.text("lower(email)")],
+        unique=True,
+        postgresql_where=sa.text("accepted_at IS NULL AND revoked_at IS NULL"),
+        sqlite_where=sa.text("accepted_at IS NULL AND revoked_at IS NULL"),
+    )
 
     # ===== TENANT_MEMBERSHIPS (P4.4.4: Multi-Org Membership) =====
     op.create_table(
@@ -167,6 +177,15 @@ def upgrade() -> None:
     op.create_index("ix_tenant_memberships_role_id", "tenant_memberships", ["role_id"])
     op.create_index("idx_tenant_memberships_user_status", "tenant_memberships", ["user_id", "status"])
     op.create_index("idx_tenant_memberships_tenant_status", "tenant_memberships", ["tenant_id", "status"])
+    # P1-E (37.3): Guarantee at most one default workspace per user.
+    op.create_index(
+        "uq_tenant_memberships_user_default",
+        "tenant_memberships",
+        ["user_id"],
+        unique=True,
+        postgresql_where=sa.text("is_default = true"),
+        sqlite_where=sa.text("is_default = 1"),
+    )
 
     # ===== API_KEYS =====
     op.create_table(

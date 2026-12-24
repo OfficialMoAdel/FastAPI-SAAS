@@ -451,7 +451,7 @@ async def invalidate_user_sessions(
     flush_permissions: bool = False,
     commit: bool = True,
     explicit_token_version: int | None = None,
-) -> None:
+) -> dict[Any, int]:
     """Invalidate all active sessions and cached state for one or more users.
 
     This is the ONE public seam for session invalidation. Callers state *why*
@@ -465,7 +465,7 @@ async def invalidate_user_sessions(
     - optional RBAC permission cache flush
     """
     if users is None:
-        return
+        return {}
 
     if not isinstance(users, list | tuple | set | Sequence) or isinstance(users, str | bytes | dict):
         users_list = [users]
@@ -473,7 +473,7 @@ async def invalidate_user_sessions(
         users_list = list(users)
 
     if not users_list:
-        return
+        return {}
 
     extracted_users, affected_ids, is_raw_id = await _extract_user_records(db, users_list, tenant_id)
     if not extracted_users:
@@ -483,7 +483,7 @@ async def invalidate_user_sessions(
             await db.commit()
         if flush_permissions and affected_ids:
             await _flush_permissions(affected_ids, tenant_id)
-        return
+        return {}
 
     # 1. SQL bump if credential/security affecting
     bump = should_bump_token_version(reason)
@@ -527,6 +527,12 @@ async def invalidate_user_sessions(
                 await session_manager.invalidate_all_sessions(uid)
             except (RedisError, OSError, TimeoutError, RuntimeError) as exc:
                 logger.warning("session_manager_invalidate_all_failed", user_id=uid, error=str(exc))
+
+    if fresh_token_versions is not None:
+        return dict(fresh_token_versions)
+    if explicit_token_version is not None:
+        return dict.fromkeys(affected_ids, explicit_token_version)
+    return {}
 
 __all__ = [
     "InvalidationReason",

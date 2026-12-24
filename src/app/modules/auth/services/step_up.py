@@ -145,6 +145,17 @@ def verify_step_up_token(
     return payload
 
 
+async def _user_has_totp_mfa(db: Any, user_id: int) -> bool:
+    """Return True when the user has an active TOTP MFA method enrolled."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    if not isinstance(db, AsyncSession):
+        return False
+    from src.app.modules.auth.services.mfa import MFAService
+
+    return await MFAService().is_mfa_enabled(user_id=user_id, db=db)
+
+
 async def issue_step_up_for_user(
     *,
     db: Any,
@@ -204,7 +215,10 @@ async def issue_step_up_for_user(
                 if not session_jti:
                     session_jti = str(decoded.get("jti") or decoded.get("sid") or "")
 
-    auth_ts = (jwt_payload.get("auth_time") or jwt_payload.get("iat")) if isinstance(jwt_payload, dict) else None
+    # P0-B (R1-80): ``iat`` is re-minted on every access-token refresh rotation,
+    # so it is NOT a login-freshness signal. Require the immutable interactive
+    # login ``auth_time`` claim and fail closed when absent.
+    auth_ts = jwt_payload.get("auth_time") if isinstance(jwt_payload, dict) else None
     if not isinstance(auth_ts, int | float):
         raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_missing")
     age = time.time() - float(auth_ts)
@@ -214,6 +228,15 @@ async def issue_step_up_for_user(
     info = await UserDirectory(db).active(id=user_id)
     if not info:
         raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_subject")
+
+    # P0-B (R1-60): Restrict factor-less ``recent_auth`` step-up to genuinely
+    # passwordless accounts (no local password and no TOTP enrolled). Accounts
+    # with a password or TOTP must present an explicit factor.
+    user_dump = info.model_dump()
+    hashed_pw = user_dump.get("hashed_password")
+    has_local_password = isinstance(hashed_pw, str) and bool(hashed_pw) and not hashed_pw.startswith("!")
+    if has_local_password or await _user_has_totp_mfa(db, user_id):
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_factor_required")
 
     return issue_step_up_token(user_id=user_id, session_jti=session_jti, method="recent_auth"), "recent_auth"
 
@@ -298,7 +321,7 @@ async def revoke_user_passkeys(db: Any, user_id: int, tenant_id: Any | None = No
         scope: ExplicitScope | None
         if tenant_id is not None:
             scope = ExplicitTenant(tenant_id=tenant_id, reason="auth:revoke_user_passkeys")
-        elif get_current_tenant() is not None:
+        elif get_current_tenant():
             scope = None
         else:
             scope = Unscoped(reason="auth:revoke_user_passkeys_unscoped")

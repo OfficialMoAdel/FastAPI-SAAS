@@ -138,11 +138,11 @@ class UserService:
         flush_permissions: bool = False,
         commit: bool = True,
         explicit_token_version: int | None = None,
-    ) -> None:
+    ) -> dict[Any, int]:
         """Public seam: invalidate sessions and cache for users."""
         from src.app.modules.users.session_invalidation import invalidate_user_sessions
 
-        await invalidate_user_sessions(
+        return await invalidate_user_sessions(
             self.db,
             users,
             reason,
@@ -608,20 +608,29 @@ class UserService:
                 tenant_id=tenant_id_val,
                 priority=EventPriority.NORMAL,
             )
-        await self.invalidate_sessions(db_user, reason, tenant_id=tenant_id_val, commit=True)
+        fresh_versions = await self.invalidate_sessions(db_user, reason, tenant_id=tenant_id_val, commit=True)
 
         if email_changed or username_changed:
+            # P0-B (R1-84): ``db_user`` is a pre-bump snapshot dict, so reading
+            # its ``token_version`` after a CREDENTIAL_CHANGE bump would seed
+            # Redis with the stale pre-bump version N for 300s and reject newly
+            # minted N+1 tokens. Use the fresh post-bump version from the seam.
+            fresh_version = fresh_versions.get(db_user_id) if isinstance(fresh_versions, dict) else None
+            resolved_version = (
+                fresh_version if fresh_version is not None else get_user_attr(db_user, "token_version", 0)
+            )
             updated_identity = {
                 "id": db_user_id,
                 "email": values.email if email_changed else db_email,
                 "username": values.username if username_changed else db_username,
                 "tenant_id": tenant_id_val,
-                "token_version": get_user_attr(db_user, "token_version", 0),
+                "token_version": resolved_version,
             }
             await self._invalidate_user_cache(
                 updated_identity,
                 bump_token_version=False,
                 reason=InvalidationReason.PROFILE_EDIT,
+                explicit_token_version=fresh_version,
             )
         return {"message": "User updated"}
 
