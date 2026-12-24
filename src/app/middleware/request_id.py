@@ -108,10 +108,9 @@ class RequestIDMiddleware:
         # Store in request state for downstream access
         set_request_id(request.state, request_id)
 
-        # P1-D (34.1): Bind request_id into structlog contextvars so all
-        # downstream service and error logs include it automatically.
-        structlog.contextvars.bind_contextvars(request_id=request_id)
-        try:
+        # P1-D (34.1) / P3-2: Bind request_id into structlog contextvars using
+        # bound_contextvars so any prior outer binding is saved and restored cleanly.
+        with structlog.contextvars.bound_contextvars(request_id=request_id):
             # Log request with ID
             # F-3(a): Guard required. Our level-aware wrapper (`core/logger.py`) allows this check
             # to skip calls and eager kwargs construction when disabled. Without it, requests pay
@@ -125,5 +124,3 @@ class RequestIDMiddleware:
                 )
 
             await self.app(scope, receive, wrap_send_with_request_id(send, request_id))
-        finally:
-            structlog.contextvars.unbind_contextvars("request_id")

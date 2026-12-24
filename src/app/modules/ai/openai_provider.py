@@ -53,16 +53,18 @@ class OpenAIProvider(AIProvider):
         return "openai"
 
     def _get_client(self) -> AsyncClient:
-        """Get or create HTTP client with bounded connection pool (P1-C 29.3)."""
+        """Get or create HTTP client with bounded configurable connection pool (P1-C 29.3 / P3-3)."""
         if self._client is None or getattr(self._client, "is_closed", False):
+            from src.app.core.config import settings
+
             self._client = AsyncClient(
                 base_url=self.base_url,
                 headers={"Authorization": f"Bearer {self.api_key}"},
                 timeout=self.timeout,
                 limits=Limits(
-                    max_connections=100,
-                    max_keepalive_connections=20,
-                    keepalive_expiry=30.0,
+                    max_connections=settings.ai.AI_MAX_CONNECTIONS,
+                    max_keepalive_connections=settings.ai.AI_MAX_KEEPALIVE,
+                    keepalive_expiry=settings.ai.AI_KEEPALIVE_EXPIRY,
                 ),
             )
         return self._client

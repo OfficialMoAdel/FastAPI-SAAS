@@ -377,6 +377,7 @@ class TestMagicLinkOutboxSeam:
         from src.app.modules.auth.services.magic_link import MagicLinkService
 
         service = MagicLinkService.__new__(MagicLinkService)
+        service.db = None  # type: ignore[assignment]
         await service._queue_magic_link_email(
             email="magic@example.com",
             token="raw-token",

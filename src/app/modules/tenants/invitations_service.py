@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.app.core.config import settings
 from src.app.core.db.rls import bypass_rls, rls_context
 from src.app.core.db.scoped import execute_scoped
-from src.app.core.events.notifications import request_notification
+from src.app.core.events.notifications import build_frontend_token_url, request_notification
 from src.app.core.logger import get_logger
 from src.app.core.rbac.dependencies import get_user_permissions
 from src.app.core.security import get_password_hash
@@ -236,8 +236,6 @@ class TenantInvitationService:
         # the SAME ACID transaction via the transactional outbox (`db=self.db`) BEFORE
         # commit; roll back ONCE on any uncommitted exit and only map unique pending
         # invitation conflicts to DuplicateError.
-        from src.app.core.events.notifications import build_frontend_token_url
-
         invite_url = build_frontend_token_url(settings.app.FRONTEND_URL, "/accept-invitation", raw_token)
         committed = False
         try:
@@ -251,7 +249,6 @@ class TenantInvitationService:
                     "role_name": role_name or "",
                 },
                 tenant_id=str(tenant_id),
-                user_id=inviter_user_id,
                 actor_user_id=inviter_user_id,
                 recipient_user_id=None,
                 db=self.db,

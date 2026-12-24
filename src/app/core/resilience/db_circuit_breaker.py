@@ -114,7 +114,9 @@ async def db_circuit_guard() -> AsyncIterator[None]:
         # so the next recovery window can actually probe (otherwise wedge).
         # Only a call that claimed the lease releases it.
         if probe_token is not None:
-            await db_circuit.clear_probe_async(probe_token)
+            # P2-2: Release probe synchronously without an await point so a
+            # cancellation during error handling cannot leak the HALF_OPEN lease.
+            db_circuit.release_probe(probe_token)
         raise
     except BaseException:
         # D6: a CANCELLED operation is a BaseException, so the arm above

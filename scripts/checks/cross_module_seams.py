@@ -26,17 +26,15 @@ disagree.
 
 CONTRACT 2 — the event-bus surface ratchet
 -----------------------------------------
-``src/app/events.py`` registers 14 event names; ``src/app`` publishes 3.
+``src/app/events.py`` registers 15 event names; ``src/app`` publishes 13
+(leaving only the 2 legacy internal bus adapters: ``audit.log`` and
+``webhook.trigger``).
 The bus's failure mode is silence in both directions: an event published to
 no handler is dropped, and a handler registered for an event nobody
 publishes is dead code that reads as live wiring. A *new* dead
 registration is a new silent hole, so the count is a ratchet: it may fall
-(a real migration publishes one) and may not rise.
-
-This is a ratchet, not a gate, on purpose. Making it a gate would require
-deleting 11 handler registrations — a behavioural cutover in the webhook
-and auth paths, which is a migration (recorded as the candidate below),
-not a lint fix.
+(a real migration publishes or retires one) and may not rise above
+``DEAD_SUBSCRIPTION_CEILING`` (currently 2).
 
 Usage:
     uv run python scripts/checks/cross_module_seams.py

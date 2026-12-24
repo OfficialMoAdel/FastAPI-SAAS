@@ -75,4 +75,8 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    from src.app.core.logger import shutdown_logging
+
+    exit_code = asyncio.run(main())
+    shutdown_logging()
+    sys.exit(exit_code)

@@ -186,8 +186,6 @@ class NotificationService:
         actor_user_id: int | None = None,
         recipient_user_id: int | None = None,
     ) -> Notification | None:
-        if actor_user_id is None and recipient_user_id is None:
-            return await self._accept_notification(tenant_id, to_email, template_name, context, user_id)
         return await self._accept_notification(
             tenant_id,
             to_email,
@@ -249,9 +247,13 @@ class NotificationService:
     @staticmethod
     def _validate_override_content(template_name: str, content: str) -> None:
         validate_override_content(template_name, content)
+
     async def create_template_override(
         self, tenant_id: UUID, template_name: str, subject_override: str | None, content: str
     ) -> EmailTemplateOverride:
-        return await _templates.upsert_template_override(self.db, tenant_id, template_name, subject_override, content)
+        return await _templates.upsert_template_override(
+            self.db, tenant_id, template_name, subject_override, content
+        )
+
     async def delete_template_override(self, tenant_id: UUID, template_name: str) -> bool:
         return await _templates.delete_template_override(self.db, tenant_id, template_name)

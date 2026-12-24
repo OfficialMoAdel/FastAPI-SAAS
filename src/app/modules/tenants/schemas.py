@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from src.app.core.tenancy.resolver import RESERVED_TENANT_SLUGS, is_reserved_tenant
 from src.app.modules._base.schemas import BaseCreate, BaseList, BaseReadUUID, BaseUpdate
 
-SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*[a-z0-9]$")
+SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 # P2-A (39.4): Unify reserved slugs with core/tenancy (includes "system").
 RESERVED_SLUGS = frozenset({"host", "admin", "api"}) | RESERVED_TENANT_SLUGS
 

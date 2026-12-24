@@ -457,7 +457,7 @@ class MagicLinkService:
             context={"magic_link_url": magic_link_url},
             tenant_id=tenant_id,
             user_id=user_id,
-            db=getattr(self, "db", None),
+            db=self.db,
         )
 
     async def _discard_magic_link_token(self, manager: PendingTokenStore, token: str) -> None:

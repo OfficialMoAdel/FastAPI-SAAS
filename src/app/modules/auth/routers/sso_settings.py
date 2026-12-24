@@ -121,10 +121,7 @@ async def get_sso_settings(
     """Get SSO settings for a specific provider (superuser only)."""
     from src.app.modules.auth.services.sso_settings import sso_settings_service
 
-    settings = await sso_settings_service.get_settings_by_provider(ctx.db, provider)
-    if not settings:
-        raise ModelNotFoundError("SSO settings", provider, message=f"SSO settings for provider {provider} not found")
-    return settings
+    return await sso_settings_service.get_settings_by_provider(ctx.db, provider)
 
 
 @router.patch(

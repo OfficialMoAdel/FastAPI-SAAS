@@ -13,7 +13,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from typing import TypeVar
+from typing import Literal, TypeVar, overload
 
 from src.app.core.logger import get_logger
 
@@ -156,13 +156,44 @@ async def with_retry[T](
     raise RuntimeError("Unexpected: no exception but retry loop completed")
 
 
+@overload
+async def with_fallback[T](
+    primary_fn: Callable[[], Awaitable[T]],
+    fallback_fn: Callable[[], Awaitable[T]],
+    error_msg: str = "Primary operation failed",
+    log_level: int = logging.WARNING,
+    reraise_on_fallback_failure: Literal[True] = True,
+) -> T: ...
+
+
+@overload
+async def with_fallback[T](
+    primary_fn: Callable[[], Awaitable[T]],
+    fallback_fn: Callable[[], Awaitable[T]],
+    error_msg: str = "Primary operation failed",
+    log_level: int = logging.WARNING,
+    *,
+    reraise_on_fallback_failure: Literal[False],
+) -> T | None: ...
+
+
+@overload
+async def with_fallback[T](
+    primary_fn: Callable[[], Awaitable[T]],
+    fallback_fn: Callable[[], Awaitable[T]],
+    error_msg: str,
+    log_level: int,
+    reraise_on_fallback_failure: Literal[False],
+) -> T | None: ...
+
+
 async def with_fallback[T](
     primary_fn: Callable[[], Awaitable[T]],
     fallback_fn: Callable[[], Awaitable[T]],
     error_msg: str = "Primary operation failed",
     log_level: int = logging.WARNING,
     reraise_on_fallback_failure: bool = True,
-) -> T:
+) -> T | None:
     """Execute primary function with automatic fallback on failure.
 
     Args:
@@ -173,7 +204,7 @@ async def with_fallback[T](
         reraise_on_fallback_failure: Whether to raise if fallback also fails
 
     Returns:
-        Result from primary_fn or fallback_fn
+        Result from primary_fn or fallback_fn (or None if fallback also fails and reraise is False)
     """
     try:
         return await primary_fn()
@@ -194,7 +225,7 @@ async def with_fallback[T](
                 if fallback_error is primary_error:
                     raise fallback_error
                 raise fallback_error from primary_error
-            return None  # type: ignore[return-value]
+            return None
 
 
 def with_fallback_sync[T](

@@ -1028,12 +1028,9 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         rotation_suffix = f"{now.strftime('%Y%m%d')}-{secrets.token_hex(3)}"
         new_name = f"{base_name[:72]} (Rotated {rotation_suffix})"
 
-        # K-R1-02: the rotated name is derived deterministically from the
-        # base name, so rotating a key that was itself produced by a
-        # rotation derives the SAME name and collides with the row already
-        # in the table — ``uq_api_key_name_tenant``. Pre-check mirrors
-        # ``create_api_key``'s pre-check so the caller gets the same 409
-        # instead of a 500.
+        # K-R1-02 / P3-6: Guard against rare same-day random suffix collisions on
+        # ``uq_api_key_name_tenant``. Pre-check mirrors ``create_api_key``'s
+        # pre-check so the caller receives a clean 409 instead of a 500.
         name_taken = await execute_scoped(
             select(APIKey).where(APIKey.name == new_name),
             db=self.db,

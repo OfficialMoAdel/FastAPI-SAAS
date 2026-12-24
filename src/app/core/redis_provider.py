@@ -221,7 +221,9 @@ async def shutdown() -> None:
             logger.warning("arq_pool_close_failed", error=str(e))
         queue.pool = None
 
+    from redis.exceptions import RedisError
+
     try:
         await close_redis_pool()
-    except (OSError, RuntimeError, TimeoutError) as e:
+    except (RedisError, OSError, RuntimeError, TimeoutError) as e:
         logger.warning("redis_pool_disconnect_failed", error=str(e))

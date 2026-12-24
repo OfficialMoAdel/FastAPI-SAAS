@@ -41,6 +41,9 @@ services:
       retries: 3
 
   db:
+    # P2-8: Upgrading from PostgreSQL 13 to 16 is not binary data-directory compatible.
+    # Existing PG 13 deployments MUST run pg_dump/pg_upgrade before switching volumes
+    # or point at a fresh volume (e.g. postgres-data-16) before starting PG 16.
     image: postgres:16
     env_file:
       - ./src/.env

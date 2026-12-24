@@ -171,7 +171,9 @@ def test_34_3_setup_logging_stdout_only_in_prod_and_closes_old_handlers() -> Non
             assert logger_mod._log_listener is not None
             assert len(logger_mod._log_listener.handlers) == 1
             assert logger_mod._log_listener.queue.maxsize == LOG_QUEUE_MAXSIZE  # type: ignore[union-attr]
-            sentinel_handler.close.assert_called_once()
+            # P2-3: Foreign handlers are detached without closing streams owned externally.
+            assert sentinel_handler not in root.handlers
+            sentinel_handler.close.assert_not_called()
 
         with patch.object(logger_mod.settings.app, "LOG_FILE_ENABLED", True):
             setup_logging()

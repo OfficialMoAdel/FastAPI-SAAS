@@ -53,11 +53,29 @@ _STORAGE_PROVIDER_L1_CHANNEL = "storage:provider_l1_invalidate"
 _BACKGROUND_CLOSE_TASKS: set[asyncio.Task[Any]] = set()
 
 
+def _provider_close_errors() -> tuple[type[Exception], ...]:
+    """Return transport and storage SDK errors that may arise during provider close() (P2-4)."""
+    errors: list[type[Exception]] = [OSError, RuntimeError, TimeoutError, ValueError]
+    try:
+        from botocore.exceptions import BotoCoreError, ClientError
+
+        errors.extend([BotoCoreError, ClientError])
+    except ImportError:
+        pass
+    try:
+        from azure.core.exceptions import AzureError
+
+        errors.append(AzureError)
+    except ImportError:
+        pass
+    return tuple(errors)
+
+
 async def _close_provider_safely(provider: StorageProvider) -> None:
     """Close an evicted StorageProvider without raising into the event loop."""
     try:
         await provider.close()
-    except (OSError, RuntimeError, TimeoutError) as exc:
+    except _provider_close_errors() as exc:
         logger.warning("Failed to close evicted storage provider", error=str(exc))
 
 
@@ -221,7 +239,7 @@ class StorageAdminService:
         )
         switching_provider = data.provider is not None and data.provider.value != settings.provider
         new_credentials = self._extract_credentials_optional(data, target_provider)
-        if switching_provider and not new_credentials:
+        if switching_provider and not new_credentials and target_provider != StorageProviderType.LOCAL:
             assert data.provider is not None
             raise InvalidCredentialsError(
                 f"Credentials required when switching storage provider from {settings.provider} "
@@ -249,6 +267,8 @@ class StorageAdminService:
                 new_region = new_credentials.get("region")
                 settings.region = new_region if switching_provider else (new_region or settings.region)
         elif target_provider == StorageProviderType.LOCAL and switching_provider:
+            # P2-5: Credential-less switch back to LOCAL clears cloud metadata & stale credentials.
+            settings.credentials_encrypted = None
             settings.bucket_name = None
             settings.region = None
 
@@ -458,19 +478,22 @@ async def close_tenant_cached_providers(
         if key[0] == tenant_id and (keep_updated_at is None or key[1] != keep_updated_at)
     ]
     closed = 0
-    for key in stale_keys:
-        provider = _PROVIDER_CACHE.pop(key, None)
-        if provider is None:
-            continue
-        try:
-            await provider.close()
-            closed += 1
-        except (OSError, RuntimeError, TimeoutError) as e:
-            get_logger(__name__).warning(
-                "Failed to close evicted storage provider", tenant=str(tenant_id), error=str(e)
-            )
-    if broadcast:
-        await _storage_provider_channel.publish(str(tenant_id))
+    close_errors = _provider_close_errors()
+    try:
+        for key in stale_keys:
+            provider = _PROVIDER_CACHE.pop(key, None)
+            if provider is None:
+                continue
+            try:
+                await provider.close()
+                closed += 1
+            except close_errors as e:
+                get_logger(__name__).warning(
+                    "Failed to close evicted storage provider", tenant=str(tenant_id), error=str(e)
+                )
+    finally:
+        if broadcast:
+            await _storage_provider_channel.publish(str(tenant_id))
     return closed
 
 

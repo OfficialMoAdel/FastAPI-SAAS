@@ -56,7 +56,10 @@ class R1UnifiedSettings(BaseSettings):
 
     # Circuit breaker settings
     CIRCUIT_BREAKER_USE_DOUBLE_CHECK: bool = True
-    """Use double-check pattern for TOCTOU race prevention in circuit breaker (P4-1)."""
+    """DEPRECATED (no-op since P0-A 40.2): single-flight HALF_OPEN admission is
+    always enforced unconditionally. Retained only for backward-compatible
+    config/test loading and scheduled for removal in a future major release.
+    """
 
     # DLQ (Dead Letter Queue) settings
     DLQ_USE_BOUNDED_SIZE: bool = True

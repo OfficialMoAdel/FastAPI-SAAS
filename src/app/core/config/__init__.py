@@ -183,7 +183,7 @@ class Settings(BaseSettings):
                     disallowed_origins.append(origin)
                     continue
                 parsed = urlparse(stripped if "://" in stripped else f"http://{stripped}")
-                hostname = (parsed.hostname or "").strip().lower()
+                hostname = (parsed.hostname or "").strip().lower().rstrip(".")
                 if not hostname:
                     disallowed_origins.append(origin)
                     continue
@@ -193,7 +193,15 @@ class Settings(BaseSettings):
                 try:
                     ip = ipaddress.ip_address(hostname)
                 except ValueError:
-                    continue
+                    # P2-7: Also catch non-canonical IPv4 literals (e.g. 127.1, 2130706433)
+                    # accepted by browsers via inet_aton.
+                    import socket
+
+                    try:
+                        packed = socket.inet_aton(hostname)
+                        ip = ipaddress.IPv4Address(packed)
+                    except OSError:
+                        continue
                 ipv4_mapped = getattr(ip, "ipv4_mapped", None)
                 if (
                     ip.is_loopback

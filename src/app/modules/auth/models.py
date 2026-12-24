@@ -55,6 +55,8 @@ def generate_verification_token() -> str:
 # Password Reset & Email Verification
 # ============================================================================
 
+PASSWORD_RESET_TOKEN_VALID_MINUTES: int = 60
+
 
 class PasswordResetToken(Base, kw_only=True):
     """Token for password reset requests."""
@@ -83,7 +85,7 @@ class PasswordResetToken(Base, kw_only=True):
     expires_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
-        default_factory=lambda: datetime.now(UTC) + timedelta(hours=1),
+        default_factory=lambda: datetime.now(UTC) + timedelta(minutes=PASSWORD_RESET_TOKEN_VALID_MINUTES),
     )
     used: Mapped[bool] = mapped_column(
         Boolean,

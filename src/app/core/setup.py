@@ -2,6 +2,7 @@ from typing import Any
 
 import anyio
 
+from src.app.core import redis_provider
 from src.app.core.config import EnvironmentOption, Settings
 from src.app.core.db.database import Base, get_async_engine
 from src.app.core.logger import get_logger
@@ -76,22 +77,30 @@ async def create_redis_cache_pool() -> None:
 async def close_redis_cache_pool() -> None:
     """Close the shared Redis cache client, disconnect pools, and clear global slots.
 
-    Thin lifespan hook (P1-#3, P0-A 31.1): teardown disconnects the underlying
-    connection pool because redis-py sets ``auto_close_connection_pool=False``
-    on clients constructed with an explicit ``connection_pool``.
+    Thin lifespan hook (P1-#3, P0-A 31.1, P2-4): teardown always clears global
+    slots and disconnects the underlying pool even if client close raises.
     """
+    from redis.exceptions import RedisError
+
     import src.app.core.utils.cache as _cache
 
     if _cache.client is not None:
-        # Use aclose() for proper async cleanup if available (redis-py 5.0+)
-        aclose = getattr(_cache.client, "aclose", None)
-        if callable(aclose):
-            await aclose()
-        else:
-            await _cache.client.close()
-        _cache.client = None
+        try:
+            # Use aclose() for proper async cleanup if available (redis-py 5.0+)
+            aclose = getattr(_cache.client, "aclose", None)
+            if callable(aclose):
+                await aclose()
+            else:
+                await _cache.client.close()
+        except (RedisError, OSError, RuntimeError, TimeoutError) as e:
+            logger.warning("redis_cache_client_close_failed", error=str(e))
+        finally:
+            _cache.client = None
     _cache.pool = None
-    await close_redis_pool()
+    try:
+        await redis_provider.close_redis_pool()
+    except (RedisError, OSError, RuntimeError, TimeoutError) as e:
+        logger.warning("redis_cache_pool_disconnect_failed", error=str(e))
 
 
 # -------------- queue --------------
@@ -109,11 +118,20 @@ async def create_redis_queue_pool() -> None:
 
 
 async def close_redis_queue_pool() -> None:
-    """Close ARQ queue client and disconnect its dedicated connection pool."""
+    """Close ARQ queue client and disconnect its dedicated connection pool (P2-4)."""
+    from redis.exceptions import RedisError
+
     if queue.pool is not None:
-        await queue.pool.close()
-        queue.pool = None
-    await close_queue_pool()
+        try:
+            await queue.pool.close()
+        except (RedisError, OSError, RuntimeError, TimeoutError) as e:
+            logger.warning("arq_queue_client_close_failed", error=str(e))
+        finally:
+            queue.pool = None
+    try:
+        await redis_provider.close_queue_pool()
+    except (RedisError, OSError, RuntimeError, TimeoutError) as e:
+        logger.warning("arq_queue_pool_disconnect_failed", error=str(e))
 
 
 # -------------- application --------------
@@ -124,6 +142,7 @@ async def set_threadpool_tokens(number_of_tokens: int = 100) -> None:
 
 __all__ = [
     "StartupPhase",
+    "close_queue_pool",
     "close_redis_cache_pool",
     "close_redis_pool",
     "close_redis_queue_pool",

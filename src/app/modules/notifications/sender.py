@@ -536,6 +536,7 @@ __all__ = [
     "create_and_enqueue_notification",
     "get_notification_by_id",
     "handle_notification_request_event",
+    "html_to_plain_text",
     "list_notifications",
     "mark_notification_failed",
     "mark_notification_sent",

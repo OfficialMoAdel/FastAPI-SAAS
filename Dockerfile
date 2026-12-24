@@ -15,9 +15,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # Copy the project source code
 COPY . .
 
-# Install the project in non-editable mode
+# Install the project in non-editable mode (P2-8)
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev
+    uv sync --frozen --no-dev --no-editable
 
 # --------- Final Runtime Stage ---------
 FROM python:3.13-slim-bookworm AS runtime

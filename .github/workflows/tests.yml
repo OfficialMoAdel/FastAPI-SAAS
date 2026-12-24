@@ -7,6 +7,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 # Cancels superseded runs to save CI minutes.
 # Uses a shared concurrency group across workflows to cancel in-flight runs on the same ref.
 concurrency:

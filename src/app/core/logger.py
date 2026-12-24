@@ -9,6 +9,7 @@ import logging
 import os
 import queue
 import sys
+import threading
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from typing import cast
 
@@ -35,15 +36,45 @@ IS_PRODUCTION = settings.env.ENVIRONMENT == EnvironmentOption.PRODUCTION
 # called again (e.g. in tests). Stopped via shutdown_logging() from the
 # lifespan teardown so buffered records flush before process exit.
 _log_listener: QueueListener | None = None
+_owned_queue_handler: QueueHandler | None = None
 
-# P1-D (34.3): Bounded queue prevents OOM during disk stalls or log storms.
+# P1-D (34.3) / P2-3: Bounded queue prevents OOM during disk stalls or log storms.
 LOG_QUEUE_MAXSIZE: int = 10_000
 _dropped_log_records: int = 0
+_dropped_log_lock = threading.Lock()
 
 
 def get_dropped_log_records() -> int:
     """Return total log records dropped due to bounded queue overflow."""
-    return _dropped_log_records
+    with _dropped_log_lock:
+        return _dropped_log_records
+
+
+def _stop_listener_safely(listener: QueueListener) -> None:
+    """Stop a bounded-queue QueueListener without raising ``queue.Full`` on shutdown (P2-3).
+
+    CPython's ``QueueListener.stop()`` enqueues its sentinel via ``put_nowait()``,
+    which raises ``queue.Full`` when the bounded queue is saturated during a disk
+    stall or log storm. On ``queue.Full``, drop one buffered record and retry so
+    the listener thread always joins and handlers close cleanly.
+    """
+    global _dropped_log_records
+    for _ in range(5):
+        try:
+            listener.stop()
+            return
+        except queue.Full:
+            get_nowait = getattr(listener.queue, "get_nowait", None)
+            if not callable(get_nowait):
+                return
+            try:
+                get_nowait()
+                with _dropped_log_lock:
+                    _dropped_log_records += 1
+            except queue.Empty:
+                continue
+        except (OSError, RuntimeError):
+            return
 
 
 class _PassThroughQueueHandler(QueueHandler):
@@ -84,7 +115,8 @@ class _PassThroughQueueHandler(QueueHandler):
         try:
             self.queue.put_nowait(record)
         except queue.Full:
-            _dropped_log_records += 1
+            with _dropped_log_lock:
+                _dropped_log_records += 1
 
 
 def get_log_level() -> int:
@@ -223,10 +255,10 @@ def setup_logging() -> None:
     # Configure root logger
     # K1: request threads only enqueue records; the listener handlers run on a
     # dedicated QueueListener thread, so disk/console I/O never blocks requests.
-    global _log_listener
+    global _log_listener, _owned_queue_handler
     if _log_listener is not None:
         old_handlers = list(_log_listener.handlers)
-        _log_listener.stop()
+        _stop_listener_safely(_log_listener)
         _log_listener = None
         for handler in old_handlers:
             handler.close()
@@ -236,9 +268,13 @@ def setup_logging() -> None:
     queue_handler.setLevel(log_level)
     root_logger = logging.getLogger()
     root_logger.setLevel(log_level)
+    # P2-3: Detach foreign handlers (pytest caplog, Uvicorn, Sentry) without closing
+    # streams owned by external frameworks; only close our own prior QueueHandler.
     for old_handler in list(root_logger.handlers):
         root_logger.removeHandler(old_handler)
-        old_handler.close()
+        if old_handler is _owned_queue_handler or isinstance(old_handler, _PassThroughQueueHandler):
+            old_handler.close()
+    _owned_queue_handler = queue_handler
     root_logger.addHandler(queue_handler)
     _log_listener = QueueListener(log_queue, *listener_handlers)
     _log_listener.start()
@@ -255,13 +291,18 @@ def shutdown_logging() -> None:
     Called from the lifespan teardown. Safe to call when logging was never
     set up or was already shut down.
     """
-    global _log_listener
+    global _log_listener, _owned_queue_handler
     if _log_listener is not None:
         old_handlers = list(_log_listener.handlers)
-        _log_listener.stop()
+        _stop_listener_safely(_log_listener)
         _log_listener = None
         for handler in old_handlers:
             handler.close()
+    if _owned_queue_handler is not None:
+        root_logger = logging.getLogger()
+        root_logger.removeHandler(_owned_queue_handler)
+        _owned_queue_handler.close()
+        _owned_queue_handler = None
 
 
 def get_logger(name: str | None = None) -> structlog.typing.FilteringBoundLogger:

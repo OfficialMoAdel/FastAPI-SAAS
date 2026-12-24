@@ -18,7 +18,11 @@ from src.app.core.config import settings
 from src.app.core.security import get_password_hash, verify_password
 from src.app.core.security.tokens import hash_token
 from src.app.modules.audit_logs import AuditGuarantee, audit
-from src.app.modules.auth.models import PasswordResetToken, generate_reset_token
+from src.app.modules.auth.models import (
+    PASSWORD_RESET_TOKEN_VALID_MINUTES,
+    PasswordResetToken,
+    generate_reset_token,
+)
 from src.app.modules.users import UserDirectory, UserService
 from src.app.modules.users.session_invalidation import InvalidationReason
 from src.app.shared.exceptions import UnauthorizedError, ValidationError
@@ -194,7 +198,7 @@ class PasswordLifecycleService:
         if user:
             raw_token = generate_reset_token()
             hashed_token = hash_token(raw_token)
-            valid_minutes = 60
+            valid_minutes = PASSWORD_RESET_TOKEN_VALID_MINUTES
             # Create password reset token (expires in 1 hour)
             reset_token = PasswordResetToken(user_id=user["id"], token=hashed_token, tenant_id=user["tenant_id"])
             db.add(reset_token)

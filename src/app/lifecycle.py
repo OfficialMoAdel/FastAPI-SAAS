@@ -495,7 +495,7 @@ async def _teardown_security_listeners() -> None:
 
         if shutdown_bcrypt_executor(wait=True):
             logger.info("Bcrypt thread pool shutdown successfully")
-    except (RuntimeError, OSError) as e:
+    except (RuntimeError, OSError, ValueError, TypeError, TimeoutError) as e:
         logger.error("Failed to shutdown bcrypt thread pool", error=str(e))
 
     from src.app.core.cache.l1 import stop_all_l1_listeners

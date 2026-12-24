@@ -1592,7 +1592,7 @@ Authorization: Bearer <access_token>
 ```json
 {
   "id": 42,
-  "name": "Production Integration (Rotated)",
+  "name": "Production Integration (Rotated 20240115-a1b2c3)",
   "key": "<the full new key, shown once>",
   "key_prefix": "a1b2c3d4",
   "expires_at": null,

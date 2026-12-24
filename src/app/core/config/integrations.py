@@ -66,6 +66,9 @@ class AISettings(BaseSettings):
     OLLAMA_DEFAULT_MODEL: str = "gemma3"
 
     # HTTP Client Connection Limits (prevents resource exhaustion under load)
+    AI_MAX_CONNECTIONS: int = 100  # Shared pool cap for hosted AI providers (P3-3)
+    AI_MAX_KEEPALIVE: int = 20  # Shared keepalive pool cap for hosted AI providers
+    AI_KEEPALIVE_EXPIRY: float = 30.0  # Shared keepalive expiry (seconds)
     OLLAMA_MAX_CONNECTIONS: int = 100  # Total concurrent connections to Ollama
     OLLAMA_MAX_KEEPALIVE: int = 20  # Idle connections kept alive for reuse
     OLLAMA_KEEPALIVE_EXPIRY: float = 30.0  # Seconds before idle connection closes

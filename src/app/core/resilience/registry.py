@@ -293,7 +293,7 @@ class CircuitBreakerRegistry:
             Number of circuit breakers reset
         """
         async with self._get_lock():
-            for spec in self._breakers.values():
+            for spec in list(self._breakers.values()):
                 await spec.breaker.reset_async()
 
         count = len(self._breakers)

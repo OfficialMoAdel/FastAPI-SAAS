@@ -5,6 +5,7 @@ in the application composition root, while feature registration belongs in the
 worker or event composition root.
 """
 
+import asyncio
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -49,11 +50,19 @@ async def compose_phases(
     started_phases: list[StartupPhase] = []
 
     async def _run_teardowns(phases_to_stop: Sequence[StartupPhase], *, context: str) -> None:
+        # P2-4: Isolate asyncio.CancelledError alongside Exception so a cancellation
+        # mid-teardown never skips remaining cleanup hooks (_dispose_engine, storage,
+        # Redis pools); re-raise the first CancelledError after all hooks complete.
+        first_cancel: asyncio.CancelledError | None = None
         for phase in reversed(phases_to_stop):
             if phase.teardown is None:
                 continue
             try:
                 await phase.teardown()
+            except asyncio.CancelledError as cancel_exc:
+                if first_cancel is None:
+                    first_cancel = cancel_exc
+                logger.warning("phase_teardown_cancelled", phase=phase.name, context=context)
             except Exception as exc:
                 logger.error(
                     "phase_teardown_failed",
@@ -65,6 +74,14 @@ async def compose_phases(
         for teardown in tail:
             try:
                 await teardown()
+            except asyncio.CancelledError as cancel_exc:
+                if first_cancel is None:
+                    first_cancel = cancel_exc
+                logger.warning(
+                    "tail_teardown_cancelled",
+                    callback=getattr(teardown, "__name__", repr(teardown)),
+                    context=context,
+                )
             except Exception as exc:
                 logger.error(
                     "tail_teardown_failed",
@@ -73,6 +90,8 @@ async def compose_phases(
                     error=str(exc),
                     exc_info=True,
                 )
+        if first_cancel is not None:
+            raise first_cancel
 
     try:
         for phase in phases:

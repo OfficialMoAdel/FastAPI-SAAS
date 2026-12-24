@@ -367,4 +367,5 @@ __all__ = [
     "upsert_template_override",
     "validate_override_content",
     "validate_required_email_templates",
+    "validate_subject_override",
 ]

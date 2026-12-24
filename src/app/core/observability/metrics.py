@@ -33,6 +33,13 @@ class HistogramBuckets:
     )
 
 
+def _normalize_breaker_label(breaker: str) -> str:
+    """Bound dynamic per-endpoint breaker names (e.g. ``webhook:{id}``) to a fixed family (P2-1)."""
+    if breaker.startswith("webhook:"):
+        return "webhook"
+    return breaker or "default"
+
+
 def _format_prom_labels(labels: tuple[tuple[str, str], ...]) -> str:
     """Format Prometheus label pairs with RFC-compliant escaping."""
     parts: list[str] = []
@@ -152,14 +159,17 @@ class ApplicationMetrics:
 
     def set_labeled_gauge(self, name: str, labels: dict[str, str], value: float) -> None:
         key = tuple(sorted((str(k), str(v)) for k, v in labels.items()))
+        # Severity ranking for r1_circuit_breaker_state (0=closed < 2=half_open < 1=open) (P2-1).
+        _breaker_severity = {0.0: 0, 2.0: 1, 1.0: 2}
         with self._lock:
             series = self._labeled_gauges.get(name)
             if series is not None:
                 series[key] = value
                 if name in self._gauges:
-                    # Preserve aggregate gauge as the worst-case state across breakers
-                    # so one closing breaker never masks an open breaker.
-                    self._gauges[name] = max(series.values()) if series else value
+                    if name == "r1_circuit_breaker_state" and series:
+                        self._gauges[name] = max(series.values(), key=lambda v: _breaker_severity.get(v, 0))
+                    else:
+                        self._gauges[name] = max(series.values()) if series else value
             elif name in self._gauges:
                 self._gauges[name] = value
             else:
@@ -197,7 +207,9 @@ class ApplicationMetrics:
     def get_histogram(self, name: str) -> dict[str, Any]:
         with self._lock:
             hist = self._histograms.get(name)
-            return dict(hist) if hist is not None else {}
+            if hist is None:
+                return {}
+            return {**hist, "buckets": dict(hist["buckets"])}
 
     def export_prometheus(self) -> str:
         """Export all counters, gauges, and histograms in Prometheus text exposition 0.0.4 format."""
@@ -230,13 +242,39 @@ class ApplicationMetrics:
                 lines.append(f"{name}_sum {data['sum']}")
                 lines.append(f"{name}_count {data['count']}")
 
+        # P2-3: Surface bounded logging queue drops in Prometheus output.
+        from src.app.core.logger import get_dropped_log_records
+
+        lines.append("# TYPE r1_dropped_log_records_total counter")
+        lines.append(f"r1_dropped_log_records_total {get_dropped_log_records()}")
+
         return "\n".join(lines) + "\n"
 
     def get_all_metrics(self) -> dict[str, Any]:
+        from src.app.core.logger import get_dropped_log_records
+
         with self._lock:
+            counters = dict(self._counters)
+            counters["r1_dropped_log_records_total"] = float(get_dropped_log_records())
             return {
-                "counters": dict(self._counters),
+                "counters": counters,
                 "gauges": dict(self._gauges),
+                "labeled_counters": {
+                    name: {
+                        ",".join(f"{k}={v}" for k, v in labels): lval
+                        for labels, lval in sorted(series.items())
+                    }
+                    for name, series in self._labeled_counters.items()
+                    if series
+                },
+                "labeled_gauges": {
+                    name: {
+                        ",".join(f"{k}={v}" for k, v in labels): lval
+                        for labels, lval in sorted(series.items())
+                    }
+                    for name, series in self._labeled_gauges.items()
+                    if series
+                },
                 "histograms": {
                     name: {
                         "sum": data["sum"],
@@ -334,16 +372,18 @@ def record_passkey_query(latency_seconds: float) -> None:
 def update_circuit_breaker_state(state: str, breaker: str = "default") -> None:
     state_map = {"closed": 0, "open": 1, "half_open": 2}
     value = state_map.get(state.lower(), 0)
-    get_metrics().set_labeled_gauge("r1_circuit_breaker_state", {"breaker": breaker}, float(value))
+    bounded = _normalize_breaker_label(breaker)
+    get_metrics().set_labeled_gauge("r1_circuit_breaker_state", {"breaker": bounded}, float(value))
 
 
 def record_circuit_breaker_transition(to_state: str, breaker: str = "default") -> None:
     metrics = get_metrics()
+    bounded = _normalize_breaker_label(breaker)
     if to_state == "open":
-        metrics.inc_labeled_counter("r1_circuit_breaker_opens_total", {"breaker": breaker})
+        metrics.inc_labeled_counter("r1_circuit_breaker_opens_total", {"breaker": bounded})
     elif to_state == "closed":
-        metrics.inc_labeled_counter("r1_circuit_breaker_closes_total", {"breaker": breaker})
-    update_circuit_breaker_state(to_state, breaker=breaker)
+        metrics.inc_labeled_counter("r1_circuit_breaker_closes_total", {"breaker": bounded})
+    update_circuit_breaker_state(to_state, breaker=bounded)
 
 
 def record_tenant_l1_publish_failed() -> None:
