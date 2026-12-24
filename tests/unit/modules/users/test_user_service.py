@@ -298,8 +298,8 @@ class TestUserServiceGet:
         from src.app.modules.users.directory import UserDirectory
 
         with (
-            patch("src.app.modules.users.service.get_current_tenant") as mock_tenant,
-            patch.object(user_service.crud, "get", new_callable=AsyncMock) as mock_get,
+            patch("src.app.modules.users.service.get_current_tenant"),
+            patch.object(user_service.crud, "get", new_callable=AsyncMock),
         ):
             from src.app.core.tenancy.context import TenantContext
             from src.app.core.tenancy.lifecycle import bound_tenant

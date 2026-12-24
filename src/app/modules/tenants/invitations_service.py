@@ -25,6 +25,7 @@ from src.app.core.tenancy.resolver import is_reserved_tenant
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.modules.audit_logs import AuditGuarantee, audit
 from src.app.modules.rbac import Role, UserRole, crud_permissions
+from src.app.modules.tenants.membership_schemas import MembershipStatus
 from src.app.modules.tenants.models import Tenant, TenantInvitation, TenantMembership
 from src.app.modules.tenants.schemas import (
     InvitationStatus,
@@ -496,7 +497,7 @@ class TenantInvitationService:
                         tenant_id=tenant_ctx.tenant_id,
                         user_id=new_user.id,
                         role_id=assigned_role_id,
-                        status="active",
+                        status=MembershipStatus.ACTIVE.value,
                         is_default=True,
                     )
                 )

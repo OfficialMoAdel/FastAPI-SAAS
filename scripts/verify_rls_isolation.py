@@ -11,9 +11,9 @@ import asyncio
 import sys
 
 from sqlalchemy import select, text
+from src.app.modules.posts.models import Post
 
 from src.app.core.db.database import local_session
-from src.app.modules.posts.models import Post
 from src.app.modules.tenants.models import Tenant
 from src.app.modules.users.models import User
 

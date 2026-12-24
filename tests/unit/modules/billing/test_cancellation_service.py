@@ -5,6 +5,7 @@ Tests T106: Unit test for CancellationService in tests/unit/billing/test_cancell
 
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import UUID
 
 import pytest
 
@@ -199,10 +200,13 @@ class TestCancellationWithStripe:
         """Test cancellation with Stripe API call."""
         service = UserSubscriptionService(mock_db_session)
 
+        tenant_uuid = UUID("11111111-1111-1111-1111-111111111111")
+        mock_tenant.id = tenant_uuid
+
         mock_subscription = {
             "id": 1,
             "user_id": 1,
-            "tenant_id": 1,
+            "tenant_id": tenant_uuid,
             "stripe_subscription_id": "sub_test_123",
             "status": "active",
             "cancel_at_period_end": False,
@@ -223,7 +227,7 @@ class TestCancellationWithStripe:
                 new_callable=AsyncMock,
                 # Full-row shape: tenant_id is non-nullable and always present;
                 # the gateway queries via ExplicitTenant and asserts ownership.
-                return_value=_scoped_result({"tenant_id": 1, "encrypted_secret_key": "dummy_key"}),
+                return_value=_scoped_result({"tenant_id": tenant_uuid, "encrypted_secret_key": "dummy_key"}),
             ):
                 with patch(
                     "src.app.core.security.encryption.CredentialEncryption.decrypt_column",

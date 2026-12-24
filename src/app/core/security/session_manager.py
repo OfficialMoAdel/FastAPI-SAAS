@@ -18,6 +18,7 @@ Performance Optimization (P2-1):
 from datetime import UTC, datetime
 from typing import Any, cast
 
+from redis.exceptions import RedisError
 from structlog import get_logger
 
 from src.app.core.config import settings
@@ -218,8 +219,6 @@ class SessionManager:
             "created_at": now.isoformat(),
             "last_accessed": now.isoformat(),
         }
-        from redis.exceptions import RedisError
-
         try:
             result = cast(
                 Any,

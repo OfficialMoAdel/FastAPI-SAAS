@@ -169,6 +169,11 @@ class TenantMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
+    async def _pass_through_no_tenant(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Pass an exempt or CORS-preflight request downstream with ``NO_TENANT`` bound."""
+        with bound_tenant(NO_TENANT):
+            await self.app(scope, receive, send)
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
@@ -186,8 +191,7 @@ class TenantMiddleware:
         if not tenant_slug or not tenant_slug.strip():
             # If no header provided and path is exempt (or OPTIONS): allow with NO_TENANT
             if is_path_exempt(path) or request.method == "OPTIONS":
-                with bound_tenant(NO_TENANT):
-                    await self.app(scope, receive, send)
+                await self._pass_through_no_tenant(scope, receive, send)
                 return
 
             # Non-exempt path without header -> 400 Missing required header
@@ -220,8 +224,7 @@ class TenantMiddleware:
             # On exempt paths (e.g. /health, /api/v1/tenants, /docs), if tenant slug is not found,
             # allow the exempt path to proceed with NO_TENANT rather than blocking probes or bootstrapping.
             if is_path_exempt(path) or request.method == "OPTIONS":
-                with bound_tenant(NO_TENANT):
-                    await self.app(scope, receive, send)
+                await self._pass_through_no_tenant(scope, receive, send)
                 return
 
             logger.warning("tenant_resolution_failed_invalid_slug", tenant_slug=tenant_slug)
@@ -235,8 +238,7 @@ class TenantMiddleware:
             # P1-2 (3.1): Exempt paths (e.g. /api/v1/health, /api/v1/tenants/{id} reactivation)
             # and OPTIONS must pass through with NO_TENANT, matching missing/invalid header paths.
             if is_path_exempt(path) or request.method == "OPTIONS":
-                with bound_tenant(NO_TENANT):
-                    await self.app(scope, receive, send)
+                await self._pass_through_no_tenant(scope, receive, send)
                 return
 
             logger.warning("tenant_resolution_failed_inactive", tenant_slug=tenant_slug)

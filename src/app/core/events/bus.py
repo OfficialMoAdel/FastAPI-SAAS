@@ -369,11 +369,33 @@ class EventBus:
         event_id: str | None = None,
     ) -> bool:
         """Publish an event and return True iff delivery/enqueue succeeded (or was deduplicated)."""
-        # P2-7: resolve handlers BEFORE opening the OTel span. Handler-less
-        # publishes skip the span, the idempotency peek, and the envelope
-        # build below — all pure cost when nobody subscribes. Logs and the
+        ok, _ = await self._publish_internal_with_reason(
+            event_name,
+            data,
+            priority=priority,
+            event_id=event_id,
+        )
+        return ok
+
+    async def _publish_internal_with_reason(
+        self,
+        event_name: str,
+        data: dict[str, Any],
+        priority: EventPriority = EventPriority.NORMAL,
+        event_id: str | None = None,
+    ) -> tuple[bool, str | None]:
+        """Publish an event and return ``(ok, failure_reason)`` (P3 R0-07).
+
+        ``failure_reason`` is ``None`` on success or a short diagnostic cause
+        when delivery/enqueue failed, so :meth:`publish_strict` can surface an
+        actionable error message for ``OutboxEvent.last_error``.
+        """
+        # P2-7 fast path: check registered handlers BEFORE opening an OTel
+        # span, touching Redis for idempotency/sequence, or packing tenant
+        # wire metadata. Most domain events (e.g. user.created when no
+        # subscriber is attached) hit this path; the exact warning/debug and
         # None return are preserved verbatim.
-        handlers = self._handlers.get(event_name, [])
+        handlers = self.get_handlers(event_name)
 
         if not handlers:
             if not self._registration_complete:
@@ -382,7 +404,7 @@ class EventBus:
                     event_name=event_name,
                 )
             _pkg.logger.debug("Event published no handlers", event_name=event_name)
-            return False
+            return False, "no handlers registered"
 
         with _pkg.trace_span(
             "event_bus_publish",
@@ -409,7 +431,7 @@ class EventBus:
                         event_name=event_name,
                         event_id=event_id,
                     )
-                    return True
+                    return True, None
 
             # Handlers resolved above (P2-7 fast path); the no-handlers case
             # already returned before the span opened.
@@ -456,12 +478,14 @@ class EventBus:
             if priority == EventPriority.CRITICAL:
                 # Execute synchronously, fire-and-forget
                 sync_ok = await self._publish_sync(event_name, enriched_data, handlers)
+                failure_reason = None if sync_ok else "critical sync handler failed"
             else:
                 # Queue for async execution via ARQ
                 # P0 FIX (code-review): propagate the fallback result — a
                 # failed sync-fallback must NOT be marked idempotent or the
                 # same event_id republish is a "duplicate" forever.
                 sync_ok = await self._publish_async(event_name, enriched_data, handlers, priority)
+                failure_reason = None if sync_ok else "async enqueue or sync fallback failed"
 
             # H-6: mark the event processed only AFTER the handlers ran (sync
             # path) or the enqueue succeeded (async path). A crash before
@@ -473,7 +497,7 @@ class EventBus:
             # event_id retries it.
             if event_id and self.redis_client and sync_ok:
                 await self._mark_idempotent(event_id)
-            return bool(sync_ok)
+            return bool(sync_ok), failure_reason
 
     async def publish(
         self,
@@ -511,11 +535,14 @@ class EventBus:
         failed handlers or ARQ/Redis outages trigger outbox retry/backoff
         instead of marking the row ``PUBLISHED`` and losing the event.
         """
-        if not self._handlers.get(event_name):
+        if not self.get_handlers(event_name):
             raise RuntimeError(f"No event handler registered for {event_name!r}")
-        ok = await self._publish_internal(event_name, data, priority=priority, event_id=event_id)
+        ok, reason = await self._publish_internal_with_reason(
+            event_name, data, priority=priority, event_id=event_id
+        )
         if not ok:
-            raise RuntimeError(f"Event {event_name!r} failed delivery or enqueue")
+            detail = f": {reason}" if reason else ""
+            raise RuntimeError(f"Event {event_name!r} failed delivery or enqueue{detail}")
 
     async def _publish_sync(
         self,

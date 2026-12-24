@@ -3,6 +3,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from src.app.api.deps import get_current_superuser
+from src.app.api.v1.admin._helpers import extract_actor_user_id
 from src.app.core.job_monitoring import get_job_monitor
 from src.app.core.utils.ip_utils import get_client_ip
 from src.app.modules.audit_logs.trail import SYSTEM_TENANT_ID, AuditGuarantee, audit
@@ -81,11 +82,6 @@ async def get_dlq_items(
     return [DLQItemResponse(**item) for item in dlq_items]
 
 
-def _extract_actor_user_id(current_user: Any) -> int | None:
-    raw_id = current_user.get("id") if isinstance(current_user, dict) else getattr(current_user, "id", None)
-    return raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
-
-
 @router.delete("/dlq", status_code=status.HTTP_204_NO_CONTENT)
 async def clear_dlq(
     request: Request,
@@ -105,7 +101,7 @@ async def clear_dlq(
         action="admin.dlq_cleared",
         entity_type="dlq",
         tenant_id=SYSTEM_TENANT_ID,
-        user_id=_extract_actor_user_id(current_user),
+        user_id=extract_actor_user_id(current_user),
         ip_address=get_client_ip(request),
         details={"cleared": True},
         guarantee=AuditGuarantee.BEST_EFFORT,

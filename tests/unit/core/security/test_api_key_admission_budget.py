@@ -281,7 +281,7 @@ class TestAnonymousAndRevokedTokenPathsAreUnchanged:
         instead of lowering it.
         """
         service = RequestAdmissionService()
-        ctx = _ctx(user_id="42", token="revoked-token", api_key=True)
+        ctx = _ctx(user_id="42", token="revoked-token", api_key_identity=_RESOLVED_UNTIERED_IDENTITY)
         with (
             patch("src.app.core.security.token_blacklist_cache.is_token_blacklisted", AsyncMock(return_value=True)),
             patch("src.app.core.security.request_admission.settings"),

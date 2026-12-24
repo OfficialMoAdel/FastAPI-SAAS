@@ -7,6 +7,7 @@ Handles token generation, email queueing, and token verification.
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -93,8 +94,6 @@ class MagicLinkService:
         Returns:
             MagicLinkSendResponse with status message.
         """
-        import time
-
         started = time.monotonic()
         min_duration_s = 0.20
 

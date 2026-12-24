@@ -12,7 +12,7 @@ anything, because the router no longer reaches the core singleton
 directly; the seam moved with the logic.
 """
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 

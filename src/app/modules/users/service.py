@@ -424,13 +424,12 @@ class UserService:
         B1: CASE-INSENSITIVE, matching the login lookup in ``crud.py``
         (``func.lower(User.email) == email.lower()``).
 
-        The unique index ``uq_user_email_tenant`` is case-SENSITIVE, so the
-        database alone would allow ``Victim@X.com`` beside
-        ``victim@x.com``. The login lookup lowercases both sides, so it
-        would then match BOTH rows — and because it ends in
-        ``scalar_one_or_none()``, it raises ``MultipleResultsFound`` and
-        every login for that address 500s. The duplicate check must
-        therefore be at least as strict as the lookup that reads it.
+        PostgreSQL enforces case-insensitive uniqueness via the partial
+        functional unique index ``uq_user_email_tenant`` on ``lower(email)``,
+        but SQLite (and pre-migration schemas) cannot rely on that index alone.
+        Keeping this case-insensitive pre-check ensures consistent duplicate
+        detection across all backends so login lookups never hit
+        ``MultipleResultsFound``.
 
         ``exclude_username`` lets the caller ignore the row it is updating
         (the same user changing case is not a collision).

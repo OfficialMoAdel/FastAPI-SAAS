@@ -153,7 +153,7 @@ class SSOService:
         raise ValidationError(f"Provider '{provider_name}' is not supported yet")
 
     @staticmethod
-    def _is_legacy_microsoft_graph_id(provider_user_id: Any) -> bool:
+    def _is_legacy_microsoft_graph_id(provider_user_id: object) -> bool:
         """Return True iff ``provider_user_id`` has the UUID shape of a legacy Microsoft Graph object id."""
         if not isinstance(provider_user_id, str) or not provider_user_id:
             return False
@@ -548,7 +548,8 @@ class SSOService:
                     )
 
                 if connect_mode:
-
+                    if connect_user_id is None:
+                        raise ValidationError("Missing user ID for connect mode")
                     if connection:
                         if connection.user_id != connect_user_id:
                             raise ValidationError(

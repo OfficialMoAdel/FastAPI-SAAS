@@ -14,8 +14,9 @@ from contextlib import asynccontextmanager
 from typing import Any, TypeVar
 
 from sqlalchemy import event, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, SessionTransaction
 
 from src.app.core.logger import get_logger
 from src.app.core.tenancy.context import get_current_tenant
@@ -55,7 +56,7 @@ def _is_sqlite(connection: Any) -> bool:
         return False
 
 
-def mark_rls_dirty(connection: Any) -> None:
+def mark_rls_dirty(connection: AsyncConnection | Connection) -> None:
     """Flag the pooled connection's record info as RLS-dirty.
 
     MUST be called BEFORE the GUC mutation it guards (fail-safe ordering):
@@ -123,7 +124,11 @@ async def _resolve_active_connection(
     return await session.connection()
 
 
-def restore_session_rls_on_begin(session: Any, transaction: Any, connection: Any) -> None:
+def restore_session_rls_on_begin(
+    session: Session,
+    transaction: SessionTransaction,
+    connection: Connection,
+) -> None:
     """Re-apply session-scoped RLS context/bypass whenever a new transaction begins.
 
     P0-A (2.1): SQLAlchemy closes and returns the pooled connection on ``commit()``

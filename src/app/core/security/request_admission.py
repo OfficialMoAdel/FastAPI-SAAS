@@ -75,11 +75,6 @@ class _RateLimitContext(NamedTuple):
     token: str | None
     jti: str | None
     path: str
-    # An X-API-Key header was PRESENT. Not "the key is valid": admission runs
-    # before the key is verified (bead g4my). Presence is all this needs - it
-    # selects the API-key budget, which is keyed by source IP for exactly the
-    # reason an unverified credential cannot be allowed to name a bucket.
-    api_key: bool = False
     # Bead hfps / ADR-0023: the owner admission resolved for the presented key,
     # or None when it did not resolve. Present in the context (rather than read
     # back off request.state) so `_resolve_legacy_config` can state its budget
@@ -497,7 +492,6 @@ class RequestAdmissionService:
             token,
             jti,
             path,
-            api_key,
             identity,
         )
 

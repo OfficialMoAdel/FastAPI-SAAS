@@ -268,7 +268,6 @@ async def resolve_tenant_by_slug(
                                 await client.delete(cache_key)
                         else:
                             _L1_TENANT_CACHE[slug] = data
-                            _L1_TENANT_PARSED[slug] = context
                             return context
                 except Exception as e:  # noqa: BLE001 - L2 miss falls to DB
                     logger.warning("tenant_l2_cache_read_failed", error=str(e))

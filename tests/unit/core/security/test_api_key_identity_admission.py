@@ -284,6 +284,7 @@ class TestOneOwnerForTheCacheFormat:
 
         with patch("src.app.core.security.api_key_identity.cache_client") as client:
             client.get = AsyncMock(side_effect=_get)
+            client.expire = AsyncMock(return_value=True)
             resolved = await resolve_api_key_identity(_API_KEY)
 
         assert seen == [api_key_cache_key(current), api_key_cache_key(legacy)]

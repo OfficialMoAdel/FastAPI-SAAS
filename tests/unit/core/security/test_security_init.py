@@ -39,12 +39,15 @@ def _clear_security_caches() -> None:
         _db_fallback_cache,
         _in_flight_db_checks,
     )
+    from src.app.core.security.verification import _db_fallback_tenantless_clean_cache
 
     _db_fallback_cache.clear()
     _in_flight_db_checks.clear()
+    _db_fallback_tenantless_clean_cache.clear()
     yield
     _db_fallback_cache.clear()
     _in_flight_db_checks.clear()
+    _db_fallback_tenantless_clean_cache.clear()
 
 
 def _make_db() -> MagicMock:

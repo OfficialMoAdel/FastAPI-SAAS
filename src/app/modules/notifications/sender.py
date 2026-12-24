@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, time
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -186,15 +187,11 @@ async def should_send_notification(
             start_time = time.fromisoformat(prefs.quiet_hours_start)
             end_time = time.fromisoformat(prefs.quiet_hours_end)
             # P1-6 (18.3): Convert current timestamp to the user's configured
-            # timezone (stored in prefs.preferences["timezone"] or prefs.timezone).
+            # timezone (stored in prefs.preferences["timezone"]).
             eval_now = now
             raw_prefs = getattr(prefs, "preferences", None)
-            tz_name = getattr(prefs, "timezone", None) or (
-                raw_prefs.get("timezone") if isinstance(raw_prefs, dict) else None
-            )
+            tz_name = raw_prefs.get("timezone") if isinstance(raw_prefs, dict) else None
             if isinstance(tz_name, str) and tz_name.strip() and tz_name.strip().upper() != "UTC":
-                from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
                 try:
                     tz_obj = ZoneInfo(tz_name.strip())
                     if eval_now.tzinfo is None:

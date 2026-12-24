@@ -302,9 +302,9 @@ class L1Cache:
         """
         return self._channel
 
-    def start(self) -> None:
-        """Start the background subscriber (idempotent)."""
-        self._channel.start()
+    def start(self) -> bool:
+        """Start the background subscriber (idempotent). Returns True if newly started."""
+        return self._channel.start()
 
     async def stop(self) -> None:
         """Stop the background subscriber (idempotent, awaitable)."""
@@ -344,8 +344,8 @@ def start_all_l1_listeners() -> int:
     started = 0
     for name, channel in _CHANNELS.items():
         try:
-            channel.start()
-            started += 1
+            if channel.start():
+                started += 1
         except Exception as e:  # noqa: BLE001 - one bad listener must not block the rest
             logger.error("l1_listener_start_failed", name=name, error=str(e))
     logger.info("l1_listeners_started", count=started, channels=list(_CHANNELS))
@@ -368,7 +368,7 @@ async def stop_all_l1_listeners() -> int:
 def import_l1_core_owner_modules() -> None:
     """Import the *core* L1-owning modules so their seams self-register.
 
-    Core owns the L1 mechanism and four of the five owners. The fifth
+    Core owns the L1 mechanism and seven of the eight owners. The eighth
     (``users.cache``) is a feature module, so naming it here would be a
     ``core -> feature`` edge; the full enumeration is composed at
     ``composition.import_l1_owner_modules``, which calls this and adds that

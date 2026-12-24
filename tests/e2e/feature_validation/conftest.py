@@ -14,7 +14,6 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 # P0-1 fixed: attack detection removed in Phase 2 (see tests/conftest.py).
-
 import pytest
 from cryptography.fernet import Fernet
 from httpx import ASGITransport, AsyncClient

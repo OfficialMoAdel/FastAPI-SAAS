@@ -86,18 +86,20 @@ class TestL1RegistryContract:
         import_l1_owner_modules()
         assert set(registered_l1_channels()) == before
 
-    def test_start_starts_every_registered_channel(self, _import_owner_modules) -> None:
+    @pytest.mark.asyncio
+    async def test_start_starts_every_registered_channel(self, _import_owner_modules) -> None:
         """The lifespan's single start call covers all channels.
 
         A channel registered but not started is the T9/R1-OPT bug class:
         publishes into the void, other workers serve stale state.
         """
+        import asyncio
+
         started = start_all_l1_listeners()
         try:
             assert started == len(registered_l1_channels())
             assert started >= len(_EXPECTED_CHANNELS)
+            await asyncio.sleep(0)
         finally:
             # Channels own their own listener handles; stop via the registry.
-            import asyncio
-
-            asyncio.run(l1.stop_all_l1_listeners())
+            await l1.stop_all_l1_listeners()

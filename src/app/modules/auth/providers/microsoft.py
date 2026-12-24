@@ -258,19 +258,16 @@ class MicrosoftProvider(BaseOAuthProvider):
                 email: str | None,
                 email_verified: bool | None,
                 oid: str | None = None,
-                tid: str | None = None,
-            ):
+            ) -> None:
                 self.provider_user_id = str(provider_user_id)
                 self.email = email
                 self.email_verified = email_verified
                 self.oid = oid
-                self.tid = tid
                 self.name = data.get("name") or data.get("displayName") or data.get("givenName", "")
                 self.picture = data.get("picture")
 
         verified_oid = claims.get("oid") if isinstance(claims.get("oid"), str) else None
-        verified_tid = claims.get("tid") if isinstance(claims.get("tid"), str) else None
-        return UserInfo(data, provider_user_id, email, email_verified, oid=verified_oid, tid=verified_tid)
+        return UserInfo(data, provider_user_id, email, email_verified, oid=verified_oid)
 
     async def _verify_id_token(self, id_token: str) -> dict[str, Any]:
         """Verify and decode Microsoft's OIDC id_token JWT.

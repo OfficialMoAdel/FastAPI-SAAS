@@ -249,6 +249,9 @@ async def audit(
 # `details.success`. `->>` text extraction covers both a JSON boolean false
 # and a string "false"; coalesce keeps rows with missing details from
 # silently flipping the count.
+# NOTE (P3 R1-20): ``auth.token_refreshed`` is intentionally EXCLUDED from
+# LOGIN_AUDIT_ACTIONS — silent refresh-token rotations happen 10-50x more
+# frequently than interactive logins and would corrupt dashboard login counts.
 LOGIN_AUDIT_ACTIONS: tuple[str, str] = ("auth.login", "auth.sso_login")
 
 

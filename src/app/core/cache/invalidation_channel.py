@@ -81,15 +81,18 @@ class InvalidationChannel:
                 payload_count=len(payloads),
             )
 
-    def start(self) -> None:
+    def start(self) -> bool:
         """Start the background subscriber listener (idempotent).
 
         P1-1 (20.2): Always spawns the background listener loop whenever an
         event loop is running, even if Redis is temporarily unavailable at
         startup, so L1 invalidation channels self-heal when Redis comes online.
+
+        Returns ``True`` if a new listener task was started, ``False`` if the
+        listener was already running or no running event loop is available.
         """
         if self._task is not None and not self._task.done():
-            return
+            return False
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -98,7 +101,7 @@ class InvalidationChannel:
                 channel=self.channel,
                 reason="no_running_event_loop",
             )
-            return
+            return False
 
         initial_client = get_redis()
         initial_redis_unavailable = initial_client is None or not hasattr(initial_client, "pubsub")
@@ -180,6 +183,7 @@ class InvalidationChannel:
                 backoff = min(backoff * 2, max_backoff)
 
         self._task = asyncio.create_task(_listen())
+        return True
 
     async def stop(self) -> None:
         """Stop and cancel the background subscriber listener (idempotent, awaitable)."""

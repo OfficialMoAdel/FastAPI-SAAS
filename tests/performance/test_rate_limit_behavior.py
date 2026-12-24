@@ -228,7 +228,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 from src.app.core.config import settings as _settings
-from src.app.core.monitoring import r1_unified_metrics as r1_metrics_mod
 from src.app.core.security import auto_ban as auto_ban_mod
 from src.app.core.security import rate_policy as rate_policy_mod
 from src.app.core.security import token_blacklist_cache as tbc_mod

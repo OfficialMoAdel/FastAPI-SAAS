@@ -190,8 +190,7 @@ class TestParsedMemo:
     @pytest.mark.asyncio
     async def test_invalidate_drops_parsed(self):
         """invalidate_tenant_l1 drops the parsed entry alongside the dict."""
-        from src.app.core.tenancy.cache import invalidate_tenant_l1
-        from src.app.core.tenancy.cache import _L1_TENANT_PARSED
+        from src.app.core.tenancy.cache import _L1_TENANT_PARSED, invalidate_tenant_l1
         from src.app.middleware.tenant import TenantMiddleware
 
         _L1_TENANT_CACHE["inv-tenant"] = {

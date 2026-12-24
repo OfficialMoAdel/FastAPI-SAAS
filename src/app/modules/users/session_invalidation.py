@@ -515,7 +515,7 @@ async def invalidate_user_sessions(
     # P2 (R1-44): Drop process-local external multi-org member auth cache entries
     # whenever a user's sessions or profile/credentials are invalidated.
     if affected_ids:
-        from src.app.api.deps.auth import invalidate_multi_org_member_auth_cache
+        from src.app.core.security.multi_org_auth_cache import invalidate_multi_org_member_auth_cache
 
         for uid in affected_ids:
             if isinstance(uid, int):

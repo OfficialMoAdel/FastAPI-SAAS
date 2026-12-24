@@ -194,7 +194,10 @@ class UserDirectory:
             return UserRead.model_validate(cached)
 
         res = await execute_scoped(
-            select(User).where(func.lower(User.username) == normalized, User.is_deleted.is_(False)).limit(1),
+            select(User)
+            .where(func.lower(User.username) == normalized, User.is_deleted.is_(False))
+            .order_by(User.id.asc())
+            .limit(1),
             db=self.db,
             model=User,
         )
@@ -214,7 +217,10 @@ class UserDirectory:
             return UserRead.model_validate(cached)
 
         res = await execute_scoped(
-            select(User).where(func.lower(User.email) == normalized, User.is_deleted.is_(False)).limit(1),
+            select(User)
+            .where(func.lower(User.email) == normalized, User.is_deleted.is_(False))
+            .order_by(User.id.asc())
+            .limit(1),
             db=self.db,
             model=User,
         )

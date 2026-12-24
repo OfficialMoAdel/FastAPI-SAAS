@@ -13,6 +13,7 @@ Usage:
 """
 
 
+import asyncio
 import posixpath
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
@@ -87,13 +88,10 @@ class AzureBlobStorage(StorageProvider):
             container = await self._get_container_client()
             blob_client = container.get_blob_client(safe_path)
 
-            # Read file content in thread pool to prevent blocking
-            import asyncio
-
             uploaded_bytes = 0
 
             # Stream the file in chunks to prevent memory exhaustion
-            async def file_chunk_generator():
+            async def file_chunk_generator() -> AsyncGenerator[bytes]:
                 nonlocal uploaded_bytes
                 while True:
                     chunk = await asyncio.to_thread(file.read, 1024 * 1024)  # 1MB chunks

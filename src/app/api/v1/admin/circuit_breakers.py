@@ -9,6 +9,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from src.app.api.deps import get_current_superuser
+from src.app.api.v1.admin._helpers import extract_actor_user_id
 from src.app.core.resilience.registry import get_registry
 from src.app.core.utils.ip_utils import get_client_ip
 from src.app.modules.audit_logs.trail import SYSTEM_TENANT_ID, AuditGuarantee, audit
@@ -81,11 +82,6 @@ async def get_circuit_breaker(name: str) -> dict[str, Any]:
     }
 
 
-def _extract_actor_user_id(current_user: Any) -> int | None:
-    raw_id = current_user.get("id") if isinstance(current_user, dict) else getattr(current_user, "id", None)
-    return raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
-
-
 @router.post("/{name}/reset", response_model=CircuitBreakerResetResponse)
 async def reset_circuit_breaker(
     name: str,
@@ -121,7 +117,7 @@ async def reset_circuit_breaker(
         entity_type="circuit_breaker",
         entity_id=name,
         tenant_id=SYSTEM_TENANT_ID,
-        user_id=_extract_actor_user_id(current_user),
+        user_id=extract_actor_user_id(current_user),
         ip_address=get_client_ip(request),
         details={"name": name, "broadcast": True},
         guarantee=AuditGuarantee.BEST_EFFORT,
@@ -153,7 +149,7 @@ async def reset_all_circuit_breakers(
         action="admin.circuit_breakers_reset_all",
         entity_type="circuit_breaker",
         tenant_id=SYSTEM_TENANT_ID,
-        user_id=_extract_actor_user_id(current_user),
+        user_id=extract_actor_user_id(current_user),
         ip_address=get_client_ip(request),
         details={"count": count, "broadcast": True},
         guarantee=AuditGuarantee.BEST_EFFORT,

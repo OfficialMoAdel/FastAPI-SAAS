@@ -283,17 +283,18 @@ class UserCacheInvalidator:
         if expected_epoch is not None and _auth_info_epoch != expected_epoch:
             logger.debug("auth_info_cache_fill_skipped_stale_epoch", cache_key=cache_key)
             return
-        _auth_info_l1[cache_key] = _two_level_copy(user_with_tier)
         client = get_redis()
-        if client is None:
+        serialized: str | bytes | None = None
+        if client is not None:
+            with cache_guard("auth_info_write", cache_key=cache_key):
+                serialized = json_dumps(user_with_tier)
+        if expected_epoch is not None and _auth_info_epoch != expected_epoch:
+            logger.debug("auth_info_cache_fill_skipped_stale_epoch", cache_key=cache_key)
             return
-
-        with cache_guard("auth_info_write", cache_key=cache_key):
-            serialized = json_dumps(user_with_tier)
-            if expected_epoch is not None and _auth_info_epoch != expected_epoch:
-                _auth_info_l1.pop(cache_key, None)
-                return
-            await client.setex(cache_key, AUTH_INFO_CACHE_TTL, serialized)
+        _auth_info_l1[cache_key] = _two_level_copy(user_with_tier)
+        if client is not None and serialized is not None:
+            with cache_guard("auth_info_write", cache_key=cache_key):
+                await client.setex(cache_key, AUTH_INFO_CACHE_TTL, serialized)
 
     @staticmethod
     async def invalidate_user_cache(

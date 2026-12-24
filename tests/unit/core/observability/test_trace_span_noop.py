@@ -51,7 +51,7 @@ EXPECTED_CALL_SITES: frozenset[tuple[str, int]] = frozenset(
         ("core/db/database.py", 248),
         ("core/db/database.py", 295),
         ("core/events/worker.py", 35),
-        ("core/events/bus.py", 387),
+        ("core/events/bus.py", 409),
     }
 )
 

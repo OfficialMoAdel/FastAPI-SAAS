@@ -261,7 +261,12 @@ async def warm_tenant_cache(session: AsyncSession) -> int:
     result = await session.execute(stmt)
     tenants = list(result.scalars().all())
     if len(tenants) > warm_cap:
-        logger.warning("Warmer tenant fetch capped", total=f">{warm_cap}", cap=warm_cap)
+        logger.warning(
+            "Warmer tenant fetch capped",
+            fetched=len(tenants),
+            cap=warm_cap,
+            truncated=True,
+        )
         tenants = tenants[:warm_cap]
 
     cached_count = 0

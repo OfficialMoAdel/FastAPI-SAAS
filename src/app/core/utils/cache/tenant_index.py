@@ -1,5 +1,7 @@
 """Tenant cache index — set-based O(|S|) invalidation with prefix sharding."""
 
+from typing import Any
+
 from src.app.core.utils import cache as _state
 from src.app.core.utils.cache.index_policy import index_ttl
 
@@ -46,7 +48,7 @@ def _decode_redis_members(raw_members: object) -> list[str]:
     ]
 
 
-async def _drain_tenant_global_pipelined(client: object, tenant_id: int | str) -> int:
+async def _drain_tenant_global_pipelined(client: Any, tenant_id: int | str) -> int:
     """Drain all tracked keys for ``tenant_id`` with bounded pipelined UNLINK/SREM (P1-1 20.3).
 
     Replaces the former Lua ``SCAN`` + nested ``SREM`` loop (``cache_tenant_global_drain``),
@@ -58,9 +60,7 @@ async def _drain_tenant_global_pipelined(client: object, tenant_id: int | str) -
     automatically reclaimed by Redis, and empty shard names are pruned from
     ``tenant_shards:{tid}``.
     """
-    from typing import Any, cast
-
-    redis_client = cast(Any, client)
+    redis_client = client
     global_index_key = _state._tenant_index_key(tenant_id)
     shards_index_key = _tenant_shards_index_key(tenant_id)
 
@@ -372,18 +372,20 @@ async def set_tenant_cache(
         return False
 
     cache_key = _state.tenant_cache_key(tenant_id, prefix, *key_parts)
+    index_expiry = index_ttl(ttl)
+    global_index_key = _tenant_index_key(tenant_id)
 
     # Use pipeline for atomic set + index add
     async with client.pipeline(transaction=False) as pipe:
         pipe.setex(cache_key, ttl, value)
-        pipe.sadd(_tenant_index_key(tenant_id), cache_key)
-        pipe.expire(_tenant_index_key(tenant_id), index_ttl(ttl))
+        pipe.sadd(global_index_key, cache_key)
+        pipe.expire(global_index_key, index_expiry)
 
         # Also add to prefix-sharded index and shard registry (P1-1 20.3)
         sharded_index_key = _tenant_prefix_index_key(tenant_id, prefix)
         shards_key = _tenant_shards_index_key(tenant_id)
         pipe.sadd(sharded_index_key, cache_key)
-        pipe.expire(sharded_index_key, index_expiry := index_ttl(ttl))
+        pipe.expire(sharded_index_key, index_expiry)
         pipe.sadd(shards_key, sharded_index_key)
         pipe.expire(shards_key, index_expiry)
         await pipe.execute()
