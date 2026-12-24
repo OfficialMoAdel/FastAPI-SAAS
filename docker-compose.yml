@@ -68,6 +68,12 @@ services:
     volumes:
       - ./src:/code/src
       - ./src/.env:/code/.env
+    healthcheck:
+      test: ["CMD", "arq", "--check", "src.app.core.worker.settings.WorkerSettings"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
   worker-low:
     build:
       context: .
@@ -86,6 +92,12 @@ services:
     volumes:
       - ./src:/code/src
       - ./src/.env:/code/.env
+    healthcheck:
+      test: ["CMD", "arq", "--check", "src.app.core.worker.settings.LowPriorityWorkerSettings"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
 
   db:
     image: postgres:16
@@ -137,6 +149,8 @@ services:
     command: python -m src.scripts.create_first_superuser
     volumes:
       - ./src:/code/src
+    healthcheck:
+      disable: true
 
   #-------- uncomment to run tests --------
   pytest:
@@ -152,6 +166,8 @@ services:
     command: python -m pytest ./tests
     volumes:
       - .:/code
+    healthcheck:
+      disable: true
 
   #-------- uncomment to create first tier --------
   # create_tier:

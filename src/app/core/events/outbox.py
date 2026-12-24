@@ -19,7 +19,7 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, select, text
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, delete, or_, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.exc import IntegrityError
@@ -46,6 +46,89 @@ OUTBOX_DEFAULT_BATCH_SIZE = 20
 OUTBOX_DEFAULT_MAX_DURATION_SECONDS = 40.0
 OUTBOX_BASE_RETRY_DELAY_SECONDS = 30
 OUTBOX_MAX_RETRY_DELAY_SECONDS = 3600
+OUTBOX_PUBLISHED_RETENTION_DAYS = 7
+
+# P0-7: Protect live auth/invitation token URLs and secrets persisted inside
+# outbox_events.payload["context"] — encrypted at rest while PENDING, decrypted
+# at relay time, and scrubbed to "[REDACTED]" upon PUBLISHED or DEAD_LETTERED.
+_SENSITIVE_CONTEXT_EXACT_KEYS: frozenset[str] = frozenset(
+    {
+        "reset_link",
+        "magic_link_url",
+        "invite_url",
+        "verification_link",
+        "verify_url",
+        "token",
+        "raw_token",
+    }
+)
+_SENSITIVE_CONTEXT_SUFFIXES: tuple[str, ...] = ("_token", "_secret")
+_ENCRYPTED_VALUE_MARKER = "__outbox_enc__"
+_REDACTED_PLACEHOLDER = "[REDACTED]"
+
+
+def _is_sensitive_context_key(key: str) -> bool:
+    lowered = key.lower()
+    return lowered in _SENSITIVE_CONTEXT_EXACT_KEYS or lowered.endswith(_SENSITIVE_CONTEXT_SUFFIXES)
+
+
+def protect_outbox_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Encrypt sensitive token/link fields inside ``payload['context']`` at rest (P0-7)."""
+    protected = dict(payload)
+    context = protected.get("context")
+    if not isinstance(context, dict):
+        return protected
+
+    new_context = dict(context)
+    encryption: Any = None
+    for key, value in context.items():
+        if not isinstance(key, str) or not _is_sensitive_context_key(key):
+            continue
+        if isinstance(value, str) and value and value != _REDACTED_PLACEHOLDER:
+            if encryption is None:
+                from src.app.core.security.encryption import get_encryption
+
+                encryption = get_encryption()
+            new_context[key] = {_ENCRYPTED_VALUE_MARKER: encryption.encrypt_column(value)}
+    protected["context"] = new_context
+    return protected
+
+
+def unprotect_outbox_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Decrypt protected ``payload['context']`` entries for live event relay (P0-7)."""
+    unprotected = dict(payload)
+    context = unprotected.get("context")
+    if not isinstance(context, dict):
+        return unprotected
+
+    new_context = dict(context)
+    encryption: Any = None
+    for key, value in context.items():
+        if isinstance(value, dict) and isinstance(value.get(_ENCRYPTED_VALUE_MARKER), str):
+            if encryption is None:
+                from src.app.core.security.encryption import get_encryption
+
+                encryption = get_encryption()
+            new_context[key] = encryption.decrypt_column(value[_ENCRYPTED_VALUE_MARKER])
+    unprotected["context"] = new_context
+    return unprotected
+
+
+def scrub_outbox_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Redact sensitive/encrypted ``payload['context']`` fields once terminal (P0-7)."""
+    scrubbed = dict(payload)
+    context = scrubbed.get("context")
+    if not isinstance(context, dict):
+        return scrubbed
+
+    new_context = dict(context)
+    for key, value in context.items():
+        if (isinstance(key, str) and _is_sensitive_context_key(key)) or (
+            isinstance(value, dict) and _ENCRYPTED_VALUE_MARKER in value
+        ):
+            new_context[key] = _REDACTED_PLACEHOLDER
+    scrubbed["context"] = new_context
+    return scrubbed
 
 
 class OutboxStatus(StrEnum):
@@ -171,7 +254,7 @@ async def enqueue_outbox_event(
     row = OutboxEvent(
         tenant_id=resolved_tenant,
         event_name=event_name,
-        payload=dict(payload),
+        payload=protect_outbox_payload(payload),
         priority=priority_val,
         idempotency_key=idempotency_key,
         max_attempts=max(1, max_attempts),
@@ -266,7 +349,7 @@ async def drain_outbox_batch(
         except ValueError:
             priority_enum = EventPriority.NORMAL
 
-        envelope_payload = dict(row.payload or {})
+        envelope_payload = unprotect_outbox_payload(dict(row.payload or {}))
         # P1 (R0-18): Always stamp the authoritative outbox row id so a recycled
         # payload carrying a prior `_outbox_id` cannot collide in Redis dedup.
         envelope_payload["_outbox_id"] = str(row.id)
@@ -283,11 +366,13 @@ async def drain_outbox_batch(
             row.status = OutboxStatus.PUBLISHED.value
             row.published_at = current_time
             row.last_error = None
+            row.payload = scrub_outbox_payload(row.payload or {})
             published += 1
         except Exception as exc:
             row.last_error = str(exc)[:1000]
             if row.attempts >= row.max_attempts:
                 row.status = OutboxStatus.DEAD_LETTERED.value
+                row.payload = scrub_outbox_payload(row.payload or {})
                 dead_lettered += 1
                 logger.error(
                     "outbox_event_dead_lettered",
@@ -318,12 +403,38 @@ async def drain_outbox_batch(
     )
 
 
+async def purge_published_outbox_events(
+    db: AsyncSession,
+    *,
+    retention_days: int = OUTBOX_PUBLISHED_RETENTION_DAYS,
+    now: datetime | None = None,
+) -> int:
+    """Delete published outbox rows older than ``retention_days`` (P0-7)."""
+    current_time = now or datetime.now(UTC)
+    cutoff = current_time - timedelta(days=max(0, retention_days))
+    stmt = (
+        delete(OutboxEvent)
+        .where(
+            OutboxEvent.status == OutboxStatus.PUBLISHED.value,
+            or_(
+                OutboxEvent.published_at < cutoff,
+                (OutboxEvent.published_at.is_(None)) & (OutboxEvent.created_at < cutoff),
+            ),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    result = await db.execute(stmt)
+    await db.commit()
+    return int(getattr(result, "rowcount", 0) or 0)
+
+
 __all__ = [
     "OUTBOX_BASE_RETRY_DELAY_SECONDS",
     "OUTBOX_DEFAULT_BATCH_SIZE",
     "OUTBOX_DEFAULT_MAX_ATTEMPTS",
     "OUTBOX_DEFAULT_MAX_DURATION_SECONDS",
     "OUTBOX_MAX_RETRY_DELAY_SECONDS",
+    "OUTBOX_PUBLISHED_RETENTION_DAYS",
     "OutboxDrainResult",
     "OutboxEvent",
     "OutboxPublisher",
@@ -331,4 +442,8 @@ __all__ = [
     "SYSTEM_TENANT_UUID",
     "drain_outbox_batch",
     "enqueue_outbox_event",
+    "protect_outbox_payload",
+    "purge_published_outbox_events",
+    "scrub_outbox_payload",
+    "unprotect_outbox_payload",
 ]

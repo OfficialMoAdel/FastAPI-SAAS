@@ -145,6 +145,18 @@ async def drain_outbox_events_task(ctx: dict) -> str:
     )
 
 
+@monitor_job("cleanup_published_outbox_events_task")
+async def cleanup_published_outbox_events_task(ctx: dict) -> str:
+    """Periodic ARQ task purging old published transactional outbox rows (P0-7)."""
+    from src.app.core.events.outbox import purge_published_outbox_events
+
+    async with job_bypass_context("Purging published outbox events") as db:
+        removed = await purge_published_outbox_events(db)
+    if removed > 0:
+        logger.info("outbox_published_rows_purged", removed=removed)
+    return f"Purged {removed} published outbox events."
+
+
 @monitor_job("cleanup_expired_tokens_task")
 async def cleanup_expired_tokens_task(ctx: dict) -> str:
     """Periodic task to remove expired tokens from Redis blacklist ZSET.

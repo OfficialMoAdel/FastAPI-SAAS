@@ -144,8 +144,16 @@ async def test_38_4_gdpr_step_up_accepts_recent_auth_or_password_and_rejects_sta
         request=SimpleNamespace(state=SimpleNamespace(jwt_payload={"iat": time.time() - 3600})),
         db=AsyncMock(),
     )
-    with patch("src.app.core.security.verify_password", AsyncMock(return_value=True)):
+    with (
+        patch("src.app.core.security.budgets.check", AsyncMock()) as mock_budget,
+        patch(
+            "src.app.modules.users.directory.UserDirectory.active",
+            AsyncMock(return_value=SimpleNamespace(hashed_password="$2b$12$fakehash")),
+        ),
+        patch("src.app.core.security.verify_password", AsyncMock(return_value=True)),
+    ):
         await _verify_gdpr_step_up(pw_ctx, GDPRAnonymizeRequest(password="MyPass123!"))  # type: ignore[arg-type]
+    mock_budget.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------

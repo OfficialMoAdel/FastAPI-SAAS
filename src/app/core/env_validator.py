@@ -139,16 +139,30 @@ class EnvironmentValidator:
                     )
                 )
 
-        # P0-B (35.2): Multi-worker production/staging deployments with CRUDAdmin
-        # enabled must use Redis session storage rather than process-local memory.
+        # P0-B (35.2) / P0-2: Multi-worker production/staging deployments with
+        # CRUDAdmin enabled must use Redis session storage rather than memory.
+        # Honor live os.getenv overrides when set, falling back to typed
+        # settings defaults (CRUD_ADMIN_ENABLED=False, CRUD_ADMIN_REDIS_ENABLED=True).
         if env_name in (EnvironmentOption.PRODUCTION.value, EnvironmentOption.STAGING.value):
-            raw_workers = os.getenv("DB_WORKERS") or os.getenv("WEB_CONCURRENCY") or "1"
+            raw_workers = (
+                os.getenv("DB_WORKERS") or os.getenv("WEB_CONCURRENCY") or str(_settings.postgres.DB_WORKERS)
+            ).strip()
             try:
                 workers = int(raw_workers)
             except ValueError:
                 workers = 1
-            admin_enabled = os.getenv("CRUD_ADMIN_ENABLED", "true").lower() not in ("false", "0", "no")
-            admin_redis_enabled = os.getenv("CRUD_ADMIN_REDIS_ENABLED", "false").lower() in ("true", "1", "yes")
+            raw_admin_enabled = os.getenv("CRUD_ADMIN_ENABLED")
+            admin_enabled = (
+                raw_admin_enabled.strip().lower() not in ("false", "0", "no", "")
+                if raw_admin_enabled is not None
+                else bool(_settings.admin.CRUD_ADMIN_ENABLED)
+            )
+            raw_admin_redis = os.getenv("CRUD_ADMIN_REDIS_ENABLED")
+            admin_redis_enabled = (
+                raw_admin_redis.strip().lower() in ("true", "1", "yes")
+                if raw_admin_redis is not None
+                else bool(_settings.admin.CRUD_ADMIN_REDIS_ENABLED)
+            )
             if workers > 1 and admin_enabled and not admin_redis_enabled:
                 results.append(
                     ValidationResult(

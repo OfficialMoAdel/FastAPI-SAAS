@@ -727,6 +727,10 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         """Invalidate cache for tenant feature flags."""
         await self._invalidate_decision_keys(tenant_id, [feature_name] if feature_name else [])
 
+    async def purge_registry_caches(self, flag_key: str) -> None:
+        """Public seam to purge one registry flag's per-tenant decisions fleet-wide (P0-6)."""
+        await self._purge_registry_caches(flag_key)
+
     async def _purge_registry_caches(self, flag_key: str) -> None:
         """Purge one registry row's per-tenant decisions fleet-wide (F1)."""
         global _flag_invalidation_epoch

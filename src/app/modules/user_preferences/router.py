@@ -32,8 +32,8 @@ async def get_preferences(
 ) -> UserPreferencesResponse:
     """Get current user's preferences.
 
-    Returns user preferences with defaults for any unset values.
-    Creates a preferences record if one doesn't exist.
+    Returns stored user preferences or read-only defaults when no record exists yet
+    (no database row is created on GET).
     """
     result = await service.get_preferences(
         db=ctx.db,

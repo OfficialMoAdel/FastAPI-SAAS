@@ -36,6 +36,7 @@ from src.app.core.events.arq_adapter import deserialize_job, serialize_job
 from src.app.core.worker.functions import (
     cleanup_expired_tokens_task,
     cleanup_leaked_webhook_lock,
+    cleanup_published_outbox_events_task,
     deliver_webhook_task,
     drain_outbox_events_task,
     flush_audit_logs_task,
@@ -63,6 +64,7 @@ CORE_TASKS: tuple[Any, ...] = (
     process_event_handler,  # FIXED: Was missing - handles async event bus events
     cleanup_leaked_webhook_lock,  # B8: was enqueued but never defined/registered
     cleanup_expired_tokens_task,
+    cleanup_published_outbox_events_task,
 )
 
 REDIS_QUEUE_HOST = settings.redis_queue.REDIS_QUEUE_HOST
@@ -138,6 +140,8 @@ class WorkerSettings:
         cron(drain_outbox_events_task, second={0, 10, 20, 30, 40, 50}, run_at_startup=True, timeout=60),
         # Cleanup expired tokens from blacklist ZSET every hour
         cron(cleanup_expired_tokens_task, minute=0, timeout=30),
+        # P0-7: Purge published transactional outbox rows older than retention window daily
+        cron(cleanup_published_outbox_events_task, hour=3, minute=30, timeout=60),
         # The feature batch carries its own schedules, so no feature task is
         # named here a second time.
         *(cron(task.fn, **task.schedule) for task in _feature if task.schedule),

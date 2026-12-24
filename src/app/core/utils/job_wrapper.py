@@ -14,11 +14,27 @@ logger = get_logger(__name__)
 F = TypeVar("F", bound=Callable[..., Any])
 
 
-def _is_final_attempt(ctx: dict | Any) -> bool:
+_MONITORING_ERRORS = (
+    RedisError,
+    OSError,
+    RuntimeError,
+    TimeoutError,
+    TypeError,
+    ValueError,
+    KeyError,
+    AttributeError,
+)
+
+
+def _is_final_attempt(ctx: Any) -> bool:
     """Return True when ARQ is on its final attempt (or attempt info is unavailable)."""
     job_try = ctx.get("job_try") if isinstance(ctx, dict) else getattr(ctx, "job_try", None)
     max_tries = ctx.get("max_tries") if isinstance(ctx, dict) else getattr(ctx, "max_tries", None)
-    if isinstance(job_try, int) and isinstance(max_tries, int) and max_tries > 0:
+    if not isinstance(max_tries, int) or isinstance(max_tries, bool) or max_tries <= 0:
+        from src.app.core.config import settings
+
+        max_tries = settings.arq.ARQ_MAX_TRIES
+    if isinstance(job_try, int) and not isinstance(job_try, bool) and max_tries > 0:
         return job_try >= max_tries
     return True
 
@@ -40,7 +56,7 @@ def monitor_job(function_name: str | None = None) -> Callable[[F], F]:
 
     def decorator(func: F) -> F:
         @functools.wraps(func)
-        async def wrapper(ctx: dict | Any, *args: Any, **kwargs: Any) -> Any:
+        async def wrapper(ctx: Any, *args: Any, **kwargs: Any) -> Any:
             monitor = get_job_monitor()
             # ARQ passes ctx as first argument. It's usually a dict.
             job_id = "unknown"
@@ -53,7 +69,7 @@ def monitor_job(function_name: str | None = None) -> Callable[[F], F]:
 
             try:
                 await monitor.record_job_start(job_id, name)
-            except (RedisError, OSError, RuntimeError, TimeoutError) as mon_err:
+            except _MONITORING_ERRORS as mon_err:
                 logger.warning("job_monitor_record_start_failed", job_id=job_id, function=name, error=str(mon_err))
 
             start_time = time.perf_counter()
@@ -66,7 +82,7 @@ def monitor_job(function_name: str | None = None) -> Callable[[F], F]:
                 stage_dlq = _is_final_attempt(ctx)
                 try:
                     await monitor.record_job_failure(job_id, name, str(e), stage_dlq=stage_dlq)
-                except (RedisError, OSError, RuntimeError, TimeoutError) as mon_err:
+                except _MONITORING_ERRORS as mon_err:
                     logger.warning(
                         "job_monitor_record_failure_failed", job_id=job_id, function=name, error=str(mon_err)
                     )
@@ -75,7 +91,7 @@ def monitor_job(function_name: str | None = None) -> Callable[[F], F]:
             duration = time.perf_counter() - start_time
             try:
                 await monitor.record_job_success(job_id, name, duration)
-            except (RedisError, OSError, RuntimeError, TimeoutError) as mon_err:
+            except _MONITORING_ERRORS as mon_err:
                 logger.warning("job_monitor_record_success_failed", job_id=job_id, function=name, error=str(mon_err))
             return result
 

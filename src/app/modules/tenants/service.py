@@ -107,6 +107,10 @@ class TenantService(BaseService[Tenant]):
             if slug:
                 await cache_client.set(_get_slug_cache_key(slug), payload, ttl=TENANT_CACHE_TTL)
 
+    async def invalidate_tenant_cache(self, tenant_id: UUID, slug: str | None = None) -> None:
+        """Public seam to invalidate a tenant's L1/L2 caches (P0-6)."""
+        await self._invalidate_tenant_cache(tenant_id, slug=slug)
+
     async def _invalidate_tenant_cache(self, tenant_id: UUID, slug: str | None = None) -> None:
         """Invalidate tenant cache in Redis and every worker's L1 cache.
 

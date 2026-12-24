@@ -516,8 +516,8 @@ class TestAuthServiceEmailFlows:
             # Check user lookup (active-gated named-lookup seam)
             mock_user_service.active.assert_called_once_with(email="test@example.com")
 
-            # Check token + transactional OutboxEvent staged before commit (P0-C 42.2)
-            from src.app.core.events.outbox import OutboxEvent
+            # Check token + transactional OutboxEvent staged before commit (P0-C 42.2 / P0-7)
+            from src.app.core.events.outbox import OutboxEvent, unprotect_outbox_payload
 
             mock_db.commit.assert_called_once()
             outbox_rows = [r for r in added_rows if isinstance(r, OutboxEvent)]
@@ -526,7 +526,11 @@ class TestAuthServiceEmailFlows:
             assert outbox_rows[0].payload["template_name"] == "password_reset"
             assert outbox_rows[0].payload["to_email"] == "test@example.com"
             assert outbox_rows[0].payload["context"]["valid_minutes"] == 60
-            assert "http://test-frontend/reset-password?token=" in outbox_rows[0].payload["context"]["reset_link"]
+            # P0-7: Reset link is encrypted at rest while pending, never plaintext in DB
+            stored_reset_link = outbox_rows[0].payload["context"]["reset_link"]
+            assert isinstance(stored_reset_link, dict) and "__outbox_enc__" in stored_reset_link
+            decrypted = unprotect_outbox_payload(outbox_rows[0].payload)
+            assert "http://test-frontend/reset-password?token=" in decrypted["context"]["reset_link"]
 
     @pytest.mark.asyncio
     async def test_send_verification_email_creates_token_and_event(self, auth_service, mock_db):
@@ -573,7 +577,7 @@ class TestAuthServiceEmailFlows:
             assert mock_token_cls.call_args[1]["user_id"] == 1
             assert "token" in mock_token_cls.call_args[1]
 
-            from src.app.core.events.outbox import OutboxEvent
+            from src.app.core.events.outbox import OutboxEvent, unprotect_outbox_payload
 
             assert mock_token_instance in added_rows
             mock_db.commit.assert_called_once()
@@ -582,7 +586,11 @@ class TestAuthServiceEmailFlows:
             assert outbox_rows[0].event_name == "notification.request"
             assert outbox_rows[0].payload["template_name"] == "email_verification"
             assert outbox_rows[0].payload["to_email"] == "test@example.com"
-            assert "http://test-frontend/verify-email?token=" in outbox_rows[0].payload["context"]["verification_link"]
+            # P0-7: Verification link is encrypted at rest while pending
+            stored_verify_link = outbox_rows[0].payload["context"]["verification_link"]
+            assert isinstance(stored_verify_link, dict) and "__outbox_enc__" in stored_verify_link
+            decrypted = unprotect_outbox_payload(outbox_rows[0].payload)
+            assert "http://test-frontend/verify-email?token=" in decrypted["context"]["verification_link"]
 
     @pytest.mark.asyncio
     async def test_verify_email_validates_and_updates_user(self, auth_service, mock_db):

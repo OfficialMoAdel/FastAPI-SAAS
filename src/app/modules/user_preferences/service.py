@@ -233,12 +233,24 @@ class PreferencesService:
         db: AsyncSession,
         user_id: int,
     ) -> dict[str, Any]:
-        """Get user preferences without performing a DB write on read-only GET (P2-C 42.4)."""
+        """Get user preferences without performing a DB write on read-only GET (P2-C 42.4 / P0-3)."""
         prefs = await crud_user_preferences.get_by_user(db=db, user_id=user_id)
         if prefs is None:
-            from src.app.modules.user_preferences.models import UserPreferences
+            from datetime import UTC, datetime
 
-            prefs = UserPreferences(user_id=user_id, preferences=DEFAULT_PREFERENCES.copy())
+            result: dict[str, Any] = DEFAULT_PREFERENCES.copy()
+            result.update(
+                {
+                    "email_notifications_enabled": True,
+                    "push_notifications_enabled": True,
+                    "disabled_notification_types": [],
+                    "quiet_hours_enabled": False,
+                    "quiet_hours_start": None,
+                    "quiet_hours_end": None,
+                    "updated_at": datetime.now(UTC),
+                }
+            )
+            return result
         return _build_preferences_response(prefs)
 
     async def update_preferences(

@@ -163,9 +163,17 @@ async def _verify_gdpr_step_up(
             if -60 <= age <= _GDPR_STEP_UP_MAX_AGE_SECONDS:
                 return
 
-    # 2. Password step-up (when user has a real password hash and supplied one)
+    # 2. Password step-up (when user has a real password hash and supplied one).
+    # P0-1: Charge the shared MFA_MUTATE brute-force budget BEFORE bcrypt (429
+    # propagates untouched) and load the authoritative hash from UserDirectory
+    # because AuthenticatedUser omits hashed_password (extra="ignore").
     if body is not None and body.password:
-        hashed_pw = getattr(ctx.user, "hashed_password", None)
+        from src.app.core.security.budgets import Identity, SecurityAction, check
+        from src.app.modules.users.directory import UserDirectory
+
+        await check(SecurityAction.MFA_MUTATE, Identity(user_id=ctx.user_id))
+        info = await UserDirectory(ctx.db).active(id=ctx.user_id)
+        hashed_pw = info.hashed_password if info is not None else None
         if isinstance(hashed_pw, str) and hashed_pw and not hashed_pw.startswith("!SSO_ONLY"):
             if await verify_password(body.password, hashed_pw):
                 return

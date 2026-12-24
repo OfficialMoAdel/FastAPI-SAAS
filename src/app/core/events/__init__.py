@@ -60,6 +60,7 @@ from .outbox import (  # noqa: E402,F401
     OutboxStatus,
     drain_outbox_batch,
     enqueue_outbox_event,
+    purge_published_outbox_events,
 )
 from .priority import EventPriority  # noqa: E402,F401
 from .worker import process_event_handler  # noqa: E402,F401
