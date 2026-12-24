@@ -17,18 +17,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.app.core.cache.client import cache_client
 from src.app.core.config import settings
 from src.app.core.db.rls import rls_context
+from src.app.core.events.notifications import build_frontend_token_url, request_notification
 from src.app.core.logger import get_logger
 from src.app.core.rbac.permissions import Permission as PermissionEnum
 from src.app.core.security import get_password_hash
+from src.app.core.security.tokens import hash_token
 from src.app.core.tenancy.cache import invalidate_tenant_l1, publish_tenant_l1_invalidation
 from src.app.core.tenancy.context import TenantContext
 from src.app.core.tenancy.lifecycle import bound_tenant
 from src.app.core.tenancy.resolver import is_reserved_tenant, negative_cache_key
 from src.app.modules.audit_logs import AuditGuarantee, audit
+from src.app.modules.auth.models import EmailVerificationToken, generate_verification_token
 from src.app.modules.auth.schemas import WorkspaceSignupRequest, WorkspaceSignupResponse
 from src.app.modules.billing import SubscriptionPlan, UserSubscription
 from src.app.modules.rbac import Permission, Role, RolePermission, UserRole
-from src.app.modules.tenants import Tenant
+from src.app.modules.tenants import Tenant, TenantMembership
 from src.app.modules.tenants.schemas import RESERVED_SLUGS, SLUG_PATTERN
 from src.app.modules.tiers import Tier
 from src.app.modules.users import User
@@ -181,6 +184,17 @@ class WorkspaceSignupService:
 
                     db.add(UserRole(user_id=owner.id, tenant_id=tenant.id, role_id=owner_role.id))
 
+                    # P2-A (25.4): Provision active default TenantMembership for the workspace owner.
+                    db.add(
+                        TenantMembership(
+                            tenant_id=tenant.id,
+                            user_id=owner.id,
+                            role_id=owner_role.id,
+                            status="active",
+                            is_default=True,
+                        )
+                    )
+
                     # Provision a Free SubscriptionPlan + active UserSubscription for this workspace.
                     now = datetime.now(UTC)
                     free_plan = SubscriptionPlan(
@@ -206,10 +220,34 @@ class WorkspaceSignupService:
                         status="active",
                     )
                     db.add(subscription)
+
+                    # P2-A (25.4): Create verification token and stage verification email via
+                    # transactional outbox inside the same ACID transaction.
+                    raw_verification_token = generate_verification_token()
+                    db.add(
+                        EmailVerificationToken(
+                            user_id=owner.id,
+                            token=hash_token(raw_verification_token),
+                            tenant_id=tenant.id,
+                        )
+                    )
+                    verification_link = build_frontend_token_url(
+                        settings.app.FRONTEND_URL, "/verify-email", raw_verification_token
+                    )
+                    await request_notification(
+                        to_email=owner.email,
+                        template_name="email_verification",
+                        context={
+                            "username": owner.username,
+                            "verification_link": verification_link,
+                        },
+                        tenant_id=tenant.id,
+                        user_id=owner.id,
+                        db=db,
+                    )
                     await db.flush()
 
-                    await db.commit()
-
+                    # Capture scalar fields before exiting rls_context / committing (commit expires ORM instances).
                     tenant_id = tenant.id
                     tenant_slug = tenant.slug
                     tenant_name = tenant.name
@@ -218,9 +256,20 @@ class WorkspaceSignupService:
                     owner_username = owner.username
                     sub_id = subscription.id
                     role_names = [owner_role.name, admin_role.name, member_role.name]
+
+                # P2-A (25.4): Commit AFTER exiting rls_context so RLS GUC teardown runs on
+                # the active transaction rather than after commit() closes the connection (Round 2.1).
+                await db.commit()
         except IntegrityError as exc:
             await db.rollback()
-            raise DuplicateError("slug", slug) from exc
+            err_text = str(getattr(exc, "orig", exc)).lower()
+            if "uq_user_email" in err_text or "users.email" in err_text or "key (email)" in err_text:
+                raise DuplicateError("email", str(data.email).strip().lower()) from exc
+            if "uq_user_username" in err_text or "users.username" in err_text or "key (username)" in err_text:
+                raise DuplicateError("username", data.username.strip().lower()) from exc
+            if "slug" in err_text or "tenants" in err_text:
+                raise DuplicateError("slug", slug) from exc
+            raise
 
         # Post-commit cache hygiene: drop any negative slug cache entry for the new workspace.
         try:

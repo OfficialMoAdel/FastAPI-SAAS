@@ -19,12 +19,11 @@ COPY . .
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev
 
-# --------- Final Stage ---------
-FROM python:3.13-slim-bookworm
+# --------- Final Runtime Stage ---------
+FROM python:3.13-slim-bookworm AS runtime
 
-# System dependencies for runtime (PostgreSQL client, etc)
+# System dependencies for runtime (curl for HEALTHCHECK; asyncpg is pure-Python, no libpq-dev needed)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libpq-dev \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -39,27 +38,13 @@ COPY --from=builder --chown=app:app /app/.venv /app/.venv
 # Copy application source code (required for standalone docker build)
 COPY --from=builder --chown=app:app /app/src /code/src
 
-# The perf harness, so the image can run the measurement it is built for.
-#
-# The runtime stage copies ONLY src/, so scripts/ never reached it: seeding
-# inside the container needed a `docker cp` plus a reconstructed src/ layout
-# built by hand, every single run. .dockerignore also excluded scripts/, so
-# both layers had to agree before the files arrived at all.
-COPY --from=builder --chown=app:app /app/scripts /code/scripts
-
 # Set PATH to use the virtual environment
 ENV PATH="/app/.venv/bin:$PATH"
 ENV PYTHONPATH="/code"
 
 # The app writes rotating file logs to <repo-root>/logs, which resolves to
 # /code/logs given WORKDIR /code and PYTHONPATH=/code (AppSettings.LOG_DIR,
-# core/config/app.py). The image never created it, and /code is root-owned, so
-# the non-root `app` user could not create it either - every container exited at
-# startup with:
-#
-#     PermissionError: [Errno 13] Permission denied: '/code/logs'
-#
-# Owned by app BEFORE dropping privileges, so the runtime user can write to it.
+# core/config/app.py). Owned by app BEFORE dropping privileges.
 RUN mkdir -p /code/logs && chown -R app:app /code/logs
 
 # Switch to the non-root user
@@ -75,3 +60,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # -------- replace with comment to run with gunicorn --------
 CMD ["uvicorn", "src.app.main:app", "--host", "0.0.0.0", "--port", "8000"]
 # CMD ["gunicorn", "src.app.main:app", "-w", "4", "-k", "uvicorn.workers.UvicornWorker", "-b", "0.0.0.0:8000"]
+
+# --------- Explicit Perf Target (P2-C 41.4) ---------
+FROM runtime AS perf
+COPY --from=builder --chown=app:app /app/scripts /code/scripts

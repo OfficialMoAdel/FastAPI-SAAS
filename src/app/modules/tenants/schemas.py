@@ -5,10 +5,12 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
+from src.app.core.tenancy.resolver import RESERVED_TENANT_SLUGS, is_reserved_tenant
 from src.app.modules._base.schemas import BaseCreate, BaseList, BaseReadUUID, BaseUpdate
 
 SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*[a-z0-9]$")
-RESERVED_SLUGS = frozenset({"host", "admin", "api"})
+# P2-A (39.4): Unify reserved slugs with core/tenancy (includes "system").
+RESERVED_SLUGS = frozenset({"host", "admin", "api"}) | RESERVED_TENANT_SLUGS
 
 
 class TenantBase(BaseModel):
@@ -44,9 +46,11 @@ class TenantCreate(TenantBase, BaseCreate):
     def validate_slug(cls, v: str) -> str:
         """Validate slug format and reserved values."""
         # v is already normalized by normalize_slug
-        if not SLUG_PATTERN.match(v):
-            raise ValueError("Slug must be lowercase alphanumeric with hyphens, starting and ending with alphanumeric")
-        if v in RESERVED_SLUGS:
+        if not SLUG_PATTERN.match(v) or "--" in v:
+            raise ValueError(
+                "Slug must be lowercase alphanumeric with single hyphens, starting and ending with alphanumeric"
+            )
+        if v in RESERVED_SLUGS or is_reserved_tenant(slug=v):
             raise ValueError(f"Slug '{v}' is reserved and cannot be used")
         return v
 

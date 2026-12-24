@@ -163,6 +163,9 @@ SANCTIONED_SEAMS: dict[tuple[str, str], str] = {
     ("users/router.py", "src.app.modules.auth.services.email_verification"): (
         "DI wiring: users' router needs the email verifier auth owns to complete a registration"
     ),
+    ("users/router.py", "src.app.modules.auth"): (
+        "GDPR Art. 17 step-up: users' router verifies TOTP codes via auth's public MFA factory (P2-C 38.4)"
+    ),
 }
 
 

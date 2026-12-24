@@ -26,9 +26,11 @@ class GDPRUserExportResponse(BaseModel):
 
 
 class GDPRAnonymizeRequest(BaseModel):
-    """Optional operator/user reason for GDPR Art. 17 anonymization."""
+    """Optional operator/user reason and flexible step-up credentials for GDPR Art. 17 anonymization."""
 
     reason: str = Field(default="gdpr_erasure", min_length=1, max_length=255)
+    password: str | None = Field(default=None, max_length=128)
+    totp_code: str | None = Field(default=None, min_length=6, max_length=12)
 
 
 class GDPRAnonymizeResponse(BaseModel):

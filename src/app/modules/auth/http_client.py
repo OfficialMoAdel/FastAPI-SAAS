@@ -29,7 +29,7 @@ async def get_sso_http_client() -> httpx.AsyncClient:
         Shared HTTP client instance
     """
     global _http_client
-    if _http_client is None:
+    if _http_client is None or _http_client.is_closed:
         _http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(30.0),
             limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
@@ -50,45 +50,27 @@ async def close_sso_http_client() -> None:
         logger.debug("Closed shared SSO HTTP client")
 
 
+def _validate_oauth_json_payload(payload: Any, *, url: str) -> dict[str, Any]:
+    """Ensure SSO HTTP response is a JSON object and does not carry an OAuth 200 error (P2-C 42.4)."""
+    if not isinstance(payload, dict):
+        raise ValueError(f"Expected JSON object from SSO provider ({url}), got {type(payload).__name__}")
+    if payload.get("error"):
+        desc = payload.get("error_description") or payload["error"]
+        raise ValueError(f"OAuth provider error from {url}: {desc}")
+    return cast(dict[str, Any], payload)
+
+
 async def sso_http_post(url: str, data: dict[str, Any], headers: dict[str, str] | None = None) -> dict[str, Any]:
-    """Make a POST request using the shared SSO client.
-
-    Parameters
-    ----------
-    url : str
-        Target URL
-    data : dict[str, Any]
-        Form data to post
-    headers : dict[str, str] | None
-        Optional headers
-
-    Returns
-    -------
-    dict[str, Any]
-        JSON response
-    """
+    """Make a POST request using the shared SSO client."""
     client = await get_sso_http_client()
     response = await client.post(url, data=data, headers=headers)
     response.raise_for_status()
-    return cast(dict[str, Any], response.json())
+    return _validate_oauth_json_payload(response.json(), url=url)
 
 
 async def sso_http_get(url: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
-    """Make a GET request using the shared SSO client.
-
-    Parameters
-    ----------
-    url : str
-        Target URL
-    headers : dict[str, str] | None
-        Optional headers
-
-    Returns
-    -------
-    dict[str, Any]
-        JSON response
-    """
+    """Make a GET request using the shared SSO client."""
     client = await get_sso_http_client()
     response = await client.get(url, headers=headers)
     response.raise_for_status()
-    return cast(dict[str, Any], response.json())
+    return _validate_oauth_json_payload(response.json(), url=url)

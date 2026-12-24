@@ -68,13 +68,13 @@ async def execute_composite_auth_prefetch(
     if redis_client is None or not token_cache_circuit.is_closed:
         return None, None, None
 
-    negative_key = f"{NEGATIVE_CACHE_KEY}{_token_cache_key(token, jti)}"
-    blacklist_key = BLACKLIST_KEY
-    member = _extract_blacklist_member(token, jti)
-    if not check_blacklist:
-        # P0-3: middleware already verified this token — empty the
-        # blacklist leg. The Lua skips it (ARGV[1]/KEYS[2] empty) and
-        # returns -1, which parses to None below.
+    if check_blacklist:
+        negative_key = f"{NEGATIVE_CACHE_KEY}{_token_cache_key(token, jti)}"
+        blacklist_key = BLACKLIST_KEY
+        member = _extract_blacklist_member(token, jti)
+    else:
+        # P0-3 / P2-B (30.4): middleware already verified this token — skip
+        # xxhash/_token_cache_key LRU churn and empty the blacklist leg.
         negative_key = ""
         blacklist_key = ""
         member = ""

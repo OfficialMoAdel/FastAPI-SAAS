@@ -61,9 +61,9 @@ def create_safe_task(
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        # If there's no running loop, we cannot create a task.
-        # Let it fail visibly rather than trying to use asyncio.create_task
-        # which would also throw the same RuntimeError.
+        # P2-B (29.4): Close the unscheduled coroutine to prevent
+        # 'coroutine was never awaited' leaks before re-raising.
+        coro.close()
         logger.error("Cannot create safe task: No running event loop.", task_name=name)
         raise
 
@@ -71,3 +71,27 @@ def create_safe_task(
     _active_tasks.add(task)
     task.add_done_callback(partial(_handle_task_result, log_context=log_context))
     return task
+
+
+async def drain_background_tasks(timeout: float = 5.0) -> int:
+    """Wait up to ``timeout`` seconds for tracked background tasks to finish (P2-B 29.4).
+
+    Any tasks still running after the deadline are cancelled and awaited cleanly.
+    Returns the number of tasks observed at drain start.
+    """
+    pending = [task for task in list(_active_tasks) if not task.done()]
+    if not pending:
+        return 0
+
+    done, still_pending = await asyncio.wait(pending, timeout=timeout)
+    if still_pending:
+        logger.warning(
+            "Cancelling unfinished background tasks on shutdown",
+            pending_count=len(still_pending),
+            completed_count=len(done),
+            timeout=timeout,
+        )
+        for task in still_pending:
+            task.cancel()
+        await asyncio.gather(*still_pending, return_exceptions=True)
+    return len(pending)

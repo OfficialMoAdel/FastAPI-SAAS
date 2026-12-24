@@ -144,6 +144,14 @@ class PostgresSettings(DatabaseConfigMixin, BaseSettings):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def POSTGRES_URI(self) -> str:
+        # P2-C (31.4): Honor POSTGRES_URL when explicitly configured (normalizing
+        # any leading postgresql/asyncpg scheme so sync/async prefixes compose cleanly).
+        if self.POSTGRES_URL:
+            raw_url = self.POSTGRES_URL.strip()
+            for prefix in ("postgresql+asyncpg://", "postgresql+psycopg://", "postgresql://", "postgres://"):
+                if raw_url.startswith(prefix):
+                    return raw_url[len(prefix) :]
+            return raw_url
         encoded_user = quote(self.POSTGRES_USER, safe="")
         raw_password = self.POSTGRES_PASSWORD.get_secret_value() if self.POSTGRES_PASSWORD else ""
         encoded_password = quote(raw_password, safe="") if raw_password else ""

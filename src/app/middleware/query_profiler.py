@@ -252,8 +252,11 @@ class QueryProfilerMiddleware:
         method = request.method
         query_count = stats.total_query_count
 
-        # Skip logging for health checks and static files
-        if path in {"/health", "/health/live", "/health/ready", "/metrics"}:
+        # P2-B (34.4): Skip logging for all health, readiness, and metrics endpoints
+        # (including /api/v1/health, /api/v1/ready, /api/health, /api/metrics).
+        from src.app.core.middleware_exempt import is_path_exempt
+
+        if is_path_exempt(path, additional=frozenset({"/metrics", "/api/metrics", "/api/health"})):
             return
 
         if query_count == 0:
@@ -286,13 +289,16 @@ class QueryProfilerMiddleware:
             log_parts.append(f"slow_queries={slow_count}")
 
             # Log details of first few slow queries
+            is_local = settings.env.ENVIRONMENT == EnvironmentOption.LOCAL
             for i, sq in enumerate(stats.slow_queries[:3], 1):
-                # params travel with the statement: the retired engine-level
-                # profiler logged them, and a slow-query line without the
-                # bound values is the line you cannot act on.
+                # P2-B (34.4): Never log raw SQL params outside local dev so PII/secrets
+                # bound to slow queries cannot leak into staging/production logs.
                 detail = f"{sq['statement'][:80]}..."
                 if sq.get("params"):
-                    detail = f"{detail} params={sq['params']}"
+                    if is_local:
+                        detail = f"{detail} params={sq['params']}"
+                    else:
+                        detail = f"{detail} params=<redacted>"
                 log_parts.append(f"slow_{i}={sq['duration_ms']}ms: {detail}")
 
         # Determine log level based on severity
@@ -304,6 +310,6 @@ class QueryProfilerMiddleware:
             logger.info(" | ".join(log_parts))
 
         # Detailed debug log for N+1 issues
-        if n_plus_1_queries and getattr(settings, "QUERY_PROFILER_DETAILED_LOGS", False):
+        if n_plus_1_queries and settings.query_profiler.QUERY_PROFILER_DETAILED_LOGS:
             for query, count in sorted(n_plus_1_queries, key=lambda x: -x[1])[:3]:
                 logger.warning("Potential N+1", count=count, query_snippet=query[:80])

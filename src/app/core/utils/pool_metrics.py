@@ -7,6 +7,7 @@ Tracks SQLAlchemy connection pool health:
 - Connection checkout/checkin events
 """
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +16,17 @@ from sqlalchemy import event
 from src.app.core.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+def _safe_pool_int(pool: Any, attr: str, default: int = 0) -> int:
+    """Safely read an integer metric from a SQLAlchemy pool (NullPool-safe, P2-B 34.4)."""
+    val = getattr(pool, attr, None)
+    if callable(val):
+        try:
+            val = val()
+        except Exception:
+            return default
+    return int(val) if isinstance(val, int) else default
 
 
 @dataclass
@@ -68,52 +80,60 @@ def _sync_pool_gauges() -> None:
 
 
 def setup_pool_metrics(engine: Any) -> None:
-    """Setup event listeners to track pool metrics.
+    """Setup event listeners to track pool metrics (idempotent & NullPool-safe, P2-B 34.4).
 
     Args:
         engine: SQLAlchemy engine instance
     """
     pool = engine.pool
+    if getattr(pool, "_pool_metrics_attached", None) is True:
+        return
+    pool._pool_metrics_attached = True
 
-    # Get initial pool configuration
-    _metrics.pool_size = pool.size()
+    # Get initial pool configuration (NullPool has no size() / _max_overflow)
+    _metrics.pool_size = _safe_pool_int(pool, "size")
     _sync_pool_gauges()
 
     @event.listens_for(pool, "checkout")
     def on_checkout(dbapi_conn: Any, connection_record: Any, connection_proxy: Any) -> None:
         """Track connection checkout from pool."""
         _metrics.total_checkouts += 1
-        _metrics.checked_out = pool.checkedout()
-        _metrics.overflow = pool.overflow()
+        _metrics.checked_out = _safe_pool_int(pool, "checkedout")
+        _metrics.overflow = _safe_pool_int(pool, "overflow")
         _sync_pool_gauges()
 
-        logger.debug(
-            "db_connection_checkout",
-            checked_out=_metrics.checked_out,
-            overflow=_metrics.overflow,
-        )
+        if logger.is_enabled_for(logging.DEBUG):
+            logger.debug(
+                "db_connection_checkout",
+                checked_out=_metrics.checked_out,
+                overflow=_metrics.overflow,
+            )
 
     @event.listens_for(pool, "checkin")
     def on_checkin(dbapi_conn: Any, connection_record: Any) -> None:
         """Track connection checkin to pool."""
         _metrics.total_checkins += 1
-        _metrics.checked_in = pool.checkedin()
-        _metrics.checked_out = pool.checkedout()
+        _metrics.checked_in = _safe_pool_int(pool, "checkedin")
+        _metrics.checked_out = _safe_pool_int(pool, "checkedout")
+        _metrics.overflow = _safe_pool_int(pool, "overflow")
         _sync_pool_gauges()
 
-        logger.debug(
-            "db_connection_checkin",
-            checked_in=_metrics.checked_in,
-        )
+        if logger.is_enabled_for(logging.DEBUG):
+            logger.debug(
+                "db_connection_checkin",
+                checked_in=_metrics.checked_in,
+                overflow=_metrics.overflow,
+            )
 
     @event.listens_for(pool, "connect")
     def on_connect(dbapi_conn: Any, connection_record: Any) -> None:
         """Track new connection creation."""
         _metrics.total_connections += 1
-        logger.debug(
-            "db_connection_created",
-            total=_metrics.total_connections,
-        )
+        if logger.is_enabled_for(logging.DEBUG):
+            logger.debug(
+                "db_connection_created",
+                total=_metrics.total_connections,
+            )
 
     @event.listens_for(pool, "invalidate")
     def on_invalidate(dbapi_conn: Any, connection_record: Any, exception: Any) -> None:
@@ -129,8 +149,8 @@ def setup_pool_metrics(engine: Any) -> None:
 
     logger.info(
         "pool_metrics_initialized",
-        pool_size=pool.size(),
-        max_overflow=pool._max_overflow,
+        pool_size=_safe_pool_int(pool, "size"),
+        max_overflow=_safe_pool_int(pool, "_max_overflow"),
     )
 
 
@@ -147,10 +167,10 @@ def log_pool_status(engine: Any) -> dict[str, int]:
     pool = engine.pool
 
     # Update current pool state metrics before returning
-    _metrics.pool_size = pool.size()
-    _metrics.checked_out = pool.checkedout()
-    _metrics.checked_in = pool.checkedin()
-    _metrics.overflow = pool.overflow()
+    _metrics.pool_size = _safe_pool_int(pool, "size")
+    _metrics.checked_out = _safe_pool_int(pool, "checkedout")
+    _metrics.checked_in = _safe_pool_int(pool, "checkedin")
+    _metrics.overflow = _safe_pool_int(pool, "overflow")
 
     status = _metrics.get_snapshot()
 

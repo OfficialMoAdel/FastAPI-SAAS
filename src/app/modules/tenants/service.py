@@ -186,12 +186,23 @@ class TenantService(BaseService[Tenant]):
             # stale entry (ADR-0004: this card changed failure policy only).
             await cache_client.set(poison_key, slug or "", ttl=TENANT_CACHE_TTL)
 
-        await invalidate_with_exhaustion(
+        l2_cleared = await invalidate_with_exhaustion(
             _invalidate_redis,
             policy=_TENANT_INVALIDATION_POLICY,
             log_context={"tenant_id": str(tenant_id), "slug": slug, "poison_key": poison_key},
             write_marker=_write_poison_marker,
         )
+
+        # P2-A (27.3): Only broadcast L1 invalidation when L2 Redis deletion did
+        # not explicitly fail — otherwise sibling workers drop L1 and immediately
+        # repopulate from the stale L2 Redis entry.
+        if l2_cleared is False:
+            logger.warning(
+                "Skipping tenant L1 invalidation broadcast because L2 Redis invalidation failed",
+                tenant_id=str(tenant_id),
+                slug=slug,
+            )
+            return
 
         try:
             from src.app.core.tenancy.cache import publish_tenant_l1_invalidation
@@ -274,6 +285,9 @@ class TenantService(BaseService[Tenant]):
                 schema_to_select=TenantResponse,
             )
         except IntegrityError:
+            # P2-A (27.3): Always roll back the failed AsyncSession so downstream
+            # work on the same session is never left in an aborted transaction.
+            await self.db.rollback()
             logger.warning(
                 "tenant_creation_failed_race_duplicate_slug",
                 slug=tenant.slug,
@@ -475,6 +489,7 @@ class TenantService(BaseService[Tenant]):
         update_data["updated_at"] = datetime.now(UTC)
 
         old_slug = tenant.slug
+        target_slug = str(update_data.get("slug") or old_slug)
 
         # Apply updates to ORM object
         for key, value in update_data.items():
@@ -485,11 +500,13 @@ class TenantService(BaseService[Tenant]):
             await self.db.refresh(tenant)
         except IntegrityError:
             await self.db.rollback()
+            # P2-A (27.3): Use pre-rollback target_slug instead of accessing
+            # expired tenant.slug after rollback (prevents MissingGreenlet).
             logger.warning(
                 "tenant_update_failed_duplicate_slug",
-                slug=tenant.slug,
+                slug=target_slug,
             )
-            raise DuplicateError("slug", tenant.slug)
+            raise DuplicateError("slug", target_slug)
 
         # FIXED: Invalidate tenant cache after update to prevent stale data
         await self._invalidate_tenant_cache(tenant_id, tenant.slug)

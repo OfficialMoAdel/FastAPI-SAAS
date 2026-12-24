@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.app.core.resilience.db_circuit_breaker import db_circuit_guard
 from src.app.modules.user_preferences.models import DEFAULT_PREFERENCES, UserPreferences
 from src.app.modules.user_preferences.schemas import (
     UserPreferencesCreate,
@@ -68,7 +69,8 @@ class CRUDUserPreferences(
             UserPreferences or None if not found
         """
         query = select(self.model).where(self.model.user_id == user_id)
-        result = await db.execute(query)
+        async with db_circuit_guard():
+            result = await db.execute(query)
         return result.scalar_one_or_none()
 
     async def get_or_create(
@@ -97,31 +99,18 @@ class CRUDUserPreferences(
             preferences=DEFAULT_PREFERENCES.copy(),
         )
         try:
-            # R2-20: two concurrent first accesses can both miss the SELECT and
-            # both INSERT; the loser hits the unique constraint on user_id. That
-            # is not a 500 — the winner's row is the answer.
-            #
-            # The INSERT is scoped to a SAVEPOINT so the recovery unwinds ONLY
-            # this statement. A root ``db.rollback()`` discarded the caller's
-            # whole request-scoped unit of work and expired every object it had
-            # loaded, even though the successful path would have committed that
-            # work — a first-access collision is not a reason to throw away
-            # unrelated pending writes. The failed transaction still has to be
-            # unwound before the re-read, or the session keeps using it; the
-            # savepoint is what does that without reaching past this INSERT.
-            async with db.begin_nested():
-                db.add(new_prefs)
-                await db.flush()
+            async with db_circuit_guard():
+                async with db.begin_nested():
+                    db.add(new_prefs)
+                    await db.flush()
         except IntegrityError:
             winner = await self.get_by_user(db=db, user_id=user_id)
             if winner is None:
-                # The winner was deleted between the savepoint rollback and the
-                # re-read. Surface the original failure instead of fabricating a
-                # detached instance that no row backs.
                 raise
             return winner
-        await db.commit()
-        await db.refresh(new_prefs)
+        async with db_circuit_guard():
+            await db.commit()
+            await db.refresh(new_prefs)
         return new_prefs
 
     async def update_preferences(
@@ -160,8 +149,9 @@ class CRUDUserPreferences(
 
         # Update the preferences column
         prefs.preferences = current_prefs
-        await db.commit()
-        await db.refresh(prefs)
+        async with db_circuit_guard():
+            await db.commit()
+            await db.refresh(prefs)
         return prefs
 
 

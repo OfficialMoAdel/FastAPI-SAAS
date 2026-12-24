@@ -3,7 +3,7 @@
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
-from pydantic import BaseModel, HttpUrl
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep
@@ -434,7 +434,21 @@ async def create_checkout_session(
 
 
 class PortalSessionRequest(BaseModel):
-    return_url: HttpUrl
+    """P2-C (38.4): Accept relative paths (e.g. '/billing') or same-origin URLs."""
+
+    return_url: str = Field(..., min_length=1, max_length=2048)
+
+    @field_validator("return_url")
+    @classmethod
+    def validate_return_url(cls, v: str) -> str:
+        from src.app.core.config import settings as _settings
+        from src.app.modules.billing.checkout_service import validate_portal_return_url
+        from src.app.shared.exceptions import ValidationError as DomainValidationError
+
+        try:
+            return validate_portal_return_url(v, _settings.app.FRONTEND_URL or "")
+        except DomainValidationError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 @router.post(

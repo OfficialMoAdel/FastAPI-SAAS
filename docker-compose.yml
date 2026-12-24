@@ -3,6 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: runtime
     # -------- Both of the following commands should be commented to run with nginx --------
 
     # -------- replace with comment to run with gunicorn --------
@@ -26,8 +27,10 @@ services:
     # expose:
     #    - "8000"
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     volumes:
       - ./src:/code/src
       - ./src/.env:/code/.env
@@ -36,6 +39,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: runtime
     command: arq src.app.core.worker.settings.WorkerSettings
     env_file:
       - ./src/.env
@@ -57,8 +61,10 @@ services:
       # ARQ_WORKERS: 1
       # ARQ_MAX_JOBS: 10
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     volumes:
       - ./src:/code/src
       - ./src/.env:/code/.env
@@ -66,20 +72,22 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: runtime
     # LOW-priority events are enqueued to arq:queue_low_priority, which only
     # this worker consumes. Without it those jobs accumulate unconsumed.
     command: arq src.app.core.worker.settings.LowPriorityWorkerSettings
     env_file:
       - ./src/.env
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     volumes:
       - ./src:/code/src
       - ./src/.env:/code/.env
 
   db:
-
     image: postgres:16
     restart: always
     env_file:
@@ -88,13 +96,23 @@ services:
       - postgres-data:/var/lib/postgresql/data
     expose:
       - "5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
   redis:
-    image: redis:alpine
+    image: redis:7-alpine
     volumes:
       - redis-data:/data
     expose:
       - "6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
 
   #-------- uncomment to run with nginx --------
   # nginx:

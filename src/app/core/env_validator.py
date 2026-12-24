@@ -122,8 +122,14 @@ class EnvironmentValidator:
         """Check production-specific settings."""
         results = []
 
-        env_name = (os.getenv("ENVIRONMENT") or "").lower()
-        if env_name == "production":
+        # P2-C (31.4): Read typed settings.env.ENVIRONMENT (which respects .env)
+        # alongside os.getenv so .env-configured production/staging is never missed.
+        from src.app.core.config import EnvironmentOption
+        from src.app.core.config import settings as _settings
+
+        raw_env = os.getenv("ENVIRONMENT")
+        env_name = raw_env.lower() if raw_env is not None else _settings.env.ENVIRONMENT.value
+        if env_name == EnvironmentOption.PRODUCTION.value:
             if os.getenv("DEBUG", "").lower() in ["true", "1"]:
                 results.append(
                     ValidationResult(
@@ -135,7 +141,7 @@ class EnvironmentValidator:
 
         # P0-B (35.2): Multi-worker production/staging deployments with CRUDAdmin
         # enabled must use Redis session storage rather than process-local memory.
-        if env_name in ("production", "staging"):
+        if env_name in (EnvironmentOption.PRODUCTION.value, EnvironmentOption.STAGING.value):
             raw_workers = os.getenv("DB_WORKERS") or os.getenv("WEB_CONCURRENCY") or "1"
             try:
                 workers = int(raw_workers)
@@ -214,16 +220,20 @@ class EnvironmentValidator:
                     # caller.
                     from concurrent.futures import ThreadPoolExecutor
 
-                    with ThreadPoolExecutor(max_workers=1) as _pool:
-                        try:
-                            response = _pool.submit(
-                                lambda: httpx.get(f"{ollama_base_url}/api/tags", timeout=2.0)
-                            ).result(timeout=2.5)
-                        except Exception:
-                            response = None
-                            is_reachable = False
-                        else:
-                            is_reachable = response is not None and response.status_code == 200
+                    # P2-C (31.4): Avoid `with ThreadPoolExecutor()` which calls
+                    # shutdown(wait=True) and blocks past the 2.5s timeout if DNS hangs.
+                    _pool = ThreadPoolExecutor(max_workers=1)
+                    try:
+                        response = _pool.submit(
+                            lambda: httpx.get(f"{ollama_base_url}/api/tags", timeout=2.0)
+                        ).result(timeout=2.5)
+                    except Exception:
+                        response = None
+                        is_reachable = False
+                    else:
+                        is_reachable = response is not None and response.status_code == 200
+                    finally:
+                        _pool.shutdown(wait=False, cancel_futures=True)
                     if response is not None and not is_reachable:
                         results.append(
                             ValidationResult(

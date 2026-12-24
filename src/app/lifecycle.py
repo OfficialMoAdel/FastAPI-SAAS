@@ -402,8 +402,14 @@ async def _load_security_runtime_config() -> None:
 
 
 async def _warm_startup_caches() -> None:
-    """Warm the auth-critical token blacklist cache on startup (15s bounded)."""
+    """Warm the auth-critical token blacklist cache and dummy bcrypt hash on startup (15s bounded)."""
     logger.info("Starting application cache warming...")
+    try:
+        from src.app.modules.auth import AuthService
+
+        await asyncio.wait_for(AuthService.warm_dummy_bcrypt_hash(), timeout=5.0)
+    except (RuntimeError, OSError, TimeoutError, ValueError) as exc:
+        logger.warning("Dummy bcrypt hash warmup skipped", error=str(exc))
     try:
         await asyncio.wait_for(_warm_token_blacklist_cache(), timeout=15.0)
     except TimeoutError:
@@ -442,18 +448,21 @@ async def _init_admin(application: FastAPI) -> None:
             logger.error("Failed to initialize admin interface", error=str(e))
 
 
+async def _drain_background_tasks() -> None:
+    """Drain tracked fire-and-forget background tasks before tearing down pools (P2-B 29.4)."""
+    from src.app.core.utils.background_task import drain_background_tasks
+
+    await drain_background_tasks(timeout=5.0)
+
+
 async def _teardown_security_listeners() -> None:
     """Shutdown bcrypt thread pool and cancel L1 pubsub invalidation listeners."""
     try:
-        from src.app.core.security import _bcrypt_executor
+        from src.app.core.security.password import shutdown_bcrypt_executor
 
-        if _bcrypt_executor is not None:
-            _bcrypt_executor.shutdown(wait=True)
-            import src.app.core.security
-
-            src.app.core.security._bcrypt_executor = None
+        if shutdown_bcrypt_executor(wait=True):
             logger.info("Bcrypt thread pool shutdown successfully")
-    except Exception as e:  # noqa: BLE001 - P1-17: teardown must not mask shutdown
+    except (RuntimeError, OSError) as e:
         logger.error("Failed to shutdown bcrypt thread pool", error=str(e))
 
     from src.app.core.cache.l1 import stop_all_l1_listeners
@@ -466,6 +475,7 @@ __all__ = [
     "_close_storage_providers",
     "_close_webhook_http_client",
     "_dispose_engine",
+    "_drain_background_tasks",
     "_init_admin",
     "_init_event_bus_and_queue",
     "_init_pool_metrics",

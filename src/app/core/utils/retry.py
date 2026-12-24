@@ -130,16 +130,20 @@ async def with_retry[T](
                 )
 
             wait = delay
+            using_retry_after = False
             if retry_after_attr is not None:
                 server_wait = getattr(e, retry_after_attr, None)
                 if isinstance(server_wait, int | float) and server_wait > 0:
                     wait = min(float(server_wait), max_retry_after)
+                    using_retry_after = True
                     logger.debug(
                         "Honoring server-directed retry wait",
                         retry_after=wait,
                     )
             if jitter:
-                wait = wait * random.uniform(0.5, 1.5)
+                # P2-B (29.4): Never halve a server-directed Retry-After wait;
+                # apply positive-only jitter [1.0, 1.25] when honoring Retry-After.
+                wait = wait * (random.uniform(1.0, 1.25) if using_retry_after else random.uniform(0.5, 1.5))
             if max_elapsed is not None and (_time.monotonic() - start + wait) > max_elapsed:
                 logger.debug("Retry budget exhausted", elapsed=_time.monotonic() - start)
                 break
@@ -190,7 +194,7 @@ async def with_fallback[T](
                 if fallback_error is primary_error:
                     raise fallback_error
                 raise fallback_error from primary_error
-            raise
+            return None  # type: ignore[return-value]
 
 
 def with_fallback_sync[T](

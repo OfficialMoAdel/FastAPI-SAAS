@@ -233,19 +233,12 @@ class PreferencesService:
         db: AsyncSession,
         user_id: int,
     ) -> dict[str, Any]:
-        """Get user preferences.
+        """Get user preferences without performing a DB write on read-only GET (P2-C 42.4)."""
+        prefs = await crud_user_preferences.get_by_user(db=db, user_id=user_id)
+        if prefs is None:
+            from src.app.modules.user_preferences.models import UserPreferences
 
-        Creates default preferences if none exist.
-
-        Args:
-            db: Database session.
-            user_id: User ID.
-
-        Returns:
-            dict: User preferences with updated_at timestamp.
-        """
-        prefs = await crud_user_preferences.get_or_create(db=db, user_id=user_id)
-
+            prefs = UserPreferences(user_id=user_id, preferences=DEFAULT_PREFERENCES.copy())
         return _build_preferences_response(prefs)
 
     async def update_preferences(

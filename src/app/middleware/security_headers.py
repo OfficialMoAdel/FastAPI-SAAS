@@ -40,6 +40,19 @@ class SecurityHeadersMiddleware:
         "form-action 'self'"
     )
 
+    # P2-B (30.4): Relaxed CSP scoped strictly to /docs and /redoc in non-production
+    # environments so Swagger UI and ReDoc render without weakening API routes.
+    DOCS_CSP = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
+        "img-src 'self' data: https:; "
+        "font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    )
+
     def __init__(
         self,
         app,
@@ -91,16 +104,35 @@ class SecurityHeadersMiddleware:
             pairs.append((b"strict-transport-security", self._hsts_value.encode("ascii")))
         self._header_pairs = tuple(pairs)
 
+        # P2-B (30.4): Precompute docs header pairs only in non-production when CSP is enabled.
+        self._docs_header_pairs: tuple[tuple[bytes, bytes], ...] | None = None
+        if self.enable_csp and settings.env.ENVIRONMENT != EnvironmentOption.PRODUCTION:
+            docs_pairs = [
+                (b"content-security-policy", self.DOCS_CSP.encode("ascii"))
+                if name == b"content-security-policy"
+                else (name, val)
+                for name, val in pairs
+            ]
+            self._docs_header_pairs = tuple(docs_pairs)
+
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+
+        path = scope.get("path", "")
+        if self._docs_header_pairs is not None and (
+            path in ("/docs", "/redoc") or path.startswith(("/docs/", "/redoc/"))
+        ):
+            header_pairs = self._docs_header_pairs
+        else:
+            header_pairs = self._header_pairs
 
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
                 # R5-MICRO: setdefault semantics without MutableHeaders —
                 # scan existing names once, append only the missing pairs.
                 existing = {name.lower() for name, _ in message["headers"]}
-                missing = [pair for pair in self._header_pairs if pair[0] not in existing]
+                missing = [pair for pair in header_pairs if pair[0] not in existing]
                 if missing:
                     message["headers"] = [*message["headers"], *missing]
 

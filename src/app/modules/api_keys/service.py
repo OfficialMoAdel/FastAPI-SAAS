@@ -316,6 +316,7 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
                 "expires_at": key_record.expires_at.isoformat() if key_record.expires_at else None,
                 "scopes": api_key_data.scopes,
                 "issued_for_user_id": owner_user_id,
+                "actor_user_id": user_id,
             },
         )
 
@@ -390,6 +391,8 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         key_id: int,
         user_id: int,
         tenant_id: UUID,
+        *,
+        actor_user_id: int | None = None,
     ) -> dict[str, str]:
         """Revoke an API key.
 
@@ -482,6 +485,7 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
             tombstone = json_dumps({"is_active": False, "revoked": True}, as_str=True)
             await cache_client.set(self._get_cache_key(api_key_hashed), tombstone, ttl=API_KEY_CACHE_TTL)
 
+        resolved_actor_id = actor_user_id if actor_user_id is not None else user_id
         # Audit log the revocation
         await audit(
             action="api_key.revoked",
@@ -493,6 +497,8 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
                 "key_name": api_key_name,
                 "key_prefix": api_key_prefix,
                 "was_active": api_key_is_active,
+                "owner_user_id": user_id,
+                "actor_user_id": resolved_actor_id,
             },
         )
 

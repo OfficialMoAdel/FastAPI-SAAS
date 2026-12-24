@@ -32,6 +32,7 @@ from src.app.lifecycle import (
     _close_storage_providers,
     _close_webhook_http_client,
     _dispose_engine,
+    _drain_background_tasks,
     _remove_init_event,
     _shutdown_ai_providers,
 )
@@ -129,6 +130,7 @@ def lifespan_factory(
             StartupPhase("warm_caches", partial(_lc._start_cache_warmer, initialization_complete), None),
         ]
         factory_tail: list[Callable[[], Awaitable[None]]] = [
+            _drain_background_tasks,
             partial(_remove_init_event, app),
             _close_storage_providers,
             _dispose_engine,

@@ -84,6 +84,17 @@ class AuthService:
             cls._DUMMY_BCRYPT_HASHES[rounds] = cached
         return cached
 
+    @classmethod
+    async def warm_dummy_bcrypt_hash(cls) -> str:
+        """Compute and cache the dummy bcrypt hash off the event loop (P3 25.2-low)."""
+        rounds = int(settings.crypt.BCRYPT_ROUNDS)
+        cached = cls._DUMMY_BCRYPT_HASHES.get(rounds)
+        if cached is not None:
+            return cached
+        import asyncio
+
+        return await asyncio.to_thread(cls._dummy_bcrypt_hash)
+
     def __init__(
         self,
         lockout_policy: LoginLockoutPolicy | None = None,
@@ -213,14 +224,14 @@ class AuthService:
         # SECURITY: Use dummy hash if user not found to prevent timing attacks.
         # This ensures bcrypt verification always takes ~100ms, preventing
         # attackers from enumerating valid usernames via response time analysis.
-        hash_to_verify = db_user["hashed_password"] if db_user else self._dummy_bcrypt_hash()
+        hash_to_verify = db_user["hashed_password"] if db_user else await self.warm_dummy_bcrypt_hash()
         # SSO-only accounts store a non-bcrypt sentinel ("!SSO_ONLY_ACCOUNT_NO_PASSWORD")
         # in place of a real password. Passing it to verify_password raises UnknownHashError
         # (500). Treat the sentinel as an invalid password so the login fails cleanly with 401.
         # Empty/missing hashes (e.g. partially migrated rows) are handled the same way.
         if not hash_to_verify or hash_to_verify.startswith("!SSO_ONLY"):
             # Still perform dummy bcrypt to prevent timing-based account enumeration
-            await verify_password(password, self._dummy_bcrypt_hash())
+            await verify_password(password, await self.warm_dummy_bcrypt_hash())
             return None
         password_valid = await verify_password(password, hash_to_verify)
 

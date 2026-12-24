@@ -22,6 +22,8 @@ _bcrypt_executor: ThreadPoolExecutor | None = None
 
 # bcrypt silently truncates secrets beyond 72 bytes (A7 FIX)
 _BCRYPT_MAX_SECRET_BYTES = 72
+_PREHASH_DOMAIN = b"bcrypt-prehash-v1:"
+_PREHASH_PREFIX = b"v1:"
 
 
 def _get_bcrypt_executor() -> ThreadPoolExecutor:
@@ -33,20 +35,39 @@ def _get_bcrypt_executor() -> ThreadPoolExecutor:
     return _bcrypt_executor
 
 
-def _normalize_secret(password: str) -> bytes:
-    """Return the bcrypt secret bytes for a password (A7 FIX).
+def shutdown_bcrypt_executor(*, wait: bool = True) -> bool:
+    """Shut down the module-level bcrypt thread pool directly (P2-B 33.4).
 
-    bcrypt silently truncates secrets longer than 72 bytes, discarding the
-    tail entropy. Passwords over the limit are pre-hashed with SHA-256 and
-    base64-encoded (44 ASCII bytes), which bcrypt accepts without truncation.
-    The same normalization is applied by both get_password_hash() and
-    verify_password(), so existing hashes for passwords <= 72 bytes remain
-    valid.
+    Returns True when a live executor was shut down, False if none had been created.
     """
+    global _bcrypt_executor
+    executor = _bcrypt_executor
+    _bcrypt_executor = None
+    if executor is None:
+        return False
+    executor.shutdown(wait=wait)
+    return True
+
+
+def _legacy_normalize_secret(password: str) -> bytes:
+    """Legacy >72-byte pre-hash (unprefixed SHA-256 base64) for backward-compatible verification."""
+    encoded = password.encode("utf-8")
+    return base64.b64encode(hashlib.sha256(encoded).digest())
+
+
+def _normalize_secret(password: str) -> bytes:
+    """Return the bcrypt secret bytes for a password (A7 FIX / P2-B 33.4).
+
+    Rejects NUL bytes (which C bcrypt truncates on <=72-byte inputs) and
+    domain-separates >72-byte pre-hashes with a versioned prefix so they
+    cannot collide with a literal 44-byte base64 password.
+    """
+    if "\x00" in password:
+        raise ValueError("Password must not contain NUL bytes")
     encoded = password.encode("utf-8")
     if len(encoded) <= _BCRYPT_MAX_SECRET_BYTES:
         return encoded
-    return base64.b64encode(hashlib.sha256(encoded).digest())
+    return _PREHASH_PREFIX + base64.b64encode(hashlib.sha256(_PREHASH_DOMAIN + encoded).digest())
 
 
 def needs_rehash(hashed_password: str) -> bool:
@@ -80,17 +101,22 @@ async def verify_password(plain_password: str, hashed_password: str) -> bool:
     instead of raising AttributeError past the (ValueError, TypeError) catch
     and becoming a 500.
     """
-    if not isinstance(hashed_password, str) or not hashed_password:
+    if not isinstance(hashed_password, str) or not hashed_password or not isinstance(plain_password, str):
         return False
 
     try:
+        secret = _normalize_secret(plain_password)
+        hashed_bytes = hashed_password.encode()
         loop = asyncio.get_running_loop()
-        result: bool = await loop.run_in_executor(
-            _get_bcrypt_executor(), bcrypt.checkpw, _normalize_secret(plain_password), hashed_password.encode()
-        )
+        result: bool = await loop.run_in_executor(_get_bcrypt_executor(), bcrypt.checkpw, secret, hashed_bytes)
+        if not result and len(plain_password.encode("utf-8")) > _BCRYPT_MAX_SECRET_BYTES:
+            # P2-B (33.4): Backward-compatible fallback for hashes created before
+            # domain-separated >72-byte pre-hashing.
+            legacy_secret = _legacy_normalize_secret(plain_password)
+            result = await loop.run_in_executor(_get_bcrypt_executor(), bcrypt.checkpw, legacy_secret, hashed_bytes)
         return result
     except (ValueError, TypeError) as e:
-        # Only catch specific bcrypt errors, not all exceptions
+        # Only catch specific bcrypt / NUL-byte errors, not all exceptions
         _jwt_logger.error("Password verification failed", error=e)
         return False
 

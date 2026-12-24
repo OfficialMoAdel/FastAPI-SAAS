@@ -61,13 +61,19 @@ async def list_api_keys(
     service: APIKeyServiceDep,
     page: int = Query(1, ge=1),
     per_page: int = Query(10, ge=1, le=100),
+    user_id: int | None = Query(
+        None,
+        ge=1,
+        description="Optional target user ID (admins with USERS_MANAGE; defaults to caller)",
+    ),
 ) -> Any:
-    """List API keys for the current user.
+    """List API keys for the current user (or a target user for admins).
 
     Returns key metadata only - the actual keys are never returned after creation.
     """
+    target_user_id = user_id if user_id is not None else ctx.user_id
     result = await service.list_api_keys(
-        user_id=ctx.user_id,
+        user_id=target_user_id,
         tenant_id=ctx.tenant_id,
         page=page,
         items_per_page=per_page,
@@ -89,15 +95,22 @@ async def revoke_api_key(
     key_id: int,
     ctx: RequestContextDep,
     service: APIKeyServiceDep,
+    user_id: int | None = Query(
+        None,
+        ge=1,
+        description="Optional target owner user ID (admins with USERS_MANAGE; defaults to caller)",
+    ),
 ) -> APIKeyRevokeResponse:
     """Revoke an API key.
 
     This immediately invalidates the key. This action cannot be undone.
     """
+    target_user_id = user_id if user_id is not None else ctx.user_id
     result = await service.revoke_api_key(
         key_id=key_id,
-        user_id=ctx.user_id,
+        user_id=target_user_id,
         tenant_id=ctx.tenant_id,
+        actor_user_id=ctx.user_id,
     )
     return APIKeyRevokeResponse(message=result["message"])
 

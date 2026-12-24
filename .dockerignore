@@ -19,7 +19,7 @@ coverage.xml
 .git
 .mypy_cache
 .pytest_cache
-.hypothesiss
+.hypothesis
 scripts/*
 !scripts/run_perf_baseline.sh
 !scripts/setup_locust_test_data.py

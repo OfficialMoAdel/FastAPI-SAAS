@@ -9,7 +9,7 @@ username/tenant comparisons.
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep, get_current_superuser
@@ -128,9 +128,73 @@ async def export_my_gdpr_data(
     return await gdpr.export_user_data(user_id=ctx.user_id, tenant_id=tenant_id, actor_user_id=ctx.user_id)
 
 
+_GDPR_STEP_UP_MAX_AGE_SECONDS = 900  # 15 minutes
+
+
+async def _verify_gdpr_step_up(
+    ctx: RequestContextDep,
+    body: GDPRAnonymizeRequest | None,
+    *,
+    request: Request | None = None,
+) -> None:
+    """Flexible multi-factor step-up for irreversible GDPR Art. 17 erasure (P2-C 38.4).
+
+    Never password-only so SSO-only and Passkey-only users retain full Art. 17 erasure:
+    accepts superuser override, a fresh authentication (``auth_time`` or ``iat`` within
+    15 minutes), a verified account password, or a verified TOTP code.
+    """
+    import time
+
+    from src.app.core.security import verify_password
+    from src.app.shared.exceptions import ForbiddenError
+
+    if ctx.is_superuser:
+        return
+
+    # 1. Recent authentication (covers Passkey, SSO, Magic Link, and recent Password logins)
+    req_obj = request if request is not None else getattr(ctx, "request", None)
+    jwt_payload = getattr(req_obj.state, "jwt_payload", None) if req_obj is not None else None
+    if isinstance(jwt_payload, dict):
+        auth_ts = jwt_payload.get("auth_time") or jwt_payload.get("iat")
+        if isinstance(auth_ts, int | float) and (time.time() - float(auth_ts)) <= _GDPR_STEP_UP_MAX_AGE_SECONDS:
+            return
+
+    # 2. Password step-up (when user has a real password hash and supplied one)
+    if body is not None and body.password:
+        hashed_pw = getattr(ctx.user, "hashed_password", None)
+        if isinstance(hashed_pw, str) and hashed_pw and not hashed_pw.startswith("!SSO_ONLY"):
+            if await verify_password(body.password, hashed_pw):
+                return
+
+    # 3. TOTP step-up (when user has MFA enabled and supplied a TOTP code)
+    if body is not None and body.totp_code:
+        from src.app.modules.auth import get_mfa_service
+        from src.app.modules.auth.schemas import MFAVerifyRequest
+        from src.app.shared.exceptions import AppException
+
+        mfa_svc = get_mfa_service()
+        try:
+            verify_res = await mfa_svc.verify_totp_token(
+                ctx.user_id,
+                MFAVerifyRequest(totp_token=body.totp_code),
+                ctx.db,
+                prevent_replay=True,
+            )
+            if verify_res and verify_res.get("verified", True):
+                return
+        except AppException:
+            pass
+
+    raise ForbiddenError(
+        "Step-up verification required for GDPR erasure: re-authenticate recently or supply a valid password or TOTP.",
+        reason="step_up_required",
+    )
+
+
 @router.post("/{user_id}/anonymize", response_model=GDPRAnonymizeResponse)
 async def anonymize_user_gdpr(
     user_id: int,
+    request: Request,
     ctx: RequestContextDep,
     body: GDPRAnonymizeRequest | None = None,
     gdpr: GDPRService = Depends(get_gdpr_service_dep),
@@ -138,6 +202,7 @@ async def anonymize_user_gdpr(
     """GDPR Art. 17 anonymization: scrub PII & credentials while preserving financial/audit ledgers."""
     tenant_id = ctx.require_tenant().tenant_id
     ctx.require_ownership(user_id)
+    await _verify_gdpr_step_up(ctx, body, request=request)
     reason = body.reason if body is not None else "gdpr_erasure"
     return await gdpr.anonymize_user(
         user_id=user_id,
@@ -268,8 +333,8 @@ async def read_user_tier(
     # SECURITY: IDOR via the single ownership seam — the path may carry an
     # int id or a username; check both against the principal.
     principal_id = str(ctx.user_id)
-    principal_username = str(ctx.user.username)
-    if str(user_id) != principal_id and str(user_id) != principal_username:
+    principal_username = str(ctx.user.username).lower()
+    if str(user_id) != principal_id and str(user_id).lower() != principal_username:
         ctx.require_ownership(user_id)
 
     result = await service.get_with_tier(user_id)

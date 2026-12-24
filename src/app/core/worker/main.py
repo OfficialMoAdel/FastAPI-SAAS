@@ -1,24 +1,23 @@
 """Entry point for running the ARQ background worker with optimal settings."""
 
-import asyncio
 import sys
 
 from arq.cli import cli
 
-from src.app.core.logger import get_logger
-
-logger = get_logger(__name__)
+from src.app.core.logger import get_logger, setup_logging
 
 
 def main() -> None:
-    """Initialize event loop policy and run the ARQ worker."""
-    # Set uvloop policy on Unix platforms for better performance
+    """Configure structured logging, install uvloop on Unix, and run the ARQ worker (P2-C 42.4)."""
+    setup_logging()
+    logger = get_logger(__name__)
+
     if sys.platform != "win32":
         try:
             import uvloop
 
-            asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-            logger.info("Configured uvloop as the event loop policy for the worker")
+            uvloop.install()
+            logger.info("Configured uvloop as the event loop for the worker")
         except ImportError:
             logger.warning("uvloop not installed, falling back to default asyncio event loop")
 

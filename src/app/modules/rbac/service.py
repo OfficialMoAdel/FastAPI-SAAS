@@ -189,9 +189,6 @@ class RoleService:
         affected_user_ids = await crud_associations.get_role_affected_user_ids(self.db, self.tenant_id, role_id)
         await crud_roles.delete_relations(self.db, role_id, tenant_id=self.tenant_id)
         await self.db.delete(role)
-        # T110: Defer commit until after token_version increment to maintain atomicity
-        # Invalidate cache for the deleted role
-        await self._invalidate_role_cache(role_id)
 
         # BUG FIX: Also invalidate permission caches and bump token_version for all affected users
         if affected_user_ids:
@@ -202,9 +199,7 @@ class RoleService:
 
             # One seam call owns the whole mutation-time transition: SQL bump,
             # commit, permission-cache flush (batched internally, P-M7), and
-            # user-cache invalidation. The flush used to be a second hand-rolled
-            # call here, which meant this outcome had two spellings depending on
-            # which role mutation reached it.
+            # user-cache invalidation.
             await invalidate_user_sessions(
                 self.db,
                 affected_user_ids,
@@ -215,6 +210,10 @@ class RoleService:
             )
         else:
             await self.db.commit()
+
+        # P2-A (26.4): Invalidate role cache AFTER commit so concurrent readers
+        # cannot repopulate stale permissions before the deletion is durable.
+        await self._invalidate_role_cache(role_id)
 
     async def get_all_permissions(self) -> Sequence[Permission]:
         """Get all available permissions in the system.
