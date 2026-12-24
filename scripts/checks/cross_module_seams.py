@@ -314,7 +314,7 @@ def scan_bus(app_root: Path | None = None) -> tuple[set[str], set[str]]:
                 continue
             if (
                 isinstance(node.func, ast.Attribute)
-                and node.func.attr == "publish"
+                and node.func.attr in {"publish", "publish_strict"}
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
                 and isinstance(node.args[0].value, str)

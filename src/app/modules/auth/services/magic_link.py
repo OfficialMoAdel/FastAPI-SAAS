@@ -185,6 +185,8 @@ class MagicLinkService:
             await self.db.commit()
         except Exception as e:
             logger.error("Failed to set up magic link", exc_info=True)
+            # P1-12: Roll back pending MagicLink/OutboxEvent writes before discarding the Redis token.
+            await self._rollback_quietly()
             # R2-23: the token must not outlive the failure that orphaned it —
             # it is a live 15-minute credential the user will never receive.
             await self._discard_magic_link_token(manager, token)

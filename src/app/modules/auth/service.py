@@ -689,10 +689,12 @@ class AuthService:
             else:
                 raw_exp = old_refresh_payload.get("exp") or user_data.exp
                 jwt_exp = float(raw_exp) if isinstance(raw_exp, int | float) else None
+                # P1-12: Pass jwt_exp unconditionally; is_session_valid() already enforces
+                # TOKEN_CACHE_FAILURE_MODE identically across access and refresh paths.
                 session_ok = await global_session_manager.is_session_valid(
                     db_user["id"],
                     str(carried_sid),
-                    jwt_exp=jwt_exp if fail_mode == "fail_open" else None,
+                    jwt_exp=jwt_exp,
                 )
                 if not session_ok:
                     raise UnauthorizedError("Session has been revoked.")
@@ -797,15 +799,16 @@ class AuthService:
         username = user_data.username_or_email if user_data else "unknown"
         user_id_val = db_user["id"] if db_user else None
         tenant_id_val = db_user.get("tenant_id") if db_user else None
-        # P0-C (42.1): Publish auth.logout webhook event via event bus without
-        # calling db.commit() on the session blacklist_tokens() already committed.
+        # P0-C (42.1) / P1-12: Publish auth.logout webhook event via publish_strict so
+        # ARQ/Redis enqueue failures surface into the warning log rather than being
+        # silently discarded by publish().
         if tenant_id_val is not None:
             try:
                 from redis.exceptions import RedisError
 
                 from src.app.core.events import EventPriority, event_bus
 
-                await event_bus.publish(
+                await event_bus.publish_strict(
                     "auth.logout",
                     {
                         "user_id": user_id_val,

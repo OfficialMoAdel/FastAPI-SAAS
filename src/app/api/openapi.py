@@ -5,6 +5,7 @@ Extracted per PR-09 (Finding #5) from main.py.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 from fastapi import FastAPI
@@ -14,12 +15,67 @@ from fastapi.params import Security
 from src.app.api.deps.auth import (
     get_current_superuser,
     get_current_user,
+    get_optional_auth_context,
     get_optional_user,
     get_user_by_api_key,
 )
 from src.app.api.deps.request_context import get_request_context
 from src.app.core.config import settings
 from src.app.core.principal import get_auth_context
+
+
+def _iter_dependant(dependant: Any, optional_auth_ids: set[int]) -> Iterator[tuple[Any, bool]]:
+    """Walk FastAPI's dependant graph, stopping before descending into optional-auth subtrees."""
+    seen: set[int] = set()
+    stack = [dependant]
+    while stack:
+        node = stack.pop()
+        if node is None or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if id(getattr(node, "call", None)) in optional_auth_ids:
+            yield node, True
+            continue
+        yield node, False
+        stack.extend(getattr(node, "dependencies", None) or [])
+
+
+def _classify_route_auth(
+    route: Any,
+    *,
+    superuser_id: int,
+    optional_auth_ids: set[int],
+    auth_callables: set[int],
+) -> tuple[bool, bool, bool]:
+    """Return ``(is_protected, is_superuser, has_optional_auth)`` for one FastAPI route."""
+    dep_candidates: list[Any] = list(getattr(route, "dependencies", []) or [])
+    has_optional_auth = False
+    for node, is_optional in _iter_dependant(getattr(route, "dependant", None), optional_auth_ids):
+        if is_optional:
+            has_optional_auth = True
+            continue
+        call = getattr(node, "call", None)
+        if call is not None:
+            dep_candidates.append(call)
+
+    is_protected = False
+    is_superuser = False
+    for dep in dep_candidates:
+        fn = dep.dependency if (hasattr(dep, "dependency") and callable(dep.dependency)) else dep
+        if not callable(fn):
+            continue
+        if id(fn) in optional_auth_ids:
+            has_optional_auth = True
+        elif id(fn) == superuser_id:
+            is_protected = True
+            is_superuser = True
+        elif isinstance(dep, Security) or id(fn) in auth_callables:
+            is_protected = True
+        else:
+            qualname = f"{getattr(fn, '__module__', '')}.{getattr(fn, '__qualname__', '')}"
+            if qualname.startswith("src.app.core.rbac.dependencies.requires_permission"):
+                is_protected = True
+    return is_protected, is_superuser, has_optional_auth
 
 
 def build_custom_openapi(app: FastAPI) -> dict[str, Any]:
@@ -64,7 +120,9 @@ def build_custom_openapi(app: FastAPI) -> dict[str, Any]:
     # so they advertise bearerAuth only (API keys are explicitly rejected on superuser routes).
     protected: set[tuple[str, str]] = set()
     superuser_only: set[tuple[str, str]] = set()
+    optional_only: set[tuple[str, str]] = set()
     superuser_id = id(get_current_superuser)
+    optional_auth_ids = {id(get_optional_user), id(get_optional_auth_context)}
     auth_callables = {
         id(fn)
         for fn in (
@@ -77,66 +135,25 @@ def build_custom_openapi(app: FastAPI) -> dict[str, Any]:
     }
 
     for route in app.routes:
-        if not hasattr(route, "dependencies"):
+        if not hasattr(route, "dependencies") or not hasattr(route, "path"):
             continue
 
-        # S-47 FIX: `APIRoute.dependencies` is the ROUTER-level list only. The
-        # signature-level `Depends(...)` that almost every protected route uses
-        # (`ctx: RequestContextDep` in the handler signature) lives on
-        # `route.dependant` - a graph of `Dependant.call`s - and was never read
-        # here. So almost every secured route was published in the OpenAPI
-        # schema with no security marker, and generated clients inherited a
-        # false picture of what is authenticated.
-        #
-        # Walk the dependant graph so signature-level dependencies count too.
-        optional_auth_id = id(get_optional_user)
-
-        def _iter_dependant(dependant: Any) -> Any:
-            seen: set[int] = set()
-            stack = [dependant]
-            while stack:
-                node = stack.pop()
-                if node is None or id(node) in seen:
-                    continue
-                seen.add(id(node))
-                # Do not descend into optional-auth subtrees (they catch auth errors).
-                if id(getattr(node, "call", None)) == optional_auth_id:
-                    continue
-                yield node
-                stack.extend(getattr(node, "dependencies", None) or [])
-
-        # Collect BOTH shapes: `route.dependencies` holds `params.Depends`
-        # objects, while a dependant node's `.call` is the already-RESOLVED
-        # callable (a plain function for `Depends(get_request_context)`).
-        dep_candidates: list[Any] = list(getattr(route, "dependencies", []) or [])
-        for node in _iter_dependant(getattr(route, "dependant", None)):
-            call = getattr(node, "call", None)
-            if call is not None:
-                dep_candidates.append(call)
-
-        route_is_protected = False
-        route_is_superuser = False
-        for dep in dep_candidates:
-            fn = dep.dependency if (hasattr(dep, "dependency") and callable(dep.dependency)) else dep
-            if not callable(fn):
-                continue
-
-            if id(fn) == superuser_id:
-                route_is_protected = True
-                route_is_superuser = True
-            elif isinstance(dep, Security) or id(fn) in auth_callables:
-                route_is_protected = True
-            else:
-                qualname = f"{getattr(fn, '__module__', '')}.{getattr(fn, '__qualname__', '')}"
-                if qualname.startswith("src.app.core.rbac.dependencies.requires_permission"):
-                    route_is_protected = True
-
-        if route_is_protected and hasattr(route, "path"):
-            for http_method in getattr(route, "methods", set()) or set():
-                key = (route.path, http_method.upper())
+        # S-47 FIX: Walk route.dependant alongside route.dependencies so
+        # signature-level Depends(...) count too (P1-22).
+        route_is_protected, route_is_superuser, route_has_optional_auth = _classify_route_auth(
+            route,
+            superuser_id=superuser_id,
+            optional_auth_ids=optional_auth_ids,
+            auth_callables=auth_callables,
+        )
+        for http_method in getattr(route, "methods", set()) or set():
+            key = (route.path, http_method.upper())
+            if route_is_protected:
                 protected.add(key)
                 if route_is_superuser:
                     superuser_only.add(key)
+            elif route_has_optional_auth:
+                optional_only.add(key)
 
     # Apply security only to protected routes (keyed by path AND method, so a
     # public GET on a path with a protected POST is not marked secured).
@@ -151,6 +168,9 @@ def build_custom_openapi(app: FastAPI) -> dict[str, Any]:
                 method["security"] = [{"bearerAuth": []}]
             elif key in protected:
                 method["security"] = [{"bearerAuth": []}, {"ApiKeyAuth": []}]
+            elif key in optional_only:
+                # Strip FastAPI's auto-injected APIKeyHeader security from optional-auth subtrees.
+                method.pop("security", None)
 
     app.openapi_schema = openapi_schema
     return app.openapi_schema

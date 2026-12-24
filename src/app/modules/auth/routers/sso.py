@@ -25,6 +25,7 @@ from src.app.modules.auth.enterprise_sso_schemas import (
     EnterpriseSSOProviderUpdate,
 )
 from src.app.modules.auth.errors import SSOGatewayError
+from src.app.modules.auth.providers.base import SSOProviderResponseError
 from src.app.modules.auth.rate_limit import check_auth_rate_limit
 from src.app.modules.auth.schemas import AuthTokenResponse, SSOProvider, SSOProviderRead, SSOProvidersResponse
 from src.app.modules.auth.services.enterprise_sso import EnterpriseSSOService, get_enterprise_sso_service
@@ -312,6 +313,8 @@ async def handle_callback(
         # Item 7: provider-transport 502 as a domain error with cookie
         # hygiene (was a sanctioned HTTPException); the table maps it.
         raise _gateway_error("Provider returned an error response.", 502)
+    except SSOProviderResponseError:
+        raise _gateway_error("Provider returned a malformed response.", 502)
     except httpx.RequestError:
         # Connection-layer failures (DNS, refused, reset, pool exhaustion)
         # are transport failures too — 502 with cookie hygiene, not the
@@ -375,6 +378,8 @@ async def handle_post_callback(
         # Item 7: provider-transport 502 as a domain error with cookie
         # hygiene (was a sanctioned HTTPException); the table maps it.
         raise _gateway_error("Provider returned an error response.", 502)
+    except SSOProviderResponseError:
+        raise _gateway_error("Provider returned a malformed response.", 502)
     except httpx.RequestError:
         # Connection-layer failures (DNS, refused, reset, pool exhaustion)
         # are transport failures too — 502 with cookie hygiene, not the

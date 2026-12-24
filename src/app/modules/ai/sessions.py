@@ -311,8 +311,11 @@ class AISettingsService(BaseService[AISettings]):
         get_tenant = _ai_svc_attr("get_current_tenant", get_current_tenant)
         settings_crud = _ai_svc_attr("crud_ai_settings", crud_ai_settings)
         tenant = get_tenant()
-        tenant_id = tenant.id if tenant else None
-        row = await settings_crud.get(db=self.db, user_id=user_id, tenant_id=tenant_id)
+        # P1-14: AISettings is unique per (tenant_id, user_id). Refuse unscoped
+        # multi-row lookups when no tenant context is active.
+        if tenant is None:
+            return None
+        row = await settings_crud.get(db=self.db, user_id=user_id, tenant_id=tenant.id)
         return dict(row) if row is not None else None
 
     async def get_or_create_settings(self, user_id: int) -> dict[str, Any]:

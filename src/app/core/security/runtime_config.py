@@ -130,11 +130,10 @@ async def read_stored_runtime_config() -> dict[str, Any]:
     if cache_client.client is None:
         return {}
     try:
-        # P0-B (33.1): Use get_strict() so Redis transport errors raise
-        # RuntimeConfigUnavailableError rather than reading as "{}" and letting
-        # a subsequent merge wipe all previously stored overrides.
-        get_fn = getattr(cache_client, "get_strict", cache_client.get)
-        data = await get_fn(RUNTIME_CONFIG_KEY)
+        # P0-B (33.1) / P1-18: Call get_strict() directly so Redis transport errors
+        # raise RuntimeConfigUnavailableError rather than silently downgrading to
+        # fail-open get() and wiping previously stored overrides.
+        data = await cache_client.get_strict(RUNTIME_CONFIG_KEY)
     except Exception as e:
         raise RuntimeConfigUnavailableError(str(e)) from e
     try:
@@ -147,18 +146,17 @@ async def read_stored_runtime_config() -> dict[str, Any]:
 
 
 async def _write_stored_runtime_config(config: Mapping[str, Any]) -> bool:
-    """Write the whole override blob strictly so Redis failures surface (P0-B 33.1)."""
+    """Write the whole override blob strictly so Redis failures surface (P0-B 33.1 / P1-18)."""
     payload = json_dumps(config, as_str=True)
     try:
-        set_fn = getattr(cache_client, "set_strict", None)
-        if set_fn is not None:
-            await set_fn(RUNTIME_CONFIG_KEY, payload, ttl=RUNTIME_CONFIG_TTL)
-        else:
-            await cache_client.set(RUNTIME_CONFIG_KEY, payload, ttl=RUNTIME_CONFIG_TTL)
+        await cache_client.set_strict(RUNTIME_CONFIG_KEY, payload, ttl=RUNTIME_CONFIG_TTL)
         return True
     except Exception as e:
         logger.error("Failed to persist security runtime config", error=str(e))
         return False
+
+
+_reload_tasks: set[asyncio.Task[Any]] = set()
 
 
 def _on_runtime_config_invalidation(payload: str) -> None:
@@ -166,9 +164,11 @@ def _on_runtime_config_invalidation(payload: str) -> None:
     if payload == "*":
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(load_runtime_config())
+            task = loop.create_task(load_runtime_config())
+            _reload_tasks.add(task)
+            task.add_done_callback(_reload_tasks.discard)
         except RuntimeError:
-            pass
+            logger.debug("runtime_config_reload_skipped_no_running_loop")
         return
     try:
         decoded = json_loads(payload)

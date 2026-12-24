@@ -233,11 +233,12 @@ jobs:
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: test_db
 
-      - name: Run FORCE RLS integration tests on Alembic-migrated database (P1-E 41.3)
+      - name: Run FORCE RLS integration tests on Alembic-migrated database (P1-E 41.3 / P1-9)
         run: uv run pytest tests/integration/ -k "rls" -q
         env:
           ENVIRONMENT: local
           SECRET_KEY: "12345678901234567890123456789012"
+          TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/parity_check
           POSTGRES_SERVER: localhost
           POSTGRES_PORT: "5432"
           POSTGRES_USER: postgres

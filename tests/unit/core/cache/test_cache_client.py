@@ -27,6 +27,9 @@ class InMemoryCacheAdapter:
     async def set(self, key: str, value: str, ttl: int | None = None) -> None:
         self._store[key] = value  # ttl ignored — fake has no expiry
 
+    async def set_strict(self, key: str, value: str, ttl: int | None = None) -> None:
+        self._store[key] = value
+
     async def set_nx(self, key: str, value: str, ttl: int) -> bool:
         if key in self._store:
             return False
@@ -138,6 +141,7 @@ class TestContractBothAdapters:
             "get",
             "get_strict",
             "set",
+            "set_strict",
             "set_nx",
             "set_nx_many",
             "delete",
@@ -156,6 +160,7 @@ class TestContractBothAdapters:
             dir(fake_adapter)
         )
         assert hasattr(CacheClient, "set_nx_many"), "set_nx_many must be part of the Protocol"
+        assert hasattr(CacheClient, "set_strict"), "set_strict must be part of the Protocol"
         assert hasattr(CacheClient, "delete_strict"), "delete_strict must be part of the Protocol"
 
 

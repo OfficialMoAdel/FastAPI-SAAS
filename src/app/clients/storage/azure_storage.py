@@ -138,7 +138,10 @@ class AzureBlobStorage(StorageProvider):
         container = await self._get_container_client()
         blob_client = container.get_blob_client(safe_path)
 
-        stream = await blob_client.download_blob()
+        try:
+            stream = await blob_client.download_blob()
+        except ResourceNotFoundError as exc:
+            raise FileNotFoundError(safe_path) from exc
         async for chunk in stream.chunks():
             yield chunk
 

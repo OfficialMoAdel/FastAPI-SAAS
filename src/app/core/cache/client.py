@@ -50,6 +50,10 @@ class CacheClient(Protocol):
         """Set ``key`` to ``value`` with an optional TTL in seconds."""
         ...  # pragma: no cover - Protocol
 
+    async def set_strict(self, key: str, value: str, ttl: int | None = None) -> None:
+        """Set ``key`` to ``value`` without swallowing backend or missing-client errors (P1-18)."""
+        ...  # pragma: no cover - Protocol
+
     async def set_nx(self, key: str, value: str, ttl: int) -> bool:
         """Atomically set ``key`` only if absent; return True if acquired.
 

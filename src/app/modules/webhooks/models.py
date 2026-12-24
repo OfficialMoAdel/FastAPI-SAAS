@@ -62,7 +62,7 @@ class WebhookEndpoint(Base, UUIDMixin):
         comment="Target URL for webhook deliveries",
     )
     secret: Mapped[str] = mapped_column(
-        String(255),
+        String(512),
         nullable=False,
         comment="HMAC secret for signature generation (encrypted at rest)",
     )
@@ -95,13 +95,13 @@ class WebhookEndpoint(Base, UUIDMixin):
         comment="Free-form operator metadata for this endpoint",
     )
     signing_secret: Mapped[str | None] = mapped_column(
-        String(255),
+        String(512),
         nullable=True,
         default=None,
         comment="Per-endpoint signing secret for webhook verification (encrypted fernet string)",
     )
     old_signing_secret: Mapped[str | None] = mapped_column(
-        String(255),
+        String(512),
         nullable=True,
         default=None,
         comment="Old signing secret for webhook verification during grace period (encrypted fernet string)",

@@ -55,8 +55,25 @@ COMMON_EXEMPT_PATHS: frozenset[str] = COMMON_EXEMPT_EXACT_PATHS | COMMON_EXEMPT_
 
 
 def _normalize_path(path: str) -> str:
-    """Collapse repeated slashes (e.g. ``//api/v1/health`` -> ``/api/v1/health``)."""
-    return _MULTI_SLASH_RE.sub("/", path) if "//" in path else path
+    """Collapse repeated slashes and resolve dot-segments before exemption matching (P1-6)."""
+    if "//" in path:
+        path = _MULTI_SLASH_RE.sub("/", path)
+    if "/." not in path and path != ".":
+        return path
+    leading_slash = path.startswith("/")
+    parts: list[str] = []
+    for segment in path.split("/"):
+        if not segment or segment == ".":
+            continue
+        if segment == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(segment)
+    normalized = "/".join(parts)
+    if leading_slash:
+        return f"/{normalized}"
+    return normalized or "/"
 
 
 def is_path_exempt(

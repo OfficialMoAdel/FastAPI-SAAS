@@ -22,8 +22,10 @@ def build_frontend_token_url(
     *,
     param: str = "token",
 ) -> str:
-    """Assemble a frontend token link with normalized slashes and percent-encoded token (P0-C 42.2)."""
-    base = (frontend_url or "").rstrip("/")
+    """Assemble a frontend token link with normalized slashes and percent-encoded token (P0-C 42.2 / P1-15)."""
+    base = (frontend_url or "").strip().rstrip("/")
+    if not base:
+        raise ValueError("FRONTEND_URL is not configured; cannot build frontend token link")
     normalized_path = path if path.startswith("/") else f"/{path}"
     return f"{base}{normalized_path}?{param}={quote(token, safe='')}"
 

@@ -331,7 +331,8 @@ class DashboardService:
         and is stated in the schema descriptions so it cannot be
         misread as a per-range-active-user figure.
         """
-        total_cents = max(0, row[offset] or 0)
+        # P1-16: Preserve negative net revenue when refunds exceed charges in the window.
+        total_cents = row[offset] or 0
         total_revenue = total_cents / 100.0
         total_subs = row[offset + 1] or 0
         mrr = float(row[offset + 2] or 0.0)

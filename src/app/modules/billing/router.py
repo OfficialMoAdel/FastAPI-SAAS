@@ -445,8 +445,17 @@ class PortalSessionRequest(BaseModel):
         from src.app.modules.billing.checkout_service import validate_portal_return_url
         from src.app.shared.exceptions import ValidationError as DomainValidationError
 
+        frontend_url = (_settings.app.FRONTEND_URL or "").strip()
+        # P1-15: Validate syntax here (422), but when FRONTEND_URL is unconfigured
+        # let a syntactically valid relative path pass through to CheckoutService
+        # so the server misconfiguration surfaces as HTTP 500 StripeError there
+        # instead of escaping Pydantic validation or misblaming the client with 422.
+        if not frontend_url and v.startswith("/") and not v.startswith("//"):
+            if "\\" in v or any(ch in v for ch in ("\r", "\n", "\t")):
+                raise ValueError("Invalid return_url form: Must be relative or match allowed origins.")
+            return v
         try:
-            return validate_portal_return_url(v, _settings.app.FRONTEND_URL or "")
+            return validate_portal_return_url(v, frontend_url)
         except DomainValidationError as exc:
             raise ValueError(str(exc)) from exc
 

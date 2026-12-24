@@ -54,6 +54,17 @@ logger = get_logger(__name__)
 SecurityServiceDep = Annotated[SecurityService, Depends(get_security_service)]
 
 
+def _canonicalize_ip_or_raise(ip_address: IPvAnyAddress | str) -> str:
+    """Validate and canonicalize an IPv4/IPv6 input for both FastAPI and direct calls."""
+    try:
+        parsed = ipaddress.ip_address(str(ip_address).strip())
+    except ValueError as exc:
+        raise ValidationError(f"Invalid IP address format: {ip_address}") from exc
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        return parsed.ipv4_mapped.compressed
+    return parsed.compressed
+
+
 # ============================================================================
 # Admin Endpoints (IP Filter Management)
 # ============================================================================
@@ -113,10 +124,7 @@ async def remove_ip_from_whitelist(
 
     - **ip_address**: IPv4 or IPv6 address to remove
     """
-    try:
-        normalized_ip = str(ipaddress.ip_address(str(ip_address)))
-    except ValueError as exc:
-        raise ValidationError(f"Invalid IP address format: {ip_address}") from exc
+    normalized_ip = _canonicalize_ip_or_raise(ip_address)
 
     success = await service.remove_from_whitelist(normalized_ip, actor_id=current_user.id)
 
@@ -185,10 +193,7 @@ async def remove_ip_from_blacklist(
 
     - **ip_address**: IPv4 or IPv6 address to remove
     """
-    try:
-        normalized_ip = str(ipaddress.ip_address(str(ip_address)))
-    except ValueError as exc:
-        raise ValidationError(f"Invalid IP address format: {ip_address}") from exc
+    normalized_ip = _canonicalize_ip_or_raise(ip_address)
 
     success = await service.remove_from_blacklist(normalized_ip, actor_id=current_user.id)
 
@@ -397,13 +402,20 @@ async def unban_ip_address(
             message=f"Invalid IP address format: {ip_address}",
         )
 
-    success = await service.unban_ip(ip_address, actor_id=current_user.id)
+    parsed_ip = ipaddress.ip_address(ip_address.strip())
+    normalized_ip = (
+        parsed_ip.ipv4_mapped.compressed
+        if isinstance(parsed_ip, ipaddress.IPv6Address) and parsed_ip.ipv4_mapped is not None
+        else parsed_ip.compressed
+    )
+
+    success = await service.unban_ip(normalized_ip, actor_id=current_user.id)
 
     return BanActionResponse(
         success=success,
-        ip_address=ip_address,
+        ip_address=normalized_ip,
         action="unbanned",
-        message=f"IP {ip_address} unbanned" if success else f"IP {ip_address} was not banned",
+        message=f"IP {normalized_ip} unbanned" if success else f"IP {normalized_ip} was not banned",
     )
 
 

@@ -95,6 +95,19 @@ class OllamaProvider(AIProvider):
             ),
         )
 
+    @staticmethod
+    def _prepare_messages(messages: list[ChatMessage], system_prompt: str | None) -> list[dict[str, Any]]:
+        """Normalize chat messages and prepend distinct system_prompt without duplicating (P1-14)."""
+        chat_messages = [m.model_dump() for m in messages]
+        stripped_prompt = (system_prompt or "").strip()
+        if stripped_prompt:
+            existing_system = {
+                str(m.get("content") or "").strip() for m in chat_messages if m.get("role") == "system"
+            }
+            if stripped_prompt not in existing_system:
+                chat_messages.insert(0, {"role": "system", "content": stripped_prompt})
+        return chat_messages
+
     async def generate_text(
         self,
         messages: list[ChatMessage],
@@ -124,15 +137,7 @@ class OllamaProvider(AIProvider):
             "temperature": temperature,
             **kwargs,
         }
-        chat_messages = [m.model_dump() for m in messages]
-        # P0-C (29.1): Ollama /api/chat ignores top-level "system"; prepend a system
-        # role message (avoiding duplication if already present at index 0).
-        if system_prompt and not (
-            chat_messages
-            and chat_messages[0].get("role") == "system"
-            and chat_messages[0].get("content") == system_prompt
-        ):
-            chat_messages.insert(0, {"role": "system", "content": system_prompt})
+        chat_messages = self._prepare_messages(messages, system_prompt)
         if max_tokens is not None:
             options["num_predict"] = max_tokens
 
@@ -183,14 +188,7 @@ class OllamaProvider(AIProvider):
             "temperature": temperature,
             **kwargs,
         }
-        chat_messages = [m.model_dump() for m in messages]
-        # P0-C (29.1): Ollama /api/chat requires system prompt inside messages[].
-        if system_prompt and not (
-            chat_messages
-            and chat_messages[0].get("role") == "system"
-            and chat_messages[0].get("content") == system_prompt
-        ):
-            chat_messages.insert(0, {"role": "system", "content": system_prompt})
+        chat_messages = self._prepare_messages(messages, system_prompt)
         if max_tokens is not None:
             options["num_predict"] = max_tokens
 

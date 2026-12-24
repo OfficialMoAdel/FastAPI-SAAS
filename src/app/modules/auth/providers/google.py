@@ -56,10 +56,13 @@ class GoogleProvider(BaseOAuthProvider):
             headers={"Authorization": f"Bearer {access_token}"},
         )
 
-        # P1-A (25.3): Require a non-empty OIDC subject claim ('sub').
+        # P1-A (25.3) / P1-13: Require a non-empty OIDC subject claim ('sub') and
+        # classify malformed provider payloads as upstream 502 faults.
+        from src.app.modules.auth.providers.base import SSOProviderResponseError
+
         raw_sub = data.get("sub")
         if raw_sub is None or not str(raw_sub).strip():
-            raise ValueError("Google userinfo response missing required 'sub' field")
+            raise SSOProviderResponseError("Google userinfo response missing required 'sub' field")
         provider_user_id = str(raw_sub).strip()
 
         # Normalize to internal structure (using a simple object for now as per test expectation)

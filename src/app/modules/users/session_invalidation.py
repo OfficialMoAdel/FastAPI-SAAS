@@ -440,7 +440,17 @@ async def _bump_token_versions(
 
     if all_returning_parsed and merged_fresh:
         return merged_fresh
-    return await _fetch_fresh_token_versions(db, affected_ids, None if external_ids else tenant_id)
+    # P1-3: Split fallback read so local_ids stay tenant-scoped and external_ids
+    # run under audited bypass_rls (never hidden by current tenant GUC).
+    merged_fallback: dict[Any, int] = {}
+    if local_ids:
+        merged_fallback.update(await _fetch_fresh_token_versions(db, local_ids, tenant_id))
+    if external_ids:
+        from src.app.core.db.rls import bypass_rls
+
+        async with bypass_rls(db, reason="Multi-org member fresh token_version fallback read"):
+            merged_fallback.update(await _fetch_fresh_token_versions(db, external_ids, None))
+    return merged_fallback
 
 
 async def invalidate_user_sessions(
@@ -511,6 +521,50 @@ async def invalidate_user_sessions(
         explicit_token_version,
         fresh_token_versions,
     )
+
+    # P1-3: For Multi-Org external members whose home User.tenant_id differs from the
+    # workspace tenant_id being mutated, also invalidate cache keys and write
+    # token_version race guards under the workspace tenant scope so switched-workspace
+    # tokens cannot stay valid for up to 300s.
+    if tenant_id is not None:
+        workspace_overrides: list[dict[str, Any]] = []
+        for rec in extracted_users:
+            uid = rec.get("id") if isinstance(rec, dict) else getattr(rec, "id", None)
+            rec_tid = rec.get("tenant_id") if isinstance(rec, dict) else getattr(rec, "tenant_id", None)
+            if uid is None or rec_tid is None or str(rec_tid) == str(tenant_id):
+                continue
+            email_val = rec.get("email") if isinstance(rec, dict) else getattr(rec, "email", None)
+            username_val = rec.get("username") if isinstance(rec, dict) else getattr(rec, "username", None)
+            ver_val = (
+                rec.get("token_version", 0) if isinstance(rec, dict) else getattr(rec, "token_version", 0)
+            )
+            workspace_overrides.append(
+                {
+                    "id": uid,
+                    "email": email_val,
+                    "username": username_val,
+                    "tenant_id": tenant_id,
+                    "token_version": ver_val,
+                }
+            )
+        if workspace_overrides:
+            from src.app.modules.users import UserService
+
+            ws_explicit_versions = (
+                fresh_token_versions
+                if fresh_token_versions is not None
+                else (
+                    dict.fromkeys([w["id"] for w in workspace_overrides], explicit_token_version)
+                    if explicit_token_version is not None
+                    else None
+                )
+            )
+            await UserService(db)._invalidate_user_cache_batch(
+                workspace_overrides,
+                bump_token_version=bump,
+                reason=reason,
+                explicit_token_versions=ws_explicit_versions,
+            )
 
     # P2 (R1-44): Drop process-local external multi-org member auth cache entries
     # whenever a user's sessions or profile/credentials are invalidated.

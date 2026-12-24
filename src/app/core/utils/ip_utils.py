@@ -59,14 +59,14 @@ def _normalize_ip(ip_str: str) -> str | None:
     return addr.compressed
 
 
-def sanitize_ip_for_db(ip: str | None) -> str | None:
-    """Return a canonical IPv4/IPv6 string for PostgreSQL INET columns, or None (P0-A 37.2).
+def sanitize_ip_for_db(ip: object) -> str | None:
+    """Return a canonical IPv4/IPv6 string for PostgreSQL INET columns, or None (P0-A 37.2 / P1-7).
 
-    Non-IP sentinel strings (e.g. ``"unknown"``, ``"testclient"``, or malformed
-    proxy headers) return ``None`` instead of triggering ``asyncpg.DataError``
-    on ``INET`` columns such as ``audit_logs.ip_address`` and ``magic_links.ip_address``.
+    Non-IP sentinel strings (e.g. ``"unknown"``, ``"testclient"``, malformed
+    proxy headers) and non-string payloads return ``None`` instead of triggering
+    ``AttributeError`` or ``asyncpg.DataError`` on ``INET`` columns.
     """
-    if not ip:
+    if not isinstance(ip, str) or not ip:
         return None
     return _normalize_ip(ip)
 

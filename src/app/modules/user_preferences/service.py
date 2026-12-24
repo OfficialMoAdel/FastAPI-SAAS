@@ -12,6 +12,7 @@ Handles:
 """
 
 import asyncio
+from contextlib import aclosing
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -458,7 +459,8 @@ class PreferencesService:
         if previous_path is not None and previous_path != new_path:
             await _delete_object_quietly(storage, previous_path, user_id=user_id)
 
-        avatar_url = f"/api/v1/users/{user_id}/avatar"
+        version = new_path.rsplit(".", 1)[-1]
+        avatar_url = f"/api/v1/users/{user_id}/avatar?v={version}"
         return {"image_url": avatar_url, "message": "Profile image uploaded successfully"}
 
     async def get_profile_image(
@@ -467,7 +469,7 @@ class PreferencesService:
         user_id: int,
         image_store: ProfileImageStore | None = None,
     ) -> tuple[bytes, str]:
-        """Load a user's avatar bytes and verified raster MIME type for inline serving (P0-C 27.1)."""
+        """Load a user's avatar bytes and verified raster MIME type for inline serving (P0-C 27.1 / P1-2)."""
         tenant_ctx = get_current_tenant()
         if tenant_ctx is None or tenant_ctx is NO_TENANT:
             raise PreferenceStorageError("download", "Tenant context not available")
@@ -484,14 +486,18 @@ class PreferencesService:
             raise ModelNotFoundError("ProfileImage", user_id)
 
         storage = await _resolve_image_store(db, tenant_ctx.tenant_id, image_store)
+        # P1-2: Release the read transaction before external storage download I/O
+        # so slow S3/Azure transfers do not pin a pooled DB connection.
+        await db.rollback()
         chunks: list[bytes] = []
         total_bytes = 0
         try:
-            async for chunk in storage.download(storage_key):
-                total_bytes += len(chunk)
-                if total_bytes > MAX_IMAGE_SIZE_BYTES:
-                    raise PreferenceStorageError("download", "Profile image exceeds maximum allowed size")
-                chunks.append(chunk)
+            async with aclosing(storage.download(storage_key)) as stream:
+                async for chunk in stream:
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_IMAGE_SIZE_BYTES:
+                        raise PreferenceStorageError("download", "Profile image exceeds maximum allowed size")
+                    chunks.append(chunk)
         except FileNotFoundError as exc:
             raise ModelNotFoundError("ProfileImage", user_id) from exc
 

@@ -516,6 +516,7 @@ async def test_35_3_security_service_emits_audit_for_all_ip_and_ban_mutations() 
         patch("src.app.modules.security.service.ip_filter_service.add_to_blacklist", AsyncMock(return_value=True)),
         patch("src.app.modules.security.service.ip_filter_service.remove_from_blacklist", AsyncMock(return_value=True)),
         patch("src.app.modules.security.service.ban_ip", AsyncMock(return_value=True)),
+        patch("src.app.modules.security.service.is_ip_banned", AsyncMock(return_value=True)),
         patch("src.app.modules.security.service.unban_ip", AsyncMock(return_value=True)),
         patch("src.app.modules.security.service.audit", new_callable=AsyncMock) as mock_audit,
     ):

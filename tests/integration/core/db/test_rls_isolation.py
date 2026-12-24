@@ -12,6 +12,7 @@ Run with: pytest tests/integration/test_rls_isolation.py -v
 """
 
 import asyncio
+import os
 
 import pytest
 from sqlalchemy import select, text
@@ -35,14 +36,19 @@ from src.app.modules.users.models import User
 # What IS verified without a database — that the policy list agrees with the
 # ORM models — lives in tests/unit/core/db/test_rls_policy_coherence.py, and
 # that test asserts this reason stays honest.
+# P1-9: Enable real PostgreSQL RLS integration execution when TEST_DATABASE_URL
+# points at a PostgreSQL database (such as `parity_check` in CI). When unset,
+# tests/conftest.py runs on SQLite, where RLS has no equivalent.
+_HAS_POSTGRES_TEST_DB = os.getenv("TEST_DATABASE_URL", "").strip().startswith(
+    ("postgresql://", "postgresql+asyncpg://", "postgres://")
+)
 pytestmark = [
     pytest.mark.asyncio,
     pytest.mark.skipif(
-        True,  # Requires a PostgreSQL test harness, which conftest does not provide
+        not _HAS_POSTGRES_TEST_DB,
         reason=(
-            "Requires a PostgreSQL test harness: conftest.py hardwires SQLite, and RLS "
-            "has no SQLite equivalent. Needs a conftest dialect switch first "
-            "(FastAPI_saas-nrgi.1); there is no environment flag that enables it."
+            "Requires a PostgreSQL test harness: TEST_DATABASE_URL is not set to a "
+            "PostgreSQL URL, so conftest.py is running on SQLite where RLS has no equivalent."
         ),
     ),
 ]

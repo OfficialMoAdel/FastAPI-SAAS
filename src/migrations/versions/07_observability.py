@@ -177,16 +177,16 @@ def upgrade() -> None:
         #
         # The secret is required for signature verification. The previous nullable
         # column allowed invalid records to be stored, causing delivery failures.
-        sa.Column("secret", sa.String(length=255), nullable=False),
+        sa.Column("secret", sa.String(length=512), nullable=False),
         sa.Column(
             "signing_secret",
-            sa.String(255),
+            sa.String(512),
             nullable=True,
             comment="Per-endpoint signing secret for webhook verification",
         ),
         sa.Column(
             "old_signing_secret",
-            sa.String(255),
+            sa.String(512),
             nullable=True,
             comment="Old signing secret for webhook verification",
         ),

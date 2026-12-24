@@ -95,7 +95,13 @@ async def get_user_avatar(
     ctx: RequestContextDep,
     service: PreferencesService = Depends(get_preferences_service),
 ) -> Response:
-    """Serve a tenant user's avatar inline with verified raster MIME type (P0-C 27.1)."""
+    """Serve a co-tenant user's avatar inline with verified raster MIME type (P0-C 27.1 / P1-2).
+
+    Co-tenant avatar visibility is intentional for workspace member UIs; callers
+    must hold an active tenant context and targets outside the caller's tenant
+    receive 404 (no cross-tenant existence oracle).
+    """
+    ctx.require_tenant()
     data, mime_type = await service.get_profile_image(db=ctx.db, user_id=user_id)
     return Response(content=data, media_type=mime_type, headers=_AVATAR_HEADERS)
 

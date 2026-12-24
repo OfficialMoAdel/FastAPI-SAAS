@@ -164,6 +164,9 @@ import os
 
 from sqlalchemy.pool import NullPool
 
+_TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "").strip()
+USE_POSTGRES_TEST_DB = _TEST_DATABASE_URL.startswith(("postgresql://", "postgresql+asyncpg://", "postgres://"))
+
 _base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Use a unique filename to avoid file locking issues on Windows during concurrent runs or rapid re-runs
 DB_FILENAME = f"test_{uuid.uuid4().hex}.db"
@@ -175,23 +178,38 @@ if os.name == "nt":
 else:
     DATABASE_URI_STR = f"/{DATABASE_PATH}"
 
-print(f"DEBUG: conftest loaded. Using SQLite: {DATABASE_URI_STR}")
+if USE_POSTGRES_TEST_DB:
+    _pg_async_url = _TEST_DATABASE_URL
+    if _pg_async_url.startswith("postgres://"):
+        _pg_async_url = "postgresql+asyncpg://" + _pg_async_url[len("postgres://") :]
+    elif _pg_async_url.startswith("postgresql://"):
+        _pg_async_url = "postgresql+asyncpg://" + _pg_async_url[len("postgresql://") :]
+    print("DEBUG: conftest loaded. Using PostgreSQL via TEST_DATABASE_URL")
+    sync_engine = create_engine(
+        f"sqlite://{DATABASE_URI_STR}",
+        connect_args={"check_same_thread": False},
+        poolclass=NullPool,
+    )
+    local_session = sessionmaker(autocommit=False, autoflush=False, bind=sync_engine)
+    test_async_engine = create_async_engine(_pg_async_url, poolclass=NullPool)
+else:
+    print(f"DEBUG: conftest loaded. Using SQLite: {DATABASE_URI_STR}")
 
-# Sync engine for setup (create tables)
-sync_engine = create_engine(
-    f"sqlite://{DATABASE_URI_STR}",
-    connect_args={"check_same_thread": False},
-    poolclass=NullPool,  # Close connections immediately after use
-)
-local_session = sessionmaker(autocommit=False, autoflush=False, bind=sync_engine)
+    # Sync engine for setup (create tables)
+    sync_engine = create_engine(
+        f"sqlite://{DATABASE_URI_STR}",
+        connect_args={"check_same_thread": False},
+        poolclass=NullPool,  # Close connections immediately after use
+    )
+    local_session = sessionmaker(autocommit=False, autoflush=False, bind=sync_engine)
 
-# Async engine for tests - NullPool prevents connection caching across event loops
-# This is the key to avoiding "Task got Future attached to a different loop" errors
-test_async_engine = create_async_engine(
-    f"sqlite+aiosqlite://{DATABASE_URI_STR}",
-    poolclass=NullPool,  # Critical: fresh connection per use = no loop binding issues
-    connect_args={"check_same_thread": False},
-)
+    # Async engine for tests - NullPool prevents connection caching across event loops
+    # This is the key to avoiding "Task got Future attached to a different loop" errors
+    test_async_engine = create_async_engine(
+        f"sqlite+aiosqlite://{DATABASE_URI_STR}",
+        poolclass=NullPool,  # Critical: fresh connection per use = no loop binding issues
+        connect_args={"check_same_thread": False},
+    )
 
 TestingSessionLocal = sessionmaker(
     autocommit=False,
@@ -250,15 +268,16 @@ def get_test_app():
 @pytest.fixture(scope="session", autouse=True)
 def setup_db():
     """Ensure fresh database schema for tests."""
-    # Delete database if exists to ensure clean state
-    try:
-        if os.path.exists(DATABASE_PATH):
-            os.remove(DATABASE_PATH)
-    except Exception:
-        pass
+    if not USE_POSTGRES_TEST_DB:
+        # Delete database if exists to ensure clean state
+        try:
+            if os.path.exists(DATABASE_PATH):
+                os.remove(DATABASE_PATH)
+        except Exception:
+            pass
 
-    # Create all tables
-    Base.metadata.create_all(bind=sync_engine)
+        # Create all tables
+        Base.metadata.create_all(bind=sync_engine)
 
     yield
 
@@ -269,11 +288,12 @@ def setup_db():
     from src.app.core.resilience.registry import reset_registry
 
     reset_registry()
-    try:
-        if os.path.exists(DATABASE_PATH):
-            os.remove(DATABASE_PATH)
-    except Exception as e:
-        print(f"Warning: Could not remove test database {DATABASE_PATH}: {e}")
+    if not USE_POSTGRES_TEST_DB:
+        try:
+            if os.path.exists(DATABASE_PATH):
+                os.remove(DATABASE_PATH)
+        except Exception as e:
+            print(f"Warning: Could not remove test database {DATABASE_PATH}: {e}")
     # if os.path.exists(DATABASE_PATH):
     #     try:
     #         os.remove(DATABASE_PATH)

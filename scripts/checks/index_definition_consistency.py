@@ -80,6 +80,23 @@ class Report:
 # ---------------------------------------------------------------------------
 
 
+def _column_expr(node: ast.expr) -> str:
+    """Extract a canonical string for an index column or expression (P1-21).
+
+    Handles plain column names (``"tenant_id"``), ``text("lower(email)")`` /
+    ``sa.text("lower(email)")`` expressions, and falls back to ``ast.unparse``
+    for any other SQLAlchemy expression so functional indexes are compared
+    accurately instead of being silently dropped.
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Call) and node.args:
+        first = node.args[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            return first.value
+    return ast.unparse(node)
+
+
 def _string_args(call: ast.Call) -> list[str]:
     out: list[str] = []
     for arg in call.args:
@@ -110,10 +127,10 @@ def parse_orm_indexes(models_py: Path) -> list[IndexDef]:
         func = node.func
         if not (isinstance(func, ast.Name) and func.id == "Index"):
             continue
-        args = _string_args(node)
-        if not args:
+        if not node.args or not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
             continue
-        name, columns = args[0], tuple(args[1:])
+        name = node.args[0].value
+        columns = tuple(_column_expr(arg) for arg in node.args[1:])
         where = _keyword(node, "postgresql_where")
         partial = _predicate_literal(where) if where is not None else ""
         unique_kw = _keyword(node, "unique")
@@ -185,11 +202,7 @@ def parse_migration_indexes(path: Path) -> list[IndexDef]:
                 continue
             cols: tuple[str, ...] = ()
             if len(node.args) >= 3 and isinstance(node.args[2], ast.List):
-                cols = tuple(
-                    elt.value
-                    for elt in node.args[2].elts
-                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-                )
+                cols = tuple(_column_expr(elt) for elt in node.args[2].elts)
             where_node = _keyword(node, "postgresql_where")
             where = _predicate_literal(where_node) if where_node is not None else ""
             unique_kw = _keyword(node, "unique")

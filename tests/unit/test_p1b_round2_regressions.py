@@ -75,16 +75,17 @@ def _compile_pg(stmt: object) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_27_2_dashboard_revenue_includes_refunded_and_clamps_net() -> None:
+def test_27_2_dashboard_revenue_includes_refunded_and_preserves_negative_net() -> None:
     now = datetime.now(UTC)
     total_rev_sub, _, _ = DashboardService._revenue_subqueries(now, now, "tenant-1")
     sql = _compile_pg(total_rev_sub)
     assert "billing_records.status IN ('succeeded', 'refunded')" in sql
 
-    # Net negative period clamps cleanly to 0.0
+    # P1-16: Net negative period (refunds > charges) is preserved, not clamped to 0.0
     metrics = DashboardService._row_to_revenue_metrics((-500, 2, 10.0), offset=0, total_users=5)
-    assert metrics.total_revenue == 0.0
-    assert metrics.average_revenue_per_user == 0.0
+    assert metrics.total_revenue == -5.0
+    assert metrics.average_revenue_per_user == -1.0
+    assert metrics.average_revenue_per_subscriber == -2.5
 
 
 def test_27_2_dashboard_excludes_failed_logins_and_queries_webhook_deliveries_table() -> None:
@@ -170,7 +171,9 @@ async def test_28_2_stripe_settings_create_handles_integrity_error_race() -> Non
 
     db.rollback.assert_awaited_once()
     mock_update.assert_awaited_once()
-    assert result["encrypted_secret_key"] == "enc-key"
+    # P1-4: encrypted_secret_key is persisted via update() but NEVER leaked in the returned read projection
+    assert mock_update.await_args.kwargs["object"]["encrypted_secret_key"] == "enc-key"
+    assert "encrypted_secret_key" not in result
 
 
 @pytest.mark.asyncio

@@ -288,7 +288,7 @@ class StripeSettingsService(TenantScopedService):
                     raise
                 await crud_stripe_settings.update(db=self.db, object=update_data, id=existing["id"])
                 existing.update(update_data)
-                create_result = existing
+                create_result = {k: existing[k] for k in StripeSettingsRead.model_fields if k in existing}
             # K5 / P0-C1 (23.1): new key material — drop cached miss locally + across workers.
             from src.app.clients.billing.stripe import invalidate_stripe_api_key_cache_distributed
 
@@ -301,7 +301,11 @@ class StripeSettingsService(TenantScopedService):
             from src.app.clients.billing.stripe import invalidate_stripe_api_key_cache_distributed
 
             await invalidate_stripe_api_key_cache_distributed(tid)
-            return dict(stripe_settings_record)
+            return {
+                k: stripe_settings_record[k]
+                for k in StripeSettingsRead.model_fields
+                if k in stripe_settings_record
+            }
 
 
 class ProductService(TenantScopedService):

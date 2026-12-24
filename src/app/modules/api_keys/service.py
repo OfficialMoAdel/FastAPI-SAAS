@@ -255,6 +255,27 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         )
         self.db.add(key_record)
         try:
+            # P1-11: Flush to obtain key_record.id and stage api_key.created in the
+            # transactional outbox BEFORE commit so creation webhooks survive Redis
+            # outages and never raise post-commit 500s that lose the one-time full_key.
+            await self.db.flush()
+            from src.app.core.events import EventPriority, enqueue_outbox_event
+
+            await enqueue_outbox_event(
+                self.db,
+                event_name="api_key.created",
+                payload={
+                    "key_id": key_record.id,
+                    "user_id": owner_user_id,
+                    "tenant_id": str(tenant_id),
+                    "key_name": key_record.name,
+                    "key_prefix": prefix,
+                    "scopes": list(api_key_data.scopes or []),
+                },
+                tenant_id=tenant_id,
+                priority=EventPriority.NORMAL,
+                idempotency_key=f"api_key.created:{key_record.id}",
+            )
             await self.db.commit()
         except IntegrityError:
             # G-1: concurrent duplicate-name race — the SELECT pre-check
@@ -343,25 +364,6 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
             f"API key created | user={owner_user_id} | tenant={tenant_id} | "
             f"key_id={key_record.id} | key_name={key_record.name}"
         )
-
-        # P0-C (42.1): Publish api_key.created business webhook event post-commit.
-        try:
-            from src.app.core.events import EventPriority, event_bus
-
-            await event_bus.publish(
-                "api_key.created",
-                {
-                    "key_id": key_record.id,
-                    "user_id": owner_user_id,
-                    "tenant_id": str(tenant_id),
-                    "key_name": key_record.name,
-                    "key_prefix": prefix,
-                    "scopes": list(api_key_data.scopes or []),
-                },
-                priority=EventPriority.NORMAL,
-            )
-        except (OSError, RuntimeError, TimeoutError) as event_err:
-            logger.warning("api_key_created_event_publish_failed", key_id=key_record.id, error=str(event_err))
 
         return APIKeyResponse(
             id=key_record.id,
@@ -469,23 +471,25 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         #   * a concurrent validate between the delete and the commit could
         #     re-populate the entry from the still-active row, re-arming the
         #     exact window this finding is about.
-        # P0-C (42.1): Stage api_key.deleted webhook event in the same transaction
-        # right before crud.update() commits both atomically.
+        # P0-C (42.1) / P1-11: Stage api_key.deleted webhook event once per key in
+        # the same transaction right before crud.update() commits both atomically.
         from src.app.core.events import EventPriority, enqueue_outbox_event
 
-        await enqueue_outbox_event(
-            self.db,
-            event_name="api_key.deleted",
-            payload={
-                "key_id": key_id,
-                "user_id": user_id,
-                "tenant_id": str(tenant_id),
-                "key_name": api_key_name,
-                "key_prefix": api_key_prefix,
-            },
-            tenant_id=tenant_id,
-            priority=EventPriority.NORMAL,
-        )
+        if api_key_is_active:
+            await enqueue_outbox_event(
+                self.db,
+                event_name="api_key.deleted",
+                payload={
+                    "key_id": key_id,
+                    "user_id": user_id,
+                    "tenant_id": str(tenant_id),
+                    "key_name": api_key_name,
+                    "key_prefix": api_key_prefix,
+                },
+                tenant_id=tenant_id,
+                priority=EventPriority.NORMAL,
+                idempotency_key=f"api_key.deleted:{key_id}",
+            )
         await self.crud.update(
             db=self.db,
             id=key_id,
@@ -505,13 +509,13 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
             await cache_client.set(self._get_cache_key(api_key_hashed), tombstone, ttl=API_KEY_CACHE_TTL)
 
         resolved_actor_id = actor_user_id if actor_user_id is not None else user_id
-        # Audit log the revocation
+        # Audit log the revocation (P1-11: top-level user_id records the actor; owner kept in details)
         await audit(
             action="api_key.revoked",
             entity_type="api_key",
             entity_id=key_id,
             tenant_id=tenant_id,
-            user_id=user_id,
+            user_id=resolved_actor_id,
             details={
                 "key_name": api_key_name,
                 "key_prefix": api_key_prefix,

@@ -150,7 +150,13 @@ class UserDirectory:
     ) -> UserAuthInfo | None:
         """Non-deleted, tenant-scoped user without the active gate (moved from
         ``UserService.get_tenant_user``) — role bookkeeping for onboarding /
-        cleanup flows."""
+        cleanup flows.
+
+        Note (P1-3): When resolved via the Multi-Org ``TenantMembership`` fallback,
+        the returned ``UserAuthInfo.tenant_id`` holds the user's HOME ``User.tenant_id``
+        (relied upon by ``_partition_member_ids``), not necessarily the ``tenant_id``
+        workspace argument.
+        """
         user = await crud_users.get_user_with_tier_eager(
             db=self.db,
             id=id,

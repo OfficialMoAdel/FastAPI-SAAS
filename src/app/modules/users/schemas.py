@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from src.app.core.config import settings
 from src.app.core.schemas import PersistentDeletion, TimestampSchema, UUIDSchema
@@ -159,6 +159,22 @@ class UserReadPublic(BaseRead):
     tier_id: int | None
     is_email_verified: bool = False
     is_active: bool = True
+
+    @model_validator(mode="after")
+    def _normalize_public_avatar_url(self) -> "UserReadPublic":
+        """Normalize internal storage keys to cache-busted public avatar URLs (P1-2 / S-7).
+
+        Prevents raw ``tenants/{tenant_id}/users/{id}/profile.{ext}.{ver}`` keys from
+        breaking ``<img src>`` or leaking ``tenant_id`` through public profile reads.
+        """
+        raw = self.profile_image_url
+        if not raw or raw.startswith(("http://", "https://", "/")):
+            return self
+        marker = f"users/{self.id}/profile."
+        if marker in raw:
+            version = raw.rsplit(".", 1)[-1]
+            self.profile_image_url = f"/api/v1/users/{self.id}/avatar?v={version}"
+        return self
 
 
 class UserRead(UserReadPublic):

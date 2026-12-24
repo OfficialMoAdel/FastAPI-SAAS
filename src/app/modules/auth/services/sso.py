@@ -12,7 +12,7 @@ from src.app.core.security.tokens import get_sso_state_manager
 from src.app.core.tenancy.context import TenantLike, get_current_tenant, set_current_tenant
 from src.app.modules.auth.crud import crud_user_sso_connections
 from src.app.modules.auth.providers.apple import AppleProvider
-from src.app.modules.auth.providers.base import BaseOAuthProvider
+from src.app.modules.auth.providers.base import BaseOAuthProvider, SSOProviderResponseError
 from src.app.modules.auth.providers.github import GitHubProvider
 from src.app.modules.auth.providers.google import GoogleProvider
 from src.app.modules.auth.providers.microsoft import MicrosoftProvider
@@ -461,7 +461,7 @@ class SSOService:
             oauth_provider = self._get_provider_instance(provider, settings_data, redirect_uri)
             try:
                 token_response = await oauth_provider.exchange_code_for_token(code)
-            except (httpx.TimeoutException, httpx.HTTPStatusError, httpx.RequestError):
+            except (httpx.TimeoutException, httpx.HTTPStatusError, httpx.RequestError, SSOProviderResponseError):
                 raise
             except Exception as e:
                 logger.error("SSO Code Exchange Failed", error_type=type(e).__name__, provider=provider)
@@ -489,7 +489,7 @@ class SSOService:
                     )
                 else:
                     user_info = await oauth_provider.get_user_info(access_token)
-            except (httpx.TimeoutException, httpx.HTTPStatusError, httpx.RequestError):
+            except (httpx.TimeoutException, httpx.HTTPStatusError, httpx.RequestError, SSOProviderResponseError):
                 raise
             except ValidationError:
                 raise

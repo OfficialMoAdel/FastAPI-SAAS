@@ -99,6 +99,52 @@ class AnthropicProvider(AIProvider):
             ),
         )
 
+    def _build_payload(
+        self,
+        messages: list[ChatMessage],
+        model: str,
+        temperature: float,
+        max_tokens: int | None,
+        system_prompt: str | None,
+        *,
+        stream: bool = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Build a compliant Anthropic /v1/messages payload (P0-C 29.1 / P1-14)."""
+        stripped_prompt = (system_prompt or "").strip()
+        system_parts: list[str] = [stripped_prompt] if stripped_prompt else []
+        chat_messages: list[dict[str, Any]] = []
+        for msg in messages:
+            dumped = msg.model_dump()
+            if dumped.get("role") == "system":
+                content = str(dumped.get("content") or "").strip()
+                if content and content not in system_parts:
+                    system_parts.append(content)
+            else:
+                chat_messages.append(dumped)
+
+        if not chat_messages:
+            raise AIProviderError(
+                "Anthropic requires at least one non-system message",
+                error_code="invalid_request",
+                provider=self.provider_name,
+            )
+
+        effective_max_tokens = 4096 if max_tokens is None else max_tokens
+        clamped_temp = max(0.0, min(float(temperature), 1.0))
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": chat_messages,
+            "temperature": clamped_temp,
+            "max_tokens": effective_max_tokens,
+            **kwargs,
+        }
+        if stream:
+            payload["stream"] = True
+        if system_parts:
+            payload["system"] = "\n\n".join(system_parts)
+        return payload
+
     async def generate_text(
         self,
         messages: list[ChatMessage],
@@ -124,35 +170,15 @@ class AnthropicProvider(AIProvider):
         Raises:
             AIProviderError: If generation fails
         """
-        # P0-C (29.1): Anthropic /v1/messages rejects role=="system" entries inside
-        # messages[] and rejects temperature > 1.0. Extract system messages into
-        # top-level payload["system"] and clamp temperature to [0.0, 1.0].
-        system_parts: list[str] = [system_prompt] if system_prompt else []
-        chat_messages: list[dict[str, Any]] = []
-        for msg in messages:
-            dumped = msg.model_dump()
-            if dumped.get("role") == "system":
-                content = str(dumped.get("content") or "").strip()
-                if content and content not in system_parts:
-                    system_parts.append(content)
-            else:
-                chat_messages.append(dumped)
-
-        # Anthropic requires max_tokens
-        if max_tokens is None:
-            max_tokens = 4096
-
-        clamped_temp = max(0.0, min(float(temperature), 1.0))
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": chat_messages,
-            "temperature": clamped_temp,
-            "max_tokens": max_tokens,
+        payload = self._build_payload(
+            messages=messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            system_prompt=system_prompt,
+            stream=False,
             **kwargs,
-        }
-
-        if system_parts:
-            payload["system"] = "\n\n".join(system_parts)
+        )
 
         try:
             client = self._get_client()
@@ -162,6 +188,7 @@ class AnthropicProvider(AIProvider):
             return self._parse_chat_response(data)
         except Exception as e:
             raise self._map_error(e) from e
+
     async def generate_text_stream(
         self,
         messages: list[ChatMessage],
@@ -189,34 +216,15 @@ class AnthropicProvider(AIProvider):
         Raises:
             AIProviderError: If generation fails
         """
-        # P0-C (29.1): Extract role=="system" messages into top-level payload["system"]
-        # and clamp temperature to [0.0, 1.0] for Anthropic /v1/messages compliance.
-        system_parts: list[str] = [system_prompt] if system_prompt else []
-        chat_messages: list[dict[str, Any]] = []
-        for msg in messages:
-            dumped = msg.model_dump()
-            if dumped.get("role") == "system":
-                content = str(dumped.get("content") or "").strip()
-                if content and content not in system_parts:
-                    system_parts.append(content)
-            else:
-                chat_messages.append(dumped)
-
-        if max_tokens is None:
-            max_tokens = 4096
-
-        clamped_temp = max(0.0, min(float(temperature), 1.0))
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": chat_messages,
-            "temperature": clamped_temp,
-            "max_tokens": max_tokens,
-            "stream": True,
+        payload = self._build_payload(
+            messages=messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            system_prompt=system_prompt,
+            stream=True,
             **kwargs,
-        }
-
-        if system_parts:
-            payload["system"] = "\n\n".join(system_parts)
+        )
 
         try:
             client = self._get_client()

@@ -181,12 +181,19 @@ class S3Storage(StorageProvider):
             Chunks of file content (8KB each).
         """
         path = self._validate_s3_key(path)
+        from botocore.exceptions import ClientError
+
         try:
-            response = await asyncio.to_thread(
-                self.client.get_object,
-                Bucket=self.bucket,
-                Key=path,
-            )
+            try:
+                response = await asyncio.to_thread(
+                    self.client.get_object,
+                    Bucket=self.bucket,
+                    Key=path,
+                )
+            except ClientError as exc:
+                if self._get_error_code(exc) in ("404", "NoSuchKey"):
+                    raise FileNotFoundError(path) from exc
+                raise
 
             body = response["Body"]
 

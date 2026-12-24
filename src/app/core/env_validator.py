@@ -241,7 +241,7 @@ class EnvironmentValidator:
                         response = _pool.submit(
                             lambda: httpx.get(f"{ollama_base_url}/api/tags", timeout=2.0)
                         ).result(timeout=2.5)
-                    except (httpx.HTTPError, OSError, TimeoutError, RuntimeError):
+                    except (httpx.HTTPError, httpx.InvalidURL, OSError, TimeoutError, RuntimeError):
                         response = None
                         is_reachable = False
                     else:

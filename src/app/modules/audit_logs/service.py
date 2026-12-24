@@ -709,7 +709,7 @@ async def flush_audit_log_buffer(max_flush_per_run: int | None = None, db: Async
                 log_dict["created_at"] = datetime.fromisoformat(data["created_at"])
             log_dicts.append(log_dict)
             valid_payloads.append(raw_data)
-        except (ValueError, TypeError, KeyError) as exc:
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
             rejected_payloads.append(raw_data)
             logger.error("audit_log_parse_failed", error_type=type(exc).__name__)
 

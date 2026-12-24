@@ -144,6 +144,9 @@ class IPFilterService:
         whitelist/blacklist entry took up to _IP_STATUS_NEGATIVE_TTL to become
         visible.
         """
+        from src.app.core.utils.ip_utils import sanitize_ip_for_db
+
+        ip_address = sanitize_ip_for_db(ip_address) or ip_address
         key = f"{self.WHITELIST_PREFIX}{ip_address}"
         data = {
             "ip_address": ip_address,
@@ -179,6 +182,9 @@ class IPFilterService:
 
     async def remove_from_whitelist(self, ip_address: str) -> bool:
         """Remove an IP address from the whitelist. (S-39: invalidate after.)"""
+        from src.app.core.utils.ip_utils import sanitize_ip_for_db
+
+        ip_address = sanitize_ip_for_db(ip_address) or ip_address
         try:
             async with get_redis_client() as client:
                 removed = bool(await client.delete(f"{self.WHITELIST_PREFIX}{ip_address}") > 0)
@@ -201,6 +207,9 @@ class IPFilterService:
         S-39: see add_to_whitelist — the cache drop moves after the write so a
         concurrent reader cannot re-arm the stale "not banned" entry.
         """
+        from src.app.core.utils.ip_utils import sanitize_ip_for_db
+
+        ip_address = sanitize_ip_for_db(ip_address) or ip_address
         key = f"{self.BLACKLIST_PREFIX}{ip_address}"
         data = {
             "ip_address": ip_address,
@@ -236,6 +245,9 @@ class IPFilterService:
 
     async def remove_from_blacklist(self, ip_address: str) -> bool:
         """Remove an IP address from the blacklist. (S-39: invalidate after.)"""
+        from src.app.core.utils.ip_utils import sanitize_ip_for_db
+
+        ip_address = sanitize_ip_for_db(ip_address) or ip_address
         try:
             async with get_redis_client() as client:
                 removed = bool(await client.delete(f"{self.BLACKLIST_PREFIX}{ip_address}") > 0)

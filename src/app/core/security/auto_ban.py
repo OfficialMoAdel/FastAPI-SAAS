@@ -798,6 +798,9 @@ async def ban_ip(
     Returns:
         True if ban was successful
     """
+    from src.app.core.utils.ip_utils import sanitize_ip_for_db
+
+    client_ip = sanitize_ip_for_db(client_ip) or client_ip
     redis_client = get_redis()
     if not redis_client:
         logger.warning("auto_ban_write_unavailable", ip=client_ip)
@@ -900,6 +903,9 @@ async def unban_ip(client_ip: str) -> bool:
     Returns:
         True if unban was successful (or IP wasn't banned)
     """
+    from src.app.core.utils.ip_utils import sanitize_ip_for_db
+
+    client_ip = sanitize_ip_for_db(client_ip) or client_ip
     redis_client = get_redis()
     if not redis_client:
         return False

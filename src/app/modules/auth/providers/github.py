@@ -2,7 +2,7 @@ from typing import Any
 
 import httpx
 
-from src.app.modules.auth.providers.base import BaseOAuthProvider
+from src.app.modules.auth.providers.base import BaseOAuthProvider, SSOProviderResponseError
 
 
 class GitHubProvider(BaseOAuthProvider):
@@ -64,11 +64,11 @@ class GitHubProvider(BaseOAuthProvider):
             },
         )
 
-        # P1-A (25.3): Validate required provider ID before normalizing so missing
-        # IDs never collapse into literal "None" and merge unrelated SSO accounts.
+        # P1-A (25.3) / P1-13: Validate required provider ID before normalizing so missing
+        # IDs never collapse into literal "None" and surface as upstream 502.
         raw_id = data.get("id")
         if raw_id is None or not str(raw_id).strip():
-            raise ValueError("GitHub userinfo response missing required 'id' field")
+            raise SSOProviderResponseError("GitHub userinfo response missing required 'id' field")
         provider_user_id = str(raw_id).strip()
 
         # Try to get user emails (requires user:email scope)
@@ -87,11 +87,16 @@ class GitHubProvider(BaseOAuthProvider):
                 },
             )
             emails_response.raise_for_status()
-            emails_data: list[dict[str, Any]] = emails_response.json()
+            try:
+                emails_data = emails_response.json()
+            except ValueError as exc:
+                raise SSOProviderResponseError("GitHub emails endpoint returned invalid JSON") from exc
+            if not isinstance(emails_data, list):
+                raise SSOProviderResponseError("GitHub emails endpoint returned unexpected payload")
             # Find primary verified email
             primary_email = None
             for email_obj in emails_data:
-                if email_obj.get("primary", False) and email_obj.get("verified", False):
+                if isinstance(email_obj, dict) and email_obj.get("primary", False) and email_obj.get("verified", False):
                     primary_email = email_obj.get("email")
                     email_verified = True
                     break
@@ -99,10 +104,14 @@ class GitHubProvider(BaseOAuthProvider):
                 data["email"] = primary_email
             data["email_verified"] = email_verified
         except httpx.HTTPStatusError as exc:
-            # P1-A (25.3): Only treat 403/404 (missing user:email scope or unavailable
-            # email resource) as non-fatal. Let 5xx, 401, 429, timeouts, and network
-            # RequestErrors propagate so callers surface 502/504 instead of 400.
-            if exc.response.status_code not in (403, 404):
+            # P1-A (25.3) / P1-13: Only treat non-rate-limited 403/404 (missing user:email
+            # scope or unavailable email resource) as non-fatal. Rate-limited 403s
+            # (x-ratelimit-remaining: 0 or Retry-After), 5xx, 401, 429, and network errors
+            # propagate so callers surface retryable 502/504 instead of 400.
+            rate_limited = exc.response.headers.get("x-ratelimit-remaining") == "0" or bool(
+                exc.response.headers.get("retry-after")
+            )
+            if exc.response.status_code not in (403, 404) or rate_limited:
                 raise
             data["email"] = None
             data["email_verified"] = False

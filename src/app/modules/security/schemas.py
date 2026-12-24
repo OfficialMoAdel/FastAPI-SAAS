@@ -3,7 +3,7 @@
 Pydantic models for IP filtering and security-related operations.
 """
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -37,14 +37,27 @@ class IPAddressRequest(BaseModel):
     @field_validator("ip_address")
     @classmethod
     def validate_ip_address(cls, v: str) -> str:
-        """Validate IP address format."""
+        """Validate and canonicalize IPv4/IPv6 address format (P1-8)."""
         import ipaddress
 
         try:
-            ipaddress.ip_address(v)
+            addr = ipaddress.ip_address(v.strip())
         except ValueError:
             raise ValueError(f"Invalid IP address format: {v}")
-        return v
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return addr.compressed
+
+    @field_validator("expires_at")
+    @classmethod
+    def validate_expires_at(cls, v: datetime | None) -> datetime | None:
+        """Reject past expiration timestamps at validation time (422 instead of 503) (P1-8)."""
+        if v is None:
+            return None
+        normalized = v.replace(tzinfo=UTC) if v.tzinfo is None else v
+        if normalized <= datetime.now(UTC):
+            raise ValueError("expires_at must be in the future")
+        return normalized
 
 
 class IPAddressRemoveRequest(BaseModel):
@@ -65,14 +78,16 @@ class IPAddressRemoveRequest(BaseModel):
     @field_validator("ip_address")
     @classmethod
     def validate_ip_address(cls, v: str) -> str:
-        """Validate IP address format."""
+        """Validate and canonicalize IPv4/IPv6 address format (P1-8)."""
         import ipaddress
 
         try:
-            ipaddress.ip_address(v)
+            addr = ipaddress.ip_address(v.strip())
         except ValueError:
             raise ValueError(f"Invalid IP address format: {v}")
-        return v
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return addr.compressed
 
 
 class IPListEntry(BaseModel):

@@ -135,8 +135,8 @@ class User(Base, kw_only=True):
     ai_chat_sessions: Mapped[list["AIChatSession"]] = relationship(
         back_populates="user", init=False, cascade="all, delete-orphan", lazy="noload"
     )
-    ai_settings: Mapped["AISettings | None"] = relationship(
-        back_populates="user", uselist=False, init=False, cascade="all, delete-orphan", lazy="noload"
+    ai_settings: Mapped[list["AISettings"]] = relationship(
+        back_populates="user", init=False, cascade="all, delete-orphan", lazy="noload"
     )
     ai_token_usage: Mapped[list["AITokenUsage"]] = relationship(
         back_populates="user", init=False, cascade="all, delete-orphan", lazy="noload"

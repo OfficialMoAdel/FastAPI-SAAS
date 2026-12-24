@@ -42,6 +42,7 @@ used by ``user_preferences/service.py``.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 from typing import Any
 
@@ -55,6 +56,7 @@ from src.app.core.security.auto_ban import (
     ban_ip,
     get_all_banned_ips,
     get_violation_stats,
+    is_ip_banned,
     unban_ip,
 )
 from src.app.modules.audit_logs import AuditGuarantee, audit
@@ -82,6 +84,13 @@ def _is_valid_ip(ip_address: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _audit_ip_entity_id(ip_address: str) -> str:
+    """Return a bounded <=36-char entity_id for audit_logs (full IP stays in details) (P1-8)."""
+    if len(ip_address) <= 36:
+        return ip_address
+    return f"ip:{hashlib.sha256(ip_address.encode('utf-8')).hexdigest()[:32]}"
 
 
 class SecurityService:
@@ -185,7 +194,7 @@ class SecurityService:
             await audit(
                 action="security.ip_whitelist_added",
                 entity_type="ip_filter",
-                entity_id=ip_address,
+                entity_id=_audit_ip_entity_id(ip_address),
                 tenant_id=None,
                 user_id=added_by,
                 details={
@@ -208,7 +217,7 @@ class SecurityService:
             await audit(
                 action="security.ip_whitelist_removed",
                 entity_type="ip_filter",
-                entity_id=ip_address,
+                entity_id=_audit_ip_entity_id(ip_address),
                 tenant_id=None,
                 user_id=actor_id,
                 details={"ip_address": ip_address},
@@ -235,7 +244,7 @@ class SecurityService:
             await audit(
                 action="security.ip_blacklist_added",
                 entity_type="ip_filter",
-                entity_id=ip_address,
+                entity_id=_audit_ip_entity_id(ip_address),
                 tenant_id=None,
                 user_id=added_by,
                 details={
@@ -258,7 +267,7 @@ class SecurityService:
             await audit(
                 action="security.ip_blacklist_removed",
                 entity_type="ip_filter",
-                entity_id=ip_address,
+                entity_id=_audit_ip_entity_id(ip_address),
                 tenant_id=None,
                 user_id=actor_id,
                 details={"ip_address": ip_address},
@@ -417,7 +426,7 @@ class SecurityService:
             await audit(
                 action="security.ip_banned",
                 entity_type="auto_ban",
-                entity_id=ip_address,
+                entity_id=_audit_ip_entity_id(ip_address),
                 tenant_id=None,
                 user_id=actor_id,
                 details={"ip_address": ip_address, "reason": reason},
@@ -426,13 +435,14 @@ class SecurityService:
         return success
 
     async def unban_ip(self, ip_address: str, *, actor_id: int | None = None) -> bool:
-        """Remove a ban and emit an audit trail on success."""
+        """Remove a ban and emit an audit trail only when an active ban was lifted (P1-8)."""
+        was_banned = await is_ip_banned(ip_address)
         success = await unban_ip(ip_address)
-        if success:
+        if success and was_banned:
             await audit(
                 action="security.ip_unbanned",
                 entity_type="auto_ban",
-                entity_id=ip_address,
+                entity_id=_audit_ip_entity_id(ip_address),
                 tenant_id=None,
                 user_id=actor_id,
                 details={"ip_address": ip_address},

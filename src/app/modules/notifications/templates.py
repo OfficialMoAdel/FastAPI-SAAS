@@ -128,11 +128,39 @@ def validate_override_content(template_name: str, content: str) -> None:
                 f"Template override for auth-critical template '{template_name}' is missing required "
                 f"placeholder(s): {', '.join(missing)}"
             )
-        # Smoke-render inside sandbox to catch runtime/security errors before persisting.
-        sample_ctx = {var: f"https://example.invalid/{var}" for var in undeclared}
+        # Smoke-render inside sandbox to catch runtime/security errors before persisting (P1-10).
+        # Supply type-appropriate sample values for known numeric placeholders so valid
+        # arithmetic/comparisons (e.g. `expires_hours > 24`, `valid_minutes // 60`) pass,
+        # and catch ArithmeticError/LookupError/RuntimeError so expressions like `{{ 1 // 0 }}`
+        # return 422 ValidationError instead of escaping as 500.
+        _numeric_vars = {
+            "expires_hours",
+            "valid_minutes",
+            "expiry_minutes",
+            "count",
+            "days",
+            "hours",
+            "minutes",
+            "amount",
+            "attempts",
+            "max_attempts",
+        }
+        sample_ctx: dict[str, Any] = {
+            var: (24 if (var in _numeric_vars or var.endswith(("_hours", "_minutes", "_days", "_count"))) else f"https://example.invalid/{var}")
+            for var in undeclared
+        }
         try:
             compiled.render(**sample_ctx)
-        except (TemplateError, TypeError, ValueError, KeyError, AttributeError) as exc:
+        except (
+            TemplateError,
+            ArithmeticError,
+            TypeError,
+            ValueError,
+            KeyError,
+            AttributeError,
+            LookupError,
+            RuntimeError,
+        ) as exc:
             log.warning("template_override_render_error", template_name=template_name, error=str(exc))
             raise ValidationError(
                 f"Template override for '{template_name}' failed sandbox render check: {exc}"
