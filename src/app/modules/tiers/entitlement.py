@@ -148,8 +148,14 @@ async def resolve_path_limit(
         if isinstance(cached, dict) and isinstance(cached.get("data"), list):
             for entry in cached["data"]:
                 if isinstance(entry, dict) and entry.get("path") == path:
-                    return (int(entry["limit"]), int(entry["period"]))
-            return default
+                    try:
+                        # P2 (R1-57): Guard malformed cached limit/period entries
+                        # so corrupt Redis payloads fall through to DB instead of 500.
+                        return (int(entry["limit"]), int(entry["period"]))
+                    except (KeyError, TypeError, ValueError):
+                        break
+            else:
+                return default
 
     stmt = select(RateLimit).where(
         RateLimit.tier_id == tier_id,

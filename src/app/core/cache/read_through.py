@@ -169,9 +169,17 @@ async def read_through(
             _record(started, is_hit=False)
             return value
         finally:
-            # Ownership-checked + shielded (P2-1 20.4): cancellation must not
-            # skip releasing the claim lock and stall peers for lock_ttl_seconds.
-            await asyncio.shield(cache.release_lock_if_owned(claim_key, token))
+            # Ownership-checked + shielded (P2-1 20.4 + P2 R1-11): cancellation
+            # must not skip releasing the claim lock, and any Redis/transport
+            # error on the detached shielded task must be caught & logged so it
+            # never surfaces as "Task exception was never retrieved".
+            async def _safe_release() -> None:
+                try:
+                    await cache.release_lock_if_owned(claim_key, token)
+                except (RedisError, OSError, TimeoutError, RuntimeError) as rel_err:
+                    logger.warning("read_through_release_failed", key=key, error=str(rel_err))
+
+            await asyncio.shield(_safe_release())
 
     if claim is False:
         return await _wait_for_peer(cache, key, claim_key, fetch, policy, started, ttl)

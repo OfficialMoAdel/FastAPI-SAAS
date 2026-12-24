@@ -148,7 +148,15 @@ async def _start_permission_catalog_reconcile() -> None:
         return
     finally:
         if lock_token is not None:
-            await asyncio.shield(cache_client.release_lock_if_owned(lock_key, lock_token))
+            from redis.exceptions import RedisError
+
+            async def _safe_release_perm_lock() -> None:
+                try:
+                    await cache_client.release_lock_if_owned(lock_key, lock_token)
+                except (RedisError, OSError, TimeoutError, RuntimeError) as rel_err:
+                    logger.warning("permission_catalog_reconcile_lock_release_failed", error=str(rel_err))
+
+            await asyncio.shield(_safe_release_perm_lock())
 
     if report.stale:
         logger.info(
@@ -193,7 +201,15 @@ async def _start_cache_warmer(done: asyncio.Event) -> None:
                         await warm_caches()
                         bg_logger.info("Startup cache warmup complete.")
                     finally:
-                        await asyncio.shield(cache_client.release_lock_if_owned(lock_key, lock_token))
+                        from redis.exceptions import RedisError
+
+                        async def _safe_release_warm_lock() -> None:
+                            try:
+                                await cache_client.release_lock_if_owned(lock_key, lock_token)
+                            except (RedisError, OSError, TimeoutError, RuntimeError) as rel_err:
+                                bg_logger.warning("cache_warmup_lock_release_failed", error=str(rel_err))
+
+                        await asyncio.shield(_safe_release_warm_lock())
                 else:
                     bg_logger.debug("Another worker is handling cache warmup, skipping.")
             else:
@@ -231,7 +247,16 @@ async def _dispose_engine() -> None:
             continue
         try:
             await engine.dispose()
-        except (SQLAlchemyError, OSError, RuntimeError, TimeoutError) as exc:
+        except (
+            SQLAlchemyError,
+            OSError,
+            RuntimeError,
+            TimeoutError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            LookupError,
+        ) as exc:
             logger.warning("engine_dispose_failed", engine=label, error=str(exc))
     db_module._async_engine = None
     db_module._audit_engine = None

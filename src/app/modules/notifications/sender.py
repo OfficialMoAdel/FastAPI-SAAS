@@ -239,6 +239,9 @@ async def mark_notification_sent(db: AsyncSession, notification_id: UUID) -> Non
         notification.status = NotificationStatus.SENT
         notification.sent_at = datetime.now(UTC)
         notification.body = None
+        # P2 (R0-06): Clear transient enqueue error fields once delivery succeeds.
+        notification.error_message = None
+        notification.error_kind = None
         await db.commit()
 
 

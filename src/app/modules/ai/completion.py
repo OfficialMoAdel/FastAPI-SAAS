@@ -185,17 +185,22 @@ class ChatCompletionService:
         sessions_crud = _ai_svc_attr("crud_chat_sessions", crud_chat_sessions)
 
         async with session_factory() as fresh_db:
+            # P2 (R1-64): Stage assistant message and session updated_at in ONE
+            # atomic transaction (commit=False) so a failure bumping updated_at
+            # rolls back both writes and retries can never duplicate assistant rows.
             if persist_message:
                 message_service = msg_cls(fresh_db)
                 await message_service.add_message(
                     session_id=session_id,
                     data=ChatMessageCreate(role="assistant", content=content),
                     token_count=token_count,
+                    commit=False,
                 )
             await sessions_crud.update(
                 db=fresh_db,
                 object={"updated_at": datetime.now(UTC)},
                 id=session_id,
+                commit=False,
             )
             await fresh_db.commit()
 

@@ -466,10 +466,11 @@ class LuaScriptManager:
             end
             return result
         """,
-        # P1-3 (14.1) + P1 (R1-43/R1-49): Atomic in-place session refresh during
-        # token rotation. Refuses to resurrect an evicted/revoked/missing session
-        # (HEXISTS check) and updates metadata, score, and key TTLs in one atomic
-        # Lua operation without ever deleting the live session entry.
+        # P1-3 (14.1) + P1 (R1-43/R1-49) + P2 (R1-62): Atomic in-place session
+        # refresh during token rotation. Refuses to resurrect an evicted/revoked
+        # session (HGET check), preserves the original `created_at` timestamp
+        # from the existing hash entry, and updates metadata, score, and key
+        # TTLs in one atomic Lua operation without deleting the session.
         "session_refresh_in_place": """
             -- KEYS[1]: order zset, KEYS[2]: session hash
             -- ARGV[1]: session_id, ARGV[2]: session_data,
@@ -481,8 +482,16 @@ class LuaScriptManager:
             local timestamp = ARGV[3]
             local ttl = tonumber(ARGV[4])
 
-            if redis.call('HEXISTS', hash_key, session_id) == 0 then
+            local existing_raw = redis.call('HGET', hash_key, session_id)
+            if not existing_raw then
                 return {"missing", "0"}
+            end
+            local ok_old, old_obj = pcall(cjson.decode, existing_raw)
+            local ok_new, new_obj = pcall(cjson.decode, session_data)
+            if ok_old and ok_new and type(old_obj) == 'table' and type(new_obj) == 'table'
+                and old_obj['created_at'] then
+                new_obj['created_at'] = old_obj['created_at']
+                session_data = cjson.encode(new_obj)
             end
             redis.call('HSET', hash_key, session_id, session_data)
             redis.call('ZADD', zset_key, timestamp, session_id)

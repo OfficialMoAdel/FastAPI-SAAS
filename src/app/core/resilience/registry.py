@@ -271,6 +271,10 @@ class CircuitBreakerRegistry:
         """
         spec = self._breakers.get(name)
         if not spec:
+            # P2 (R1-47): Even when a dynamically-registered breaker is absent on
+            # this worker, still broadcast the reset to peer workers that may hold it.
+            if broadcast:
+                await _circuit_breaker_reset_channel.publish(name)
             return False
 
         async with self._get_lock():

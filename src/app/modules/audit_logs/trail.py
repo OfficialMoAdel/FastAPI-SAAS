@@ -77,17 +77,26 @@ def _resolve_tenant_id(tenant_id: UUID | None = None) -> UUID:
 
 
 def _coerce_user_id(user_id: Any) -> str | None:
-    """Safely coerce user_id from int, str, User model, or dict."""
-    if user_id is None:
+    """Safely coerce user_id from int, str, UUID, User model, or dict (P2 EX-4).
+
+    Never turns ``{"id": None}`` or ``obj(id=None)`` into the literal string
+    ``"None"``, rejects ``bool``, and returns ``None`` instead of leaking raw
+    object ``repr()`` strings for arbitrary non-ID objects.
+    """
+    if user_id is None or isinstance(user_id, bool):
         return None
-    if isinstance(user_id, int | str):
-        val = str(user_id).strip()
+    if isinstance(user_id, int):
+        return str(user_id)
+    if isinstance(user_id, str):
+        val = user_id.strip()
         return val if val else None
-    if isinstance(user_id, dict) and "id" in user_id:
-        return str(user_id["id"])
-    if not isinstance(user_id, dict) and hasattr(user_id, "id"):
-        return str(user_id.id)
-    return str(user_id)
+    if isinstance(user_id, UUID):
+        return str(user_id)
+    if isinstance(user_id, dict):
+        return _coerce_user_id(user_id.get("id"))
+    if hasattr(user_id, "id"):
+        return _coerce_user_id(getattr(user_id, "id"))
+    return None
 
 
 # The audit_events.entity_id column is String(36) — sized for a UUID.

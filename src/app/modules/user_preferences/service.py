@@ -301,28 +301,10 @@ class PreferencesService:
             # No updates provided, just return current preferences
             return await self.get_preferences(db=db, user_id=user_id)
 
-        # P1-6 (18.3): Validate the merged (quiet_hours_start, quiet_hours_end)
-        # pair on partial PATCH so updating only one endpoint cannot produce
-        # start == end.
-        if "quiet_hours_start" in update_dict or "quiet_hours_end" in update_dict:
-            existing_prefs = await crud_user_preferences.get_by_user(db=db, user_id=user_id)
-            effective_start = (
-                update_dict["quiet_hours_start"]
-                if "quiet_hours_start" in update_dict
-                else getattr(existing_prefs, "quiet_hours_start", None)
-            )
-            effective_end = (
-                update_dict["quiet_hours_end"]
-                if "quiet_hours_end" in update_dict
-                else getattr(existing_prefs, "quiet_hours_end", None)
-            )
-            if effective_start is not None and effective_end is not None and effective_start == effective_end:
-                raise ValidationError("quiet_hours_start and quiet_hours_end cannot be identical")
-
         logger.debug("Updating preferences for user", user_id=user_id, updated_keys=list(update_dict.keys()))
 
-        # Update preferences
-
+        # Update preferences (merged quiet_hours_start == quiet_hours_end
+        # invariant is validated inside crud.update_preferences on the loaded row).
         prefs = await crud_user_preferences.update_preferences(
             db=db,
             user_id=user_id,

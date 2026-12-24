@@ -23,6 +23,7 @@ class GDPRUserExportResponse(BaseModel):
     files: list[dict[str, Any]] = Field(default_factory=list)
     ai_sessions: list[dict[str, Any]] = Field(default_factory=list)
     audit_logs: list[dict[str, Any]] = Field(default_factory=list)
+    truncation: dict[str, bool] = Field(default_factory=dict)
 
 
 class GDPRAnonymizeRequest(BaseModel):

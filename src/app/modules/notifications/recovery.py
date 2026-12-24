@@ -207,6 +207,9 @@ async def recover_stuck_notifications(ctx: dict[str, Any]) -> int:
                             )
                             continue
                         notification.retry_count = next_retry
+                        # P2 (R0-06): Clear stale transient error metadata on re-enqueue.
+                        notification.error_message = None
+                        notification.error_kind = None
                         reenqueued += 1
                         log.info(
                             "notification_recovery_reenqueued",

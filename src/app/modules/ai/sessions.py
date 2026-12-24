@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -31,45 +32,85 @@ from src.app.modules.ai.schemas import (
     ChatSessionUpdate,
 )
 from src.app.modules.ai.unified_errors import SessionLimitExceededError
-from src.app.shared.exceptions import ForbiddenError, ModelNotFoundError
+from src.app.shared.exceptions import ForbiddenError, ModelNotFoundError, ServiceUnavailableError
 
 _PAGE_TOTAL_LABEL = "__page_total"
 
-# P2-4 (9.4): Per-(tenant, user) in-process lock fallback when Redis is absent,
-# paired with a short-lived Redis NX lock across workers to prevent concurrent
-# create_session requests from racing past the tier session quota.
-_SESSION_CREATE_LOCKS: dict[tuple[str, int], asyncio.Lock] = {}
+# P2-4 (9.4) + P2 (R1-51/R1-65): Per-(tenant, user) ref-counted, loop-aware
+# in-process lock paired with a short-lived Redis NX lock across workers to
+# prevent concurrent create_session requests from racing past the tier quota.
+_SESSION_CREATE_LOCKS: dict[tuple[str, int], dict[str, Any]] = {}
 _SESSION_LOCK_TTL_SECONDS = 10
 
 
 @asynccontextmanager
-async def _session_quota_lock(tenant_id: Any, user_id: int):
+async def _session_quota_lock(tenant_id: Any, user_id: int) -> AsyncIterator[None]:
     from redis.exceptions import RedisError
 
     from src.app.core.cache.client import cache_client
+    from src.app.core.logger import get_logger
 
+    log = get_logger(__name__)
+    loop = asyncio.get_running_loop()
     local_key = (str(tenant_id), int(user_id))
-    local_lock = _SESSION_CREATE_LOCKS.setdefault(local_key, asyncio.Lock())
-    async with local_lock:
-        redis_lock_key = f"ai:session_create_lock:{tenant_id}:{user_id}"
-        token: str | None = None
-        if cache_client.client is not None:
-            candidate = uuid4().hex
-            for _ in range(10):
+    lock_info = _SESSION_CREATE_LOCKS.get(local_key)
+    if lock_info is None or lock_info.get("loop") is not loop:
+        lock_info = {"lock": asyncio.Lock(), "waiters": 0, "loop": loop}
+        _SESSION_CREATE_LOCKS[local_key] = lock_info
+    lock_info["waiters"] += 1
+    local_lock: asyncio.Lock = lock_info["lock"]
+
+    try:
+        async with local_lock:
+            redis_lock_key = f"ai:session_create_lock:{tenant_id}:{user_id}"
+            token: str | None = None
+            if cache_client.client is not None:
+                candidate = uuid4().hex
+                redis_error = False
+                for _ in range(10):
+                    try:
+                        acquired = await cache_client.set_nx(redis_lock_key, candidate, _SESSION_LOCK_TTL_SECONDS)
+                    except (RedisError, OSError, RuntimeError, TimeoutError) as exc:
+                        log.warning(
+                            "ai_session_quota_lock_redis_unavailable",
+                            tenant_id=str(tenant_id),
+                            user_id=user_id,
+                            error=str(exc),
+                        )
+                        redis_error = True
+                        break
+                    if acquired:
+                        token = candidate
+                        break
+                    await asyncio.sleep(0.05)
+                # P2 (R1-65): Contention exhaustion (another worker holds the lock)
+                # must fail closed with a retryable 503 instead of silently running
+                # the quota count+create unlocked across workers.
+                if token is None and not redis_error:
+                    log.warning(
+                        "ai_session_quota_lock_contention_timeout",
+                        tenant_id=str(tenant_id),
+                        user_id=user_id,
+                    )
+                    raise ServiceUnavailableError("Session creation is temporarily busy; please retry.")
+
+            async def _safe_release() -> None:
+                if token is None:
+                    return
                 try:
-                    acquired = await cache_client.set_nx(redis_lock_key, candidate, _SESSION_LOCK_TTL_SECONDS)
-                except (RedisError, OSError, RuntimeError, TimeoutError):
-                    acquired = None
-                    break
-                if acquired:
-                    token = candidate
-                    break
-                await asyncio.sleep(0.05)
-        try:
-            yield
-        finally:
-            if token is not None:
-                await asyncio.shield(cache_client.release_lock_if_owned(redis_lock_key, token))
+                    await cache_client.release_lock_if_owned(redis_lock_key, token)
+                except (RedisError, OSError, TimeoutError, RuntimeError) as rel_err:
+                    log.warning("ai_session_quota_lock_release_failed", key=redis_lock_key, error=str(rel_err))
+
+            try:
+                yield
+            finally:
+                if token is not None:
+                    await asyncio.shield(_safe_release())
+    finally:
+        lock_info["waiters"] -= 1
+        if lock_info["waiters"] <= 0 and _SESSION_CREATE_LOCKS.get(local_key) is lock_info:
+            _SESSION_CREATE_LOCKS.pop(local_key, None)
 
 
 class ChatSessionService(BaseService[AIChatSession]):
@@ -188,7 +229,12 @@ class ChatMessageService(BaseService[AIChatMessage]):
         super().__init__(AIChatMessage, db, select_schema=ChatMessageRead)
 
     async def add_message(
-        self, session_id: int, data: ChatMessageCreate, token_count: int | None = None
+        self,
+        session_id: int,
+        data: ChatMessageCreate,
+        token_count: int | None = None,
+        *,
+        commit: bool = True,
     ) -> dict[str, Any]:
         """Append a message to a chat session."""
         messages_crud = _ai_svc_attr("crud_chat_messages", crud_chat_messages)
@@ -198,8 +244,11 @@ class ChatMessageService(BaseService[AIChatMessage]):
             content=data.content,
             token_count=token_count,
         )
-        result = await messages_crud.create(db=self.db, object=internal_data.model_dump())
-        await self.db.commit()
+        if commit:
+            result = await messages_crud.create(db=self.db, object=internal_data.model_dump())
+            await self.db.commit()
+        else:
+            result = await messages_crud.create(db=self.db, object=internal_data.model_dump(), commit=False)
         return result if isinstance(result, dict) else {"id": getattr(result, "id", None)}
 
     async def get_session_messages(

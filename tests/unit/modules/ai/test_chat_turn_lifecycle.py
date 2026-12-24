@@ -130,7 +130,9 @@ def _build_service(log: list[str]) -> tuple[ChatCompletionService, AsyncMock, di
 
     message_svc.get_session_messages = _get_messages
 
-    async def _add_message(session_id: int, data: Any, token_count: int | None = None) -> dict[str, Any]:
+    async def _add_message(
+        session_id: int, data: Any, token_count: int | None = None, *, commit: bool = True
+    ) -> dict[str, Any]:
         log.append("add_message")
         recorded.setdefault("messages", []).append(
             {

@@ -145,10 +145,11 @@ async def retrieve_invoice_with_optional_tenant(
     from src.app.clients.billing.stripe import get_payment_gateway
 
     if tenant_hint is not None:
+        # P2 (R1-45): Resolve tenant Stripe API key inside a short bypass_rls
+        # session, release the pooled DB connection, then perform Stripe HTTP I/O.
         async with _pkg.job_bypass_context("Webhook tenant Stripe key lookup") as key_db:
-            return await get_payment_gateway(key_db).retrieve_invoice(
-                stripe_invoice_id, tenant_id=tenant_hint
-            )
+            api_key = await get_payment_gateway(key_db).get_api_key(tenant_hint)
+        return await get_payment_gateway(api_key=api_key).retrieve_invoice(stripe_invoice_id)
     return await get_payment_gateway().retrieve_invoice(stripe_invoice_id)
 
 

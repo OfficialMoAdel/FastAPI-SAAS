@@ -232,9 +232,9 @@ class StorageService:
         if app_settings.performance.FEATURE_UPLOAD_TXN_SPLIT:
             await self.db.rollback()
 
-        # Upload to physical storage provider
+        # Upload to physical storage provider (P2 R1-05: pass verified effective_mime)
         try:
-            result = await provider.upload(file, storage_path, mime_type)
+            result = await provider.upload(file, storage_path, effective_mime)
             if not result.success:
                 raise StorageBackendError(f"Storage upload failed: {result.error}")
 
@@ -281,14 +281,14 @@ class StorageService:
                 filename=filename,
                 storage_path=storage_path,
                 size_bytes=size_bytes,
-                mime_type=mime_type,
+                mime_type=effective_mime,
             )
 
             storage_metrics.record_upload(
                 tenant_id=str(tenant_id),
                 provider=provider_name,
                 size_bytes=size_bytes,
-                mime_type=mime_type,
+                mime_type=effective_mime,
                 success=True,
             )
             return file_record

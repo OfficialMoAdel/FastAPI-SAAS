@@ -22,8 +22,12 @@ from src.app.core.security.token_blacklist_cache import (
     is_token_blacklisted,
 )
 
-# Positive-only in-memory DB fallback cache (negative stays uncached to prevent poisoning revocation).
+# Positive-only in-memory DB fallback cache (negative stays uncached for tenant-scoped tokens).
 _db_fallback_cache: TTLCache[str, bool] = TTLCache(maxsize=10000, ttl=300)
+# P2 (R0-16): Short-TTL (5s) negative memoization ONLY for tenant-less tokens
+# (e.g. superuser tokens without tenant_id) during Redis outages so bursts do
+# not insert an rls_audit_log row on every single request.
+_db_fallback_tenantless_clean_cache: TTLCache[str, bool] = TTLCache(maxsize=4096, ttl=5.0)
 _in_flight_db_checks: dict[str, asyncio.Task[bool]] = {}
 _db_fallback_lock = asyncio.Lock()
 
@@ -93,6 +97,8 @@ async def _check_db_fallback(
             return bool(fallback_cache[cache_key])
 
         resolved_tenant_id = _resolve_blacklist_tenant_id(token, tenant_id)
+        if resolved_tenant_id is None and cache_key in _db_fallback_tenantless_clean_cache:
+            return False
 
         async with lock:
             if cache_key in fallback_cache:
@@ -142,6 +148,9 @@ async def _check_db_fallback(
             is_blacklisted = bool(await asyncio.shield(task))
             if is_blacklisted:
                 fallback_cache[cache_key] = True
+                _db_fallback_tenantless_clean_cache.pop(cache_key, None)
+            elif resolved_tenant_id is None:
+                _db_fallback_tenantless_clean_cache[cache_key] = True
             return is_blacklisted
         finally:
             async with lock:

@@ -134,6 +134,25 @@ class CRUDUserPreferences(
         # Get or create preferences
         prefs = await self.get_or_create(db=db, user_id=user_id)
 
+        # P1-6 (18.3) + P2 (R1-36): Validate the merged (quiet_hours_start,
+        # quiet_hours_end) pair here against the already-loaded row so partial
+        # PATCHes do not incur a second SELECT in PreferencesService.
+        if "quiet_hours_start" in updates or "quiet_hours_end" in updates:
+            from src.app.shared.exceptions import ValidationError
+
+            effective_start = (
+                updates["quiet_hours_start"]
+                if "quiet_hours_start" in updates
+                else getattr(prefs, "quiet_hours_start", None)
+            )
+            effective_end = (
+                updates["quiet_hours_end"]
+                if "quiet_hours_end" in updates
+                else getattr(prefs, "quiet_hours_end", None)
+            )
+            if effective_start is not None and effective_end is not None and effective_start == effective_end:
+                raise ValidationError("quiet_hours_start and quiet_hours_end cannot be identical")
+
         # Merge updates into existing preferences
         current_prefs = prefs.preferences.copy() if prefs.preferences else {}
         for key, value in updates.items():

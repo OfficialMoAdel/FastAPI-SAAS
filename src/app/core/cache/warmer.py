@@ -254,10 +254,10 @@ async def warm_tenant_cache(session: AsyncSession) -> int:
 
     # Row type from the application seam; see core.tenancy.models.
     tenant_model = require_tenant_model()
-    # P2-1 (20.4): Push LIMIT into SQL instead of loading the entire tenants table
-    # into memory before slicing (fetch cap + 1 to detect truncation).
+    # P2-1 (20.4) + P2 (R1-21): Push LIMIT + deterministic ORDER BY into SQL
+    # instead of loading the entire tenants table into memory before slicing.
     warm_cap = 1000
-    stmt = select(tenant_model).where(tenant_model.is_active.is_(True)).limit(warm_cap + 1)
+    stmt = select(tenant_model).where(tenant_model.is_active.is_(True)).order_by(tenant_model.id).limit(warm_cap + 1)
     result = await session.execute(stmt)
     tenants = list(result.scalars().all())
     if len(tenants) > warm_cap:

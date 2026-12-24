@@ -9,6 +9,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import StrEnum
 from functools import wraps
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -44,7 +45,11 @@ class CircuitBreaker:
     _state: CircuitState = field(default=CircuitState.CLOSED, init=False)
     _failure_count: int = field(default=0, init=False)
     _success_count: int = field(default=0, init=False)
+    # Monotonic clock for internal recovery window math (immune to NTP jumps).
     _last_failure_time: float = field(default=0.0, init=False)
+    # P2 (R1-38): Wall-clock Unix epoch timestamp exposed via ``last_failure_time``
+    # for admin/observability telemetry, decoupled from the monotonic clock.
+    _last_failure_wall_time: float = field(default=0.0, init=False)
     # Never default_factory=asyncio.Lock: module-level breakers are created at
     # import time, which binds the lock to a stale or nonexistent loop
     # (DeprecationWarning / RuntimeError on Python >= 3.10). Created lazily so
@@ -102,7 +107,8 @@ class CircuitBreaker:
 
     @property
     def last_failure_time(self) -> float:
-        return self._last_failure_time
+        """Wall-clock Unix epoch timestamp of the last circuit-opening failure (0.0 if none)."""
+        return self._last_failure_wall_time
 
     @property
     def failure_count(self) -> int:
@@ -211,6 +217,12 @@ class CircuitBreaker:
         """Open the circuit (start rejecting requests)."""
         self._state = CircuitState.OPEN
         self._last_failure_time = time.monotonic()
+        now_wall = datetime.now(UTC).timestamp()
+        # Keep wall-clock timestamp strictly advancing across sub-millisecond
+        # re-opens (e.g. Windows timer granularity) while reflecting Unix epoch.
+        self._last_failure_wall_time = (
+            now_wall if now_wall > self._last_failure_wall_time else self._last_failure_wall_time + 1e-6
+        )
         self._success_count = 0
 
     def _close(self) -> None:
@@ -225,6 +237,7 @@ class CircuitBreaker:
         self._failure_count = 0
         self._success_count = 0
         self._last_failure_time = 0.0
+        self._last_failure_wall_time = 0.0
         self._probe_in_progress = False
         self._probe_claimed_at = 0.0
         # `_probe_token` is deliberately NOT reset: it is a monotonic lease id,

@@ -587,7 +587,9 @@ class UserService:
             )
         except IntegrityError as exc:
             await self.db.rollback()
-            raise DuplicateError("user", "A user with this email or username already exists.") from exc
+            raise DuplicateError(
+                "credentials", message="A user with this email or username already exists."
+            ) from exc
 
         # 1B: seam owns SQL bump + commit + cache — a credential change
         # can never bump twice or diverge Redis from the DB.

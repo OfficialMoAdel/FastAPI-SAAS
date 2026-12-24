@@ -310,7 +310,9 @@ def _defer_for_open_circuit(delivery: WebhookDelivery, breaker: Any, delivery_id
     # delivery attempt. When a HALF_OPEN probe is in flight (recovery_time == 0),
     # defer with a jittered 5-15s probe wait instead of a 1-second hot retry loop.
     if is_half_open:
-        webhook_timeout = float(getattr(settings.webhooks, "WEBHOOK_TIMEOUT_SECONDS", 30.0) or 30.0)
+        # P2 (R1-76 + R1-33): Read the canonical WEBHOOK_HTTP_TIMEOUT_SECONDS
+        # setting and always defer 5-15s when HALF_OPEN or recovery_time <= 0.
+        webhook_timeout = float(getattr(settings.webhooks, "WEBHOOK_HTTP_TIMEOUT_SECONDS", 30.0) or 30.0)
         base_wait = min(15.0, max(5.0, webhook_timeout / 2.0))
         recovery_delay = max(5, int(jittered_delay(base_wait)))
         logger.warning(

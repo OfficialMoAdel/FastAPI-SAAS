@@ -158,15 +158,17 @@ class GDPRService:
             await self.db.execute(select(UserPreferences).where(UserPreferences.user_id == user_id))
         ).scalar_one_or_none()
 
-        # P1-5 (12.3): Bound every GDPR user export collection so large accounts
-        # cannot OOM the worker, and include AIChatMessage content per session.
-        subs = list(
+        # P1-5 (12.3) + P2 (R1-66 + R1-67): Bound every GDPR user export collection
+        # with limit+1 to detect truncation explicitly, export the newest
+        # AIChatMessage rows per session (returned in chronological order), and
+        # expose `truncation` flags in the bundle.
+        subs_raw = list(
             (
                 await execute_scoped(
                     select(UserSubscription)
                     .where(UserSubscription.user_id == user_id)
                     .order_by(UserSubscription.id.desc())
-                    .limit(_USER_EXPORT_COLLECTION_LIMIT),
+                    .limit(_USER_EXPORT_COLLECTION_LIMIT + 1),
                     db=self.db,
                     model=UserSubscription,
                     scope=scope,
@@ -175,13 +177,16 @@ class GDPRService:
             .scalars()
             .all()
         )
-        records = list(
+        subs_truncated = len(subs_raw) > _USER_EXPORT_COLLECTION_LIMIT
+        subs = subs_raw[:_USER_EXPORT_COLLECTION_LIMIT]
+
+        records_raw = list(
             (
                 await execute_scoped(
                     select(BillingRecord)
                     .where(BillingRecord.user_id == user_id)
                     .order_by(BillingRecord.created_at.desc())
-                    .limit(_USER_EXPORT_COLLECTION_LIMIT),
+                    .limit(_USER_EXPORT_COLLECTION_LIMIT + 1),
                     db=self.db,
                     model=BillingRecord,
                     scope=scope,
@@ -190,13 +195,16 @@ class GDPRService:
             .scalars()
             .all()
         )
-        notifs = list(
+        records_truncated = len(records_raw) > _USER_EXPORT_COLLECTION_LIMIT
+        records = records_raw[:_USER_EXPORT_COLLECTION_LIMIT]
+
+        notifs_raw = list(
             (
                 await execute_scoped(
                     select(Notification)
                     .where(Notification.user_id == user_id)
                     .order_by(Notification.created_at.desc())
-                    .limit(_USER_EXPORT_COLLECTION_LIMIT),
+                    .limit(_USER_EXPORT_COLLECTION_LIMIT + 1),
                     db=self.db,
                     model=Notification,
                     scope=scope,
@@ -205,13 +213,16 @@ class GDPRService:
             .scalars()
             .all()
         )
-        files = list(
+        notifs_truncated = len(notifs_raw) > _USER_EXPORT_COLLECTION_LIMIT
+        notifs = notifs_raw[:_USER_EXPORT_COLLECTION_LIMIT]
+
+        files_raw = list(
             (
                 await execute_scoped(
                     select(File)
                     .where(File.user_id == user_id)
                     .order_by(File.created_at.desc())
-                    .limit(_USER_EXPORT_COLLECTION_LIMIT),
+                    .limit(_USER_EXPORT_COLLECTION_LIMIT + 1),
                     db=self.db,
                     model=File,
                     scope=scope,
@@ -220,13 +231,16 @@ class GDPRService:
             .scalars()
             .all()
         )
-        sessions = list(
+        files_truncated = len(files_raw) > _USER_EXPORT_COLLECTION_LIMIT
+        files = files_raw[:_USER_EXPORT_COLLECTION_LIMIT]
+
+        sessions_raw = list(
             (
                 await execute_scoped(
                     select(AIChatSession)
                     .where(AIChatSession.user_id == user_id)
                     .order_by(AIChatSession.created_at.desc())
-                    .limit(_USER_EXPORT_COLLECTION_LIMIT),
+                    .limit(_USER_EXPORT_COLLECTION_LIMIT + 1),
                     db=self.db,
                     model=AIChatSession,
                     scope=scope,
@@ -235,16 +249,23 @@ class GDPRService:
             .scalars()
             .all()
         )
+        sessions_truncated = len(sessions_raw) > _USER_EXPORT_COLLECTION_LIMIT
+        sessions = sessions_raw[:_USER_EXPORT_COLLECTION_LIMIT]
+
         messages_by_session: dict[int, list[dict[str, Any]]] = {}
+        messages_truncated = False
         session_ids = [s.id for s in sessions]
         if session_ids:
-            chat_messages = list(
+            # P2 (R1-66): Fetch the NEWEST messages first so active conversations
+            # are not truncated to only the oldest turns, then reverse back to
+            # chronological order per session.
+            chat_messages_raw = list(
                 (
                     await execute_scoped(
                         select(AIChatMessage)
                         .where(AIChatMessage.session_id.in_(session_ids))
-                        .order_by(AIChatMessage.created_at.asc())
-                        .limit(_USER_EXPORT_MESSAGES_LIMIT),
+                        .order_by(AIChatMessage.created_at.desc(), AIChatMessage.id.desc())
+                        .limit(_USER_EXPORT_MESSAGES_LIMIT + 1),
                         db=self.db,
                         model=AIChatMessage,
                         scope=scope,
@@ -253,6 +274,8 @@ class GDPRService:
                 .scalars()
                 .all()
             )
+            messages_truncated = len(chat_messages_raw) > _USER_EXPORT_MESSAGES_LIMIT
+            chat_messages = list(reversed(chat_messages_raw[:_USER_EXPORT_MESSAGES_LIMIT]))
             for msg in chat_messages:
                 messages_by_session.setdefault(msg.session_id, []).append(
                     {
@@ -263,13 +286,13 @@ class GDPRService:
                         "created_at": _iso(msg.created_at),
                     }
                 )
-        audits = list(
+        audits_raw = list(
             (
                 await execute_scoped(
                     select(AuditLog)
                     .where(AuditLog.user_id == user_id)
                     .order_by(AuditLog.created_at.desc())
-                    .limit(_AUDIT_EXPORT_LIMIT),
+                    .limit(_AUDIT_EXPORT_LIMIT + 1),
                     db=self.db,
                     model=AuditLog,
                     scope=scope,
@@ -278,6 +301,8 @@ class GDPRService:
             .scalars()
             .all()
         )
+        audits_truncated = len(audits_raw) > _AUDIT_EXPORT_LIMIT
+        audits = audits_raw[:_AUDIT_EXPORT_LIMIT]
 
         exported_at = datetime.now(UTC)
         bundle: dict[str, Any] = {
@@ -375,6 +400,15 @@ class GDPRService:
                 }
                 for a in audits
             ],
+            "truncation": {
+                "subscriptions": subs_truncated,
+                "billing_records": records_truncated,
+                "notifications": notifs_truncated,
+                "files": files_truncated,
+                "ai_sessions": sessions_truncated,
+                "ai_messages": messages_truncated,
+                "audit_logs": audits_truncated,
+            },
         }
 
         await audit(
@@ -756,9 +790,10 @@ class GDPRService:
         )
         notifications_scrubbed = int(getattr(notif_res, "rowcount", 0) or 0)
 
-        # 4. Scrub IP, user-agent, AND PII inside JSONB details from audit_logs (P0-C2 12.2 + P1 R0-17).
+        # 4. Scrub IP, user-agent, AND PII inside JSONB details from audit_logs (P0-C2 12.2 + P1 R0-17 + P2 R0-24).
         # Include both rows authored by the erased user AND rows recorded under another
         # actor where the erased user is the target (entity_id or email/username in details).
+        # Process in keyset-paginated batches of 500 so high-volume accounts cannot OOM.
         known_pii = frozenset(v.lower() for v in (old_email, old_username) if v)
         audit_predicates: list[Any] = [
             AuditLog.user_id == user_id,
@@ -767,37 +802,50 @@ class GDPRService:
         if old_email:
             escaped_email = old_email.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             audit_predicates.append(cast(AuditLog.details, String).ilike(f"%{escaped_email}%", escape="\\"))
-        audit_rows = list(
-            (
-                await execute_scoped(
-                    select(AuditLog).where(or_(*audit_predicates)),
-                    db=self.db,
-                    model=AuditLog,
-                    scope=scope,
-                )
-            )
-            .scalars()
-            .all()
-        )
         audit_logs_anonymized = 0
-        for audit_row in audit_rows:
-            is_author = audit_row.user_id == user_id
-            row_changed = False
-            if is_author:
-                audit_row.ip_address = None
-                audit_row.user_agent = None
-                row_changed = True
-            if audit_row.details is not None:
-                redacted_details, changed = _redact_audit_details(
-                    audit_row.details,
-                    known_pii=known_pii,
-                    redact_all_pii_keys=is_author,
+        audit_batch_size = 500
+        last_audit_id: Any = None
+        while True:
+            batch_stmt = select(AuditLog).where(or_(*audit_predicates))
+            if last_audit_id is not None:
+                batch_stmt = batch_stmt.where(AuditLog.id > last_audit_id)
+            batch_stmt = batch_stmt.order_by(AuditLog.id.asc()).limit(audit_batch_size)
+            audit_rows = list(
+                (
+                    await execute_scoped(
+                        batch_stmt,
+                        db=self.db,
+                        model=AuditLog,
+                        scope=scope,
+                    )
                 )
-                if changed:
-                    audit_row.details = redacted_details
+                .scalars()
+                .all()
+            )
+            if not audit_rows:
+                break
+            for audit_row in audit_rows:
+                is_author = audit_row.user_id == user_id
+                row_changed = False
+                if is_author:
+                    audit_row.ip_address = None
+                    audit_row.user_agent = None
                     row_changed = True
-            if row_changed:
-                audit_logs_anonymized += 1
+                if audit_row.details is not None:
+                    redacted_details, changed = _redact_audit_details(
+                        audit_row.details,
+                        known_pii=known_pii,
+                        redact_all_pii_keys=is_author,
+                    )
+                    if changed:
+                        audit_row.details = redacted_details
+                        row_changed = True
+                if row_changed:
+                    audit_logs_anonymized += 1
+            await self.db.flush()
+            last_audit_id = audit_rows[-1].id
+            if len(audit_rows) < audit_batch_size:
+                break
 
         # 5. Count retained financial ledgers (BillingRecord & UserSubscription stay untouched).
         billing_retained = int(

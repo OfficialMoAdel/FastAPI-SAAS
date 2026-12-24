@@ -175,6 +175,8 @@ class TenantAwareCRUD[
             raise TenantContextError(
                 f"Tenant-scoped {operation} executed without an active tenant context"
             )
+        if isinstance(tenant_id, uuid.UUID):
+            return tenant_id
         if isinstance(tenant_id, str):
             try:
                 return uuid.UUID(tenant_id)
@@ -182,7 +184,7 @@ class TenantAwareCRUD[
                 raise ValueError(
                     f"Invalid tenant_id format: {tenant_id!r}. Must be a valid UUID."
                 ) from exc
-        return tenant_id
+        raise ValueError(f"Invalid tenant_id type: {type(tenant_id).__name__}. Must be a UUID.")
 
     async def create(self, db: AsyncSession, object: CreateSchemaType | dict[str, Any], **kwargs: Any) -> Any:
         """Create a new record, automatically injecting tenant_id from context.

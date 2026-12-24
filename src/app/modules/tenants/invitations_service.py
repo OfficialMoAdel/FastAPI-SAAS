@@ -48,18 +48,46 @@ logger = get_logger(__name__)
 
 
 def _invitation_status(invitation: TenantInvitation, *, now: datetime | None = None) -> InvitationStatus:
-    """Derive canonical lifecycle status for an invitation row."""
+    """Derive canonical lifecycle status for an invitation row (P2 R1-69).
+
+    An invitation auto-closed after expiry (``revoked_at >= expires_at``) so a
+    replacement invite can be issued still reports ``"expired"`` rather than
+    ``"revoked"``, preserving accurate audit/workspace history without deleting rows.
+    """
     if invitation.accepted_at is not None:
         return "accepted"
-    if invitation.revoked_at is not None:
-        return "revoked"
-    ref = now or datetime.now(UTC)
     exp = invitation.expires_at
     if exp.tzinfo is None:
         exp = exp.replace(tzinfo=UTC)
+    if invitation.revoked_at is not None:
+        rev = invitation.revoked_at
+        if rev.tzinfo is None:
+            rev = rev.replace(tzinfo=UTC)
+        if rev >= exp:
+            return "expired"
+        return "revoked"
+    ref = now or datetime.now(UTC)
     if exp <= ref:
         return "expired"
     return "pending"
+
+
+def _is_duplicate_invitation_integrity_error(exc: IntegrityError) -> bool:
+    """Return True only when ``IntegrityError`` is a pending-invitation unique conflict (P2 R1-70)."""
+    orig = getattr(exc, "orig", exc)
+    pgcode = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
+    msg = f"{orig} {exc}".lower()
+    if pgcode == "23505":
+        return (
+            "uq_tenant_invitations_pending_tenant_email" in msg
+            or "ix_tenant_invitations_token_hash" in msg
+            or "tenant_invitations" in msg
+        )
+    return (
+        "uq_tenant_invitations_pending_tenant_email" in msg
+        or "unique constraint failed: tenant_invitations" in msg
+        or ("duplicate key" in msg and "tenant_invitations" in msg)
+    )
 
 
 def _to_read(invitation: TenantInvitation) -> TenantInvitationRead:
@@ -197,13 +225,16 @@ class TenantInvitationService:
             await self.db.flush()
         except IntegrityError as exc:
             await self.db.rollback()
-            raise DuplicateError(
-                "email", message="An active invitation already exists for this email."
-            ) from exc
+            if _is_duplicate_invitation_integrity_error(exc):
+                raise DuplicateError(
+                    "email", message="An active invitation already exists for this email."
+                ) from exc
+            raise
 
-        # P1-5 (11.3) + P0-C (42.2): Stage the invitation email inside the SAME ACID
-        # transaction via the transactional outbox (`db=self.db`) BEFORE commit,
-        # using actor_user_id (not recipient preferences) and normalized URL encoding.
+        # P1-5 (11.3) + P0-C (42.2) + P2 (R1-70): Stage the invitation email inside
+        # the SAME ACID transaction via the transactional outbox (`db=self.db`) BEFORE
+        # commit; roll back ONCE on any uncommitted exit and only map unique pending
+        # invitation conflicts to DuplicateError.
         from src.app.core.events.notifications import build_frontend_token_url
 
         invite_url = build_frontend_token_url(settings.app.FRONTEND_URL, "/accept-invitation", raw_token)
@@ -228,10 +259,11 @@ class TenantInvitationService:
             await self.db.commit()
             committed = True
         except IntegrityError as exc:
-            await self.db.rollback()
-            raise DuplicateError(
-                "email", message="An active invitation already exists for this email."
-            ) from exc
+            if _is_duplicate_invitation_integrity_error(exc):
+                raise DuplicateError(
+                    "email", message="An active invitation already exists for this email."
+                ) from exc
+            raise
         finally:
             if not committed:
                 await self.db.rollback()

@@ -653,12 +653,59 @@ async def get_current_user(
     return auth_context.user
 
 
+from cachetools import TTLCache
+
+# P2 (R1-44): Short-TTL process-local cache for external multi-org member
+# API-key auth resolution. Avoids executing an audited ``bypass_rls`` INSERT
+# into ``rls_audit_log`` + WARNING log on every single API-key request for
+# external workspace members. Invalidated immediately on membership or user
+# session mutations.
+_MULTI_ORG_MEMBER_AUTH_CACHE: TTLCache[tuple[int, str], dict[str, Any]] = TTLCache(
+    maxsize=2048,
+    ttl=30.0,
+)
+
+
+def invalidate_multi_org_member_auth_cache(
+    user_id: int | None = None,
+    tenant_id: Any = None,
+) -> None:
+    """Drop cached external multi-org member auth entries (P2 R1-44)."""
+    if user_id is None and tenant_id is None:
+        _MULTI_ORG_MEMBER_AUTH_CACHE.clear()
+        return
+    tid_str = str(tenant_id) if tenant_id is not None else None
+    if user_id is not None and tid_str is not None:
+        _MULTI_ORG_MEMBER_AUTH_CACHE.pop((int(user_id), tid_str), None)
+        return
+    keys_to_drop = [
+        k
+        for k in list(_MULTI_ORG_MEMBER_AUTH_CACHE.keys())
+        if (user_id is None or k[0] == int(user_id)) and (tid_str is None or k[1] == tid_str)
+    ]
+    for k in keys_to_drop:
+        _MULTI_ORG_MEMBER_AUTH_CACHE.pop(k, None)
+
+
+def _copy_member_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    copied = dict(payload)
+    tier = copied.get("tier")
+    if isinstance(tier, dict):
+        copied["tier"] = dict(tier)
+    return copied
+
+
 async def _load_multi_org_member_user_by_id(
     db: AsyncSession,
     user_id: int,
     target_tenant_id: Any,
 ) -> dict[str, Any] | None:
-    """Resolve an external multi-org member by user_id for API-key auth (P1-2 16.3)."""
+    """Resolve an external multi-org member by user_id for API-key auth (P1-2 16.3 + P2 R1-44)."""
+    cache_key = (int(user_id), str(target_tenant_id))
+    cached = _MULTI_ORG_MEMBER_AUTH_CACHE.get(cache_key)
+    if cached is not None:
+        return _copy_member_payload(cached)
+
     from sqlalchemy import select
     from sqlalchemy.orm import joinedload
 
@@ -682,7 +729,7 @@ async def _load_multi_org_member_user_by_id(
         member = (await db.execute(stmt)).unique().scalar_one_or_none()
     if member is None or not isinstance(getattr(member, "id", None), int):
         return None
-    return {
+    payload: dict[str, Any] = {
         "id": member.id,
         "uuid": getattr(member, "uuid", None),
         "created_at": member.created_at,
@@ -709,6 +756,8 @@ async def _load_multi_org_member_user_by_id(
             else None
         ),
     }
+    _MULTI_ORG_MEMBER_AUTH_CACHE[cache_key] = _copy_member_payload(payload)
+    return payload
 
 
 async def get_user_by_api_key(

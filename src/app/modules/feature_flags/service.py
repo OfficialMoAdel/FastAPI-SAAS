@@ -48,6 +48,9 @@ from src.app.shared.exceptions import DuplicateError
 logger = get_logger(__name__)
 
 CACHE_TTL = 300  # 5 minutes
+# Process-local invalidation epoch (P1-6 + P2 R1-24): closes same-worker
+# read-vs-invalidation races on cache backfills. Cross-worker staleness is
+# bounded by CACHE_TTL (300s) and direct Redis deletions on writes.
 _flag_invalidation_epoch: int = 0
 
 
@@ -199,27 +202,31 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             # defaults while degraded) — warn, don't hide at debug.
             logger.warning("Feature flag cache get failed", key=key, error=str(e))
 
+        # P2 (R1-56): Snapshot epoch before DB read so a concurrent update/delete
+        # invalidation cannot be overwritten by a stale registry backfill.
+        epoch_before = _flag_invalidation_epoch
         result = await self.crud.get(db=self.db, key=key)
         if result is None:
             return None
         flag: FeatureFlag = result  # type: ignore[assignment]
         # P1-6 (21.1): Write DB miss back to Redis with CACHE_TTL so global
         # feature_flag:{key} cache stays warm beyond 5 minutes after boot.
-        from redis.exceptions import RedisError
+        if _flag_invalidation_epoch == epoch_before:
+            from redis.exceptions import RedisError
 
-        try:
-            flag_data = {
-                "id": get_user_attr(flag, "id"),
-                "key": get_user_attr(flag, "key"),
-                "description": get_user_attr(flag, "description"),
-                "default_value": get_user_attr(flag, "default_value"),
-                "value_type": get_user_attr(flag, "value_type"),
-                "flag_metadata": get_user_attr(flag, "flag_metadata") or {},
-                "is_system": get_user_attr(flag, "is_system", False),
-            }
-            await cache_client.set(f"feature_flag:{key}", json_dumps(flag_data, as_str=True), ttl=CACHE_TTL)
-        except (RedisError, OSError, TimeoutError, ValueError, TypeError) as e:
-            logger.warning("Feature flag cache backfill failed", key=key, error=str(e))
+            try:
+                flag_data = {
+                    "id": get_user_attr(flag, "id"),
+                    "key": get_user_attr(flag, "key"),
+                    "description": get_user_attr(flag, "description"),
+                    "default_value": get_user_attr(flag, "default_value"),
+                    "value_type": get_user_attr(flag, "value_type"),
+                    "flag_metadata": get_user_attr(flag, "flag_metadata") or {},
+                    "is_system": get_user_attr(flag, "is_system", False),
+                }
+                await cache_client.set(f"feature_flag:{key}", json_dumps(flag_data, as_str=True), ttl=CACHE_TTL)
+            except (RedisError, OSError, TimeoutError, ValueError, TypeError) as e:
+                logger.warning("Feature flag cache backfill failed", key=key, error=str(e))
         return flag
 
     async def create_flag(self, data: FeatureFlagCreate) -> FeatureFlag:
@@ -232,12 +239,27 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         Returns:
             Created FeatureFlag entity
         """
-        # C-4/B8 + P1-6 (21.3): Convert concurrent unique-key IntegrityError into 409 DuplicateError.
+        # C-4/B8 + P1-6 (21.3) + P2 (R1-25): Convert only unique-key IntegrityError
+        # violations into 409 DuplicateError; re-raise other integrity errors (NOT NULL/CHECK/FK).
         try:
             await self.create(**data.model_dump())
         except IntegrityError as exc:
             await self.db.rollback()
-            raise DuplicateError("key", data.key) from exc
+            orig = getattr(exc, "orig", exc)
+            pgcode = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
+            err_text = f"{orig} {exc}".lower()
+            is_key_dup = pgcode == "23505" or (
+                (
+                    "unique" in err_text
+                    or "duplicate" in err_text
+                    or "uq_" in err_text
+                    or "ix_feature_flags_key" in err_text
+                )
+                and ("feature_flags" in err_text or "key" in err_text)
+            )
+            if is_key_dup:
+                raise DuplicateError("key", data.key) from exc
+            raise
         result = await self.crud.get(db=self.db, key=data.key)
         if result is None:
             raise ModelNotFoundError("FeatureFlag", data.key)
@@ -334,7 +356,7 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         if ff_id and t_id:
             flag = await self.db.get(FeatureFlag, ff_id)
             if flag and flag.key:
-                await self._invalidate_cache(t_id, flag.key)
+                await _with_flag_lock(build_tenant_key("features", t_id), self._invalidate_cache(t_id, flag.key))
 
         return override
 
@@ -364,7 +386,7 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         if ff_id and t_id:
             flag = await self.db.get(FeatureFlag, ff_id)
             if flag and flag.key:
-                await self._invalidate_cache(t_id, flag.key)
+                await _with_flag_lock(build_tenant_key("features", t_id), self._invalidate_cache(t_id, flag.key))
 
         return override
 
@@ -382,7 +404,7 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         if ff_id and t_id:
             flag = await self.db.get(FeatureFlag, ff_id)
             if flag and flag.key:
-                await self._invalidate_cache(t_id, flag.key)
+                await _with_flag_lock(build_tenant_key("features", t_id), self._invalidate_cache(t_id, flag.key))
 
     # =========================================================================
     # Tenant Feature Flags (Relational Override Store — P3.2.3)
@@ -497,6 +519,9 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             except Exception as e:
                 logger.warning("Tenant feature flags cache get failed", cache_key=cache_key, error=str(e))
 
+            # P2 (R1-72): Snapshot invalidation epoch before DB read so a concurrent
+            # override mutation cannot be overwritten by a stale tenant map fill.
+            epoch_before = _flag_invalidation_epoch
             stmt = (
                 select(FeatureFlag.key, FeatureFlagOverride.custom_value)
                 .join(FeatureFlag, FeatureFlag.id == FeatureFlagOverride.feature_flag_id)
@@ -516,10 +541,11 @@ class FeatureFlagService(BaseService[FeatureFlag]):
                 if supplied:
                     flags[str(key)] = eff_val
 
-            try:
-                await cache_client.set(cache_key, json_dumps(flags, as_str=True), ttl=CACHE_TTL)
-            except Exception as e:
-                logger.warning("Tenant feature flags cache write failed", cache_key=cache_key, error=str(e))
+            if _flag_invalidation_epoch == epoch_before:
+                try:
+                    await cache_client.set(cache_key, json_dumps(flags, as_str=True), ttl=CACHE_TTL)
+                except Exception as e:
+                    logger.warning("Tenant feature flags cache write failed", cache_key=cache_key, error=str(e))
             return flags
 
         return await _with_flag_lock(cache_key, _load())

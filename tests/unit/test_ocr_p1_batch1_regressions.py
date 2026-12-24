@@ -55,7 +55,7 @@ class _StatefulFakeRedis:
 class TestP1SessionRefreshNoResurrection:
     def test_lua_script_guards_with_hexists_and_returns_missing(self) -> None:
         src = LuaScriptManager.BUILTIN_SCRIPTS["session_refresh_in_place"]
-        assert "HEXISTS" in src
+        assert "HGET" in src or "HEXISTS" in src
         assert '{"missing", "0"}' in src
         assert "HDEL" not in src
         assert "ZREM" not in src

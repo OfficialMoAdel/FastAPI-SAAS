@@ -74,15 +74,17 @@ def is_reserved_tenant(slug: str | None = None, tenant_id: Any = None) -> bool:
     return False
 
 
-def is_valid_slug(slug: str) -> bool:
-    """Return True when ``slug`` is a well-formed tenant slug."""
-    if not slug or len(slug) > MAX_SLUG_LENGTH:
+def is_valid_slug(slug: Any) -> bool:
+    """Return True when ``slug`` is a well-formed tenant slug (P2 R1-12)."""
+    if not isinstance(slug, str) or not slug or len(slug) > MAX_SLUG_LENGTH:
         return False
     return _SLUG_RE.match(slug) is not None
 
 
-def normalize_slug(slug: str) -> str:
-    """Normalize a raw header value for case-insensitive lookup."""
+def normalize_slug(slug: Any) -> str:
+    """Normalize a raw header value for case-insensitive lookup (P2 R1-12)."""
+    if not isinstance(slug, str):
+        return ""
     return slug.strip().lower()
 
 

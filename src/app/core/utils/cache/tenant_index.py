@@ -72,17 +72,59 @@ async def _drain_tenant_global_pipelined(client: object, tenant_id: int | str) -
     raw_shards = await redis_client.smembers(shards_index_key)
     tracked_shards = _decode_redis_members(raw_shards)
 
+    # P2 (R1-06): If the shard registry is empty (e.g. legacy prefix shards from
+    # an earlier release before tenant_shards:{tid} existed), fall back to a
+    # bounded SCAN of tenant_index:{tid}:* so orphaned shards are still pruned.
+    if not tracked_shards and hasattr(redis_client, "scan"):
+        cursor: int | str = 0
+        discovered: set[str] = set()
+        for _ in range(20):
+            cursor, batch = await redis_client.scan(
+                cursor=cursor,
+                match=f"tenant_index:{tenant_id}:*",
+                count=500,
+            )
+            discovered.update(_decode_redis_members(batch))
+            if cursor == 0 or cursor == "0":
+                break
+        tracked_shards = sorted(discovered)
+
+    tracked_shard_set = set(tracked_shards)
+    tenant_key_prefix = f"tenant:{tenant_id}:"
+    shard_key_prefix = f"tenant_index:{tenant_id}:"
+
     deleted_total = 0
     for start in range(0, len(members), _GLOBAL_DRAIN_CHUNK_SIZE):
         chunk = members[start : start + _GLOBAL_DRAIN_CHUNK_SIZE]
+        # P2 (R1-50): Partition chunk members by their owning shard instead of
+        # issuing O(|members| * |shards|) full-chunk SREMs against every shard.
+        shard_buckets: dict[str, list[str]] = {}
+        unmatched_members: list[str] = []
+        if tracked_shards:
+            for member in chunk:
+                matched_shard: str | None = None
+                if member.startswith(tenant_key_prefix):
+                    rest = member[len(tenant_key_prefix) :]
+                    prefix = rest.split(":", 1)[0]
+                    candidate = f"{shard_key_prefix}{prefix}"
+                    if candidate in tracked_shard_set:
+                        matched_shard = candidate
+                if matched_shard is not None:
+                    shard_buckets.setdefault(matched_shard, []).append(member)
+                else:
+                    unmatched_members.append(member)
+
         async with redis_client.pipeline(transaction=False) as pipe:
             if hasattr(pipe, "unlink"):
                 pipe.unlink(*chunk)
             else:
                 pipe.delete(*chunk)
             pipe.srem(global_index_key, *chunk)
-            for shard_key in tracked_shards:
-                pipe.srem(shard_key, *chunk)
+            for shard_key, shard_members in shard_buckets.items():
+                pipe.srem(shard_key, *shard_members)
+            if unmatched_members:
+                for shard_key in tracked_shards:
+                    pipe.srem(shard_key, *unmatched_members)
             results = await pipe.execute()
         if isinstance(results, list) and results and isinstance(results[0], int):
             deleted_total += results[0]
@@ -470,9 +512,17 @@ async def migrate_tenant_cache_index(tenant_id: int | str | None = None) -> dict
                         prefix = rest_parts[0]
 
                         shard_key = f"tenant_index:{tid}:{prefix}"
+                        shards_key = _tenant_shards_index_key(tid)
+                        # P2 (R1-07 + EX-5): Bound all migrated index sets with
+                        # index_ttl(_DEFAULT_DATA_TTL) so migration never leaves
+                        # non-expiring index/shard sets behind.
+                        migration_expiry = index_ttl(_DEFAULT_DATA_TTL)
                         pipe.sadd(index_key, key_str)
+                        pipe.expire(index_key, migration_expiry)
                         pipe.sadd(shard_key, key_str)
-                        pipe.sadd(_tenant_shards_index_key(tid), shard_key)
+                        pipe.expire(shard_key, migration_expiry)
+                        pipe.sadd(shards_key, shard_key)
+                        pipe.expire(shards_key, migration_expiry)
                         keys_indexed += 1
                 await pipe.execute()
         if cursor == 0:

@@ -249,7 +249,9 @@ class TestP2Batch4UsersUnscopedAndBatchIds:
         assert len(captured) == 2
         read_sql = str(captured[1].compile(compile_kwargs={"literal_binds": True}))
         assert "user.email = 'root@example.com' AND" in read_sql or "users.email = 'root@example.com' AND" in read_sql
-        assert "tenant_id IS NULL" in read_sql
+        assert "username = 'rootadmin'" in read_sql
+        # P1 (R1-74): User.tenant_id is NOT NULL, so unscoped read-back must never emit tenant_id IS NULL.
+        assert "tenant_id IS NULL" not in read_sql
 
     @pytest.mark.asyncio
     async def test_invalidate_user_cache_batch_includes_none_tenant_users_in_batch_ids(self) -> None:

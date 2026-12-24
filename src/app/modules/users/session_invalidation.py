@@ -10,6 +10,7 @@ The security invariant this captures:
     benign profile edits (name, avatar, transparent hash upgrade) MUST NOT.
 """
 
+import asyncio
 from collections.abc import Sequence
 from enum import StrEnum
 from typing import Any
@@ -511,22 +512,33 @@ async def invalidate_user_sessions(
         fresh_token_versions,
     )
 
-    # 5. P1-6 (22.3): Clear active device session records in SessionManager on
-    # security/lifecycle revocations (DEACTIVATION, DELETION, CREDENTIAL_CHANGE).
+    # P2 (R1-44): Drop process-local external multi-org member auth cache entries
+    # whenever a user's sessions or profile/credentials are invalidated.
+    if affected_ids:
+        from src.app.api.deps.auth import invalidate_multi_org_member_auth_cache
+
+        for uid in affected_ids:
+            if isinstance(uid, int):
+                invalidate_multi_org_member_auth_cache(user_id=uid)
+
+    # 5. P1-6 (22.3) + P2 (R1-31): Clear active device session records in SessionManager
+    # concurrently across affected_ids on security/lifecycle revocations.
     if reason in (
         InvalidationReason.DEACTIVATION,
         InvalidationReason.DELETION,
         InvalidationReason.CREDENTIAL_CHANGE,
     ) and affected_ids:
-        from redis.exceptions import RedisError
-
         from src.app.core.security.session_manager import session_manager
 
-        for uid in affected_ids:
-            try:
-                await session_manager.invalidate_all_sessions(uid)
-            except (RedisError, OSError, TimeoutError, RuntimeError) as exc:
-                logger.warning("session_manager_invalidate_all_failed", user_id=uid, error=str(exc))
+        results = await asyncio.gather(
+            *(session_manager.invalidate_all_sessions(uid) for uid in affected_ids),
+            return_exceptions=True,
+        )
+        for uid, res in zip(affected_ids, results, strict=True):
+            if isinstance(res, BaseException) and not isinstance(res, Exception):
+                raise res
+            if isinstance(res, Exception):
+                logger.warning("session_manager_invalidate_all_failed", user_id=uid, error=str(res))
 
     if fresh_token_versions is not None:
         return dict(fresh_token_versions)
