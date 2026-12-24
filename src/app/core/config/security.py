@@ -113,7 +113,10 @@ class SecuritySettings(BaseSettings):
             return value
         for cidr in value:
             try:
-                ipaddress.ip_network(cidr, strict=False)
+                # P1 (R0-15): Match ip_utils.py strict=True parsing so host-bits-set
+                # CIDRs (e.g. 10.0.0.1/8) fail fast at startup instead of silently
+                # collapsing TRUSTED_PROXY_NETWORKS to empty at import time.
+                ipaddress.ip_network(cidr, strict=True)
             except ValueError as exc:
                 raise ValueError(f"Invalid CIDR in TRUSTED_PROXY_NETWORKS: {cidr!r}") from exc
         return value

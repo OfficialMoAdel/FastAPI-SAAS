@@ -13,6 +13,7 @@ Usage:
 """
 
 
+import posixpath
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
 from typing import BinaryIO
@@ -62,10 +63,17 @@ class AzureBlobStorage(StorageProvider):
 
     @staticmethod
     def _validate_blob_path(path: str) -> str:
-        """Validate Azure blob path against traversal/absolute-path escapes (P1-7 10.3)."""
-        if not path or ".." in path.split("/") or path.startswith("/") or path.startswith("\\"):
+        """Validate and normalize Azure blob path against traversal/absolute-path escapes (P1-7 10.3 + P1 R1-03)."""
+        if not path or path.startswith("/") or path.startswith("\\") or "\\" in path or "//" in path:
             raise ValueError(f"Invalid blob path: {path!r}")
-        return path
+        if any(seg == ".." for seg in path.split("/")):
+            raise ValueError(f"Invalid blob path: {path!r}")
+        normalized = posixpath.normpath(path)
+        if normalized in (".", "..") or normalized.startswith("..") or "/../" in f"/{normalized}/":
+            raise ValueError(f"Invalid blob path: {path!r}")
+        if ".." in normalized.split("/"):
+            raise ValueError(f"Invalid blob path: {path!r}")
+        return normalized
 
     async def upload(
         self,
@@ -115,7 +123,10 @@ class AzureBlobStorage(StorageProvider):
                 content_settings=ContentSettings(content_type=mime_type),
             )
 
-            actual_size = uploaded_bytes if uploaded_bytes > 0 or size == 0 else size
+            # P1 (R1-39): Never substitute declared ``size`` when 0 bytes were
+            # actually streamed for a non-empty declaration; report ``None`` so
+            # StorageService refuses to record an unverified/empty upload.
+            actual_size = uploaded_bytes if (uploaded_bytes > 0 or size == 0) else None
             logger.info("Uploaded blob", path=safe_path, size=actual_size)
             return StorageResult(success=True, path=safe_path, size=actual_size)
 
@@ -174,7 +185,7 @@ class AzureBlobStorage(StorageProvider):
         sas_token = generate_blob_sas(
             account_name=self._account_name,
             container_name=self._container_name,
-            blob_name=path,
+            blob_name=safe_path,
             account_key=self._account_key,
             permission=BlobSasPermissions(read=True),
             expiry=datetime.now(UTC) + timedelta(seconds=expires_in),

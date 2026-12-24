@@ -171,9 +171,11 @@ def get_client_ip(request: Request) -> str:
             for raw_hop in reversed(forwarded_for.split(",")):
                 normalized_hop = _normalize_ip(raw_hop)
                 if normalized_hop is None:
-                    # P0-B (24.1): Never return "" or arbitrary spoofed non-IP text
-                    # into rate-limit / auto-ban / audit keys. Fail closed to peer.
-                    return client_ip
+                    # P0-B (24.1) + P1 (R0-21): Never return "" or spoofed non-IP text,
+                    # and never attribute malformed XFF traffic to the trusted proxy's
+                    # own IP (which would let attackers auto-ban the edge proxy or inherit
+                    # proxy whitelists). Collapse to the explicit "unknown" sentinel.
+                    return "unknown"
                 if not is_trusted_proxy(normalized_hop):
                     return normalized_hop
             # Every hop in the chain is a trusted proxy, so the chain carries

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -34,8 +34,12 @@ def _svc_attr(name: str, default: Any) -> Any:
     return getattr(mod, name, default) if mod is not None else default
 
 
-async def _notification_job_is_live(notification_id: UUID) -> bool:
+async def _notification_job_is_live(notification_id: UUID, *, retry_count: int = 0) -> bool:
     """Return whether the ARQ job for ``notification_id`` still exists in Redis.
+
+    Checks both the initial job id (``arq:job:{id}``) and, when ``retry_count > 0``,
+    the active recovery job id (``arq:job:{id}:recovery:{retry_count}``) so a queued
+    or retrying recovery job is never double-enqueued on the next sweep (P1 R0-19).
 
     Returns False on Redis outage so the recovery sweep degrades conservatively
     to age-based bounds rather than leaking stuck rows indefinitely.
@@ -48,7 +52,11 @@ async def _notification_job_is_live(notification_id: UUID) -> bool:
     if arq_pool is None:
         return False
     try:
-        return bool(await arq_pool.exists(job_key_prefix + str(notification_id)))
+        if await arq_pool.exists(job_key_prefix + str(notification_id)):
+            return True
+        if retry_count > 0:
+            return bool(await arq_pool.exists(job_key_prefix + f"{notification_id}:recovery:{retry_count}"))
+        return False
     except Exception as exc:
         log.warning(
             "notification_job_liveness_check_failed",
@@ -58,7 +66,11 @@ async def _notification_job_is_live(notification_id: UUID) -> bool:
         return False
 
 
-async def _notifications_jobs_live(notification_ids: Sequence[UUID]) -> dict[UUID, bool]:
+async def _notifications_jobs_live(
+    notification_ids: Sequence[UUID],
+    *,
+    retry_counts: Mapping[UUID, int] | None = None,
+) -> dict[UUID, bool]:
     """Batch-check ARQ job liveness for a page of notifications in one Redis pipeline."""
     if not notification_ids:
         return {}
@@ -73,21 +85,37 @@ async def _notifications_jobs_live(notification_ids: Sequence[UUID]) -> dict[UUI
     if arq_pool is None:
         return dict.fromkeys(notification_ids, False)
 
-    keys = [job_key_prefix + str(notification_id) for notification_id in notification_ids]
+    # P1 (R0-19): Probe both the initial job key and any active retry-scoped
+    # recovery job key in one pipeline round-trip.
+    probe_pairs: list[tuple[UUID, str]] = []
+    for notification_id in notification_ids:
+        probe_pairs.append((notification_id, job_key_prefix + str(notification_id)))
+        rc = retry_counts.get(notification_id, 0) if retry_counts else 0
+        if rc > 0:
+            probe_pairs.append((notification_id, job_key_prefix + f"{notification_id}:recovery:{rc}"))
+
     try:
         async with arq_pool.pipeline(transaction=False) as pipe:
-            for key in keys:
+            for _nid, key in probe_pairs:
                 pipe.exists(key)
             results = await pipe.execute()
-        if len(results) != len(keys):
-            raise ValueError(f"pipeline answered {len(results)} EXISTS for {len(keys)} keys")
-        return {
-            notification_id: bool(live)
-            for notification_id, live in zip(notification_ids, results, strict=True)
-        }
+        if len(results) != len(probe_pairs):
+            raise ValueError(f"pipeline answered {len(results)} EXISTS for {len(probe_pairs)} keys")
+        live_map: dict[UUID, bool] = dict.fromkeys(notification_ids, False)
+        for (notification_id, _key), live in zip(probe_pairs, results, strict=True):
+            if live:
+                live_map[notification_id] = True
+        return live_map
     except Exception as exc:  # noqa: BLE001 - an outage degrades to the per-key check, never aborts the sweep
-        log.warning("notification_job_liveness_batch_failed", keys=len(keys), error=str(exc))
-        return {notification_id: await single_check(notification_id) for notification_id in notification_ids}
+        log.warning("notification_job_liveness_batch_failed", keys=len(probe_pairs), error=str(exc))
+        out: dict[UUID, bool] = {}
+        for notification_id in notification_ids:
+            rc = retry_counts.get(notification_id, 0) if retry_counts else 0
+            if single_check is _notification_job_is_live and rc > 0:
+                out[notification_id] = await single_check(notification_id, retry_count=rc)
+            else:
+                out[notification_id] = await single_check(notification_id)
+        return out
 
 
 async def recover_stuck_notifications(ctx: dict[str, Any]) -> int:
@@ -129,7 +157,16 @@ async def recover_stuck_notifications(ctx: dict[str, Any]) -> int:
             notifications = result.scalars().all()
             from src.app.core.utils.queue import pool as arq_pool
 
-            jobs_live = await batch_liveness([notification.id for notification in notifications])
+            notif_ids = [notification.id for notification in notifications]
+            if batch_liveness is _notifications_jobs_live:
+                retry_counts = {
+                    notification.id: rc
+                    for notification in notifications
+                    if isinstance((rc := getattr(notification, "retry_count", None)), int) and rc > 0
+                }
+                jobs_live = await batch_liveness(notif_ids, retry_counts=retry_counts)
+            else:
+                jobs_live = await batch_liveness(notif_ids)
             for notification in notifications:
                 if jobs_live[notification.id]:
                     log.info(

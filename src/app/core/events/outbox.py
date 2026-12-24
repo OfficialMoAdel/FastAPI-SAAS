@@ -267,7 +267,9 @@ async def drain_outbox_batch(
             priority_enum = EventPriority.NORMAL
 
         envelope_payload = dict(row.payload or {})
-        envelope_payload.setdefault("_outbox_id", str(row.id))
+        # P1 (R0-18): Always stamp the authoritative outbox row id so a recycled
+        # payload carrying a prior `_outbox_id` cannot collide in Redis dedup.
+        envelope_payload["_outbox_id"] = str(row.id)
         if row.idempotency_key:
             envelope_payload.setdefault("_idempotency_key", row.idempotency_key)
         if row.tenant_id != SYSTEM_TENANT_UUID and not envelope_payload.get("tenant_id"):

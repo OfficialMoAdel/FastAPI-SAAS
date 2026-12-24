@@ -165,23 +165,29 @@ class StripeGateway:
                     return cached
                 # Cached miss (None) — skip the SELECT, fall to global key below.
             else:
-                # P0-C1 (23.1): Query via execute_scoped(ExplicitTenant) instead of
-                # crud_stripe_settings.get(..., _allow_unscoped=True). On tenant-less
-                # webhook paths, inject_tenant_filter popped tenant_id and emitted an
-                # unfiltered SELECT * FROM stripe_settings LIMIT 1 across all tenants.
-                scope_tenant_id: Any = tenant_id
-                if isinstance(tenant_id, str):
+                # P0-C1 (23.1) + P1 (R0-09): Query via execute_scoped(ExplicitTenant)
+                # only when tenant_id is a valid UUID. Non-UUID strings or ints can
+                # never match the UUID(as_uuid=True) column and would raise a
+                # SQLAlchemy bind ValueError (500) instead of failing closed to the
+                # global/platform Stripe key.
+                scope_tenant_id: UUID | None = None
+                if isinstance(tenant_id, UUID):
+                    scope_tenant_id = tenant_id
+                elif isinstance(tenant_id, str):
                     try:
                         scope_tenant_id = UUID(tenant_id)
                     except ValueError:
-                        scope_tenant_id = tenant_id
-                res = await execute_scoped(
-                    select(StripeSettings).limit(1),
-                    db=self.db,
-                    model=StripeSettings,
-                    scope=ExplicitTenant(tenant_id=scope_tenant_id, reason="stripe:resolve_api_key"),
-                )
-                row = res.scalar_one_or_none()
+                        scope_tenant_id = None
+                if scope_tenant_id is not None:
+                    res = await execute_scoped(
+                        select(StripeSettings).limit(1),
+                        db=self.db,
+                        model=StripeSettings,
+                        scope=ExplicitTenant(tenant_id=scope_tenant_id, reason="stripe:resolve_api_key"),
+                    )
+                    row = res.scalar_one_or_none()
+                else:
+                    row = None
                 if isinstance(row, dict):
                     record = row
                 elif row is not None:

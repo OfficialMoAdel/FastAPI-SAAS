@@ -235,6 +235,11 @@ class SessionManager:
                     ],
                 ),
             )
+            status_raw = result[0] if result and len(result) > 0 else ""
+            status = status_raw.decode("utf-8", errors="ignore") if isinstance(status_raw, bytes) else str(status_raw)
+            if status == "missing":
+                logger.warning("Session missing during refresh", user_id=user_id, session_id=session_id)
+                return {"registered": False, "reason": "session_missing"}
             active_count = int(result[1]) if result and len(result) > 1 else 0
         except (RedisError, OSError, TimeoutError, ValueError, TypeError, RuntimeError) as e:
             logger.error("Session refresh failed", user_id=user_id, session_id=session_id, error=str(e))

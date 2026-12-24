@@ -14,7 +14,7 @@ from typing import Any
 from uuid import UUID
 
 from redis.exceptions import RedisError
-from sqlalchemy import case, delete, func, select, update
+from sqlalchemy import String, and_, case, cast, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.db.rls import bypass_rls
@@ -71,18 +71,34 @@ def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt is not None else None
 
 
-def _redact_audit_details(value: Any, *, known_pii: frozenset[str]) -> tuple[Any, bool]:
-    """Recursively redact PII keys and known user identifiers inside ``AuditLog.details`` (P0-C2 12.2)."""
+def _redact_audit_details(
+    value: Any,
+    *,
+    known_pii: frozenset[str],
+    redact_all_pii_keys: bool = True,
+) -> tuple[Any, bool]:
+    """Recursively redact PII keys and known user identifiers inside ``AuditLog.details`` (P0-C2 12.2 + P1 R0-17).
+
+    When ``redact_all_pii_keys`` is True (rows authored by the erased user),
+    every key in ``_PII_AUDIT_DETAIL_KEYS`` is redacted unconditionally.
+    When False (rows authored by another actor where the erased user is the
+    target/subject), only leaves matching ``known_pii`` are redacted so the
+    acting admin's unrelated metadata is preserved.
+    """
     if isinstance(value, dict):
         changed = False
         out: dict[str, Any] = {}
         for k, v in value.items():
-            if isinstance(k, str) and k.lower() in _PII_AUDIT_DETAIL_KEYS:
+            if redact_all_pii_keys and isinstance(k, str) and k.lower() in _PII_AUDIT_DETAIL_KEYS:
                 if v is not None and v != _REDACTED:
                     changed = True
                 out[k] = _REDACTED if v is not None else None
                 continue
-            new_v, child_changed = _redact_audit_details(v, known_pii=known_pii)
+            new_v, child_changed = _redact_audit_details(
+                v,
+                known_pii=known_pii,
+                redact_all_pii_keys=redact_all_pii_keys,
+            )
             if child_changed:
                 changed = True
             out[k] = new_v
@@ -91,7 +107,11 @@ def _redact_audit_details(value: Any, *, known_pii: frozenset[str]) -> tuple[Any
         changed = False
         out_list: list[Any] = []
         for item in value:
-            new_item, child_changed = _redact_audit_details(item, known_pii=known_pii)
+            new_item, child_changed = _redact_audit_details(
+                item,
+                known_pii=known_pii,
+                redact_all_pii_keys=redact_all_pii_keys,
+            )
             if child_changed:
                 changed = True
             out_list.append(new_item)
@@ -682,6 +702,15 @@ class GDPRService:
             await self.db.execute(delete(TenantMembership).where(TenantMembership.user_id == user_id))
             api_key_res = await self.db.execute(delete(APIKey).where(APIKey.user_id == user_id))
 
+        # P1 (R1-68): Explicitly delete AIChatMessage rows before AIChatSession
+        # so Art. 17 erasure works even when FK cascades are disabled (e.g. SQLite).
+        user_session_ids = select(AIChatSession.id).where(AIChatSession.user_id == user_id)
+        await execute_scoped(
+            delete(AIChatMessage).where(AIChatMessage.session_id.in_(user_session_ids)),
+            db=self.db,
+            model=AIChatMessage,
+            scope=scope,
+        )
         await execute_scoped(
             delete(AIChatSession).where(AIChatSession.user_id == user_id),
             db=self.db,
@@ -727,12 +756,21 @@ class GDPRService:
         )
         notifications_scrubbed = int(getattr(notif_res, "rowcount", 0) or 0)
 
-        # 4. Scrub IP, user-agent, AND PII inside JSONB details from audit_logs (P0-C2 12.2).
+        # 4. Scrub IP, user-agent, AND PII inside JSONB details from audit_logs (P0-C2 12.2 + P1 R0-17).
+        # Include both rows authored by the erased user AND rows recorded under another
+        # actor where the erased user is the target (entity_id or email/username in details).
         known_pii = frozenset(v.lower() for v in (old_email, old_username) if v)
+        audit_predicates: list[Any] = [
+            AuditLog.user_id == user_id,
+            and_(AuditLog.entity_type == "user", AuditLog.entity_id == str(user_id)),
+        ]
+        if old_email:
+            escaped_email = old_email.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            audit_predicates.append(cast(AuditLog.details, String).ilike(f"%{escaped_email}%", escape="\\"))
         audit_rows = list(
             (
                 await execute_scoped(
-                    select(AuditLog).where(AuditLog.user_id == user_id),
+                    select(AuditLog).where(or_(*audit_predicates)),
                     db=self.db,
                     model=AuditLog,
                     scope=scope,
@@ -741,14 +779,25 @@ class GDPRService:
             .scalars()
             .all()
         )
+        audit_logs_anonymized = 0
         for audit_row in audit_rows:
-            audit_row.ip_address = None
-            audit_row.user_agent = None
+            is_author = audit_row.user_id == user_id
+            row_changed = False
+            if is_author:
+                audit_row.ip_address = None
+                audit_row.user_agent = None
+                row_changed = True
             if audit_row.details is not None:
-                redacted_details, changed = _redact_audit_details(audit_row.details, known_pii=known_pii)
+                redacted_details, changed = _redact_audit_details(
+                    audit_row.details,
+                    known_pii=known_pii,
+                    redact_all_pii_keys=is_author,
+                )
                 if changed:
                     audit_row.details = redacted_details
-        audit_logs_anonymized = len(audit_rows)
+                    row_changed = True
+            if row_changed:
+                audit_logs_anonymized += 1
 
         # 5. Count retained financial ledgers (BillingRecord & UserSubscription stay untouched).
         billing_retained = int(

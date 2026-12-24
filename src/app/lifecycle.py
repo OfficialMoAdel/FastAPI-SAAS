@@ -124,12 +124,20 @@ async def _start_permission_catalog_reconcile() -> None:
     lock_token: str | None = None
     try:
         if cache.client:
+            from redis.exceptions import RedisError
+
             candidate_token = secrets.token_hex(16)
-            acquired = await cache.client.set(lock_key, candidate_token, nx=True, ex=120)
-            if not acquired:
-                logger.debug("permission_catalog_reconcile_skipped_lock_held")
-                return
-            lock_token = candidate_token
+            try:
+                acquired = await cache.client.set(lock_key, candidate_token, nx=True, ex=120)
+            except (RedisError, OSError, TimeoutError, RuntimeError) as lock_err:
+                # P1 (R1-53): A configured-but-unreachable Redis must not abort
+                # permission catalog reconciliation; proceed directly without lock.
+                logger.warning("permission_catalog_reconcile_lock_unavailable", error=str(lock_err))
+            else:
+                if not acquired:
+                    logger.debug("permission_catalog_reconcile_skipped_lock_held")
+                    return
+                lock_token = candidate_token
 
         async with local_session() as db:
             report = await reconcile_permission_catalog(db)

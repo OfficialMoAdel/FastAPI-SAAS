@@ -22,14 +22,15 @@ channel lives here: ``_L1_INVALIDATION_CHANNEL``.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Hashable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
 from cachetools import TTLCache
 
-from src.app.core.cache.l1 import L1Cache, RawKeyCodec
+from src.app.core.cache.l1 import L1Cache
 from src.app.core.logger import get_logger
 from src.app.core.redis_provider import get_redis
 from src.app.core.tenancy.context import TenantContext
@@ -85,6 +86,24 @@ _TENANT_LOCKS: dict[str, dict] = {}
 _L1_INVALIDATION_CHANNEL = "tenant:l1_invalidate"
 
 
+@dataclass(frozen=True)
+class _TenantSlugKeyCodec:
+    """Normalizing L1 KeyCodec for tenant slugs (P1 R1-37).
+
+    Ensures local drops, published Pub/Sub payloads, and remote subscriber drops
+    always normalize slugs identically (``strip().lower()``) so peer workers
+    never keep stale entries when callers pass un-normalized slugs.
+    """
+
+    empty_is_broadcast: bool = False
+
+    def encode(self, key: Hashable) -> str:
+        return str(key).strip().lower()
+
+    def parse(self, payload: str) -> Hashable:
+        return payload.strip().lower()
+
+
 # The seam owns the grammar (a "*" payload means "drop everything") and the
 # drop-then-publish ordering. Both layers are passed together so the parsed memo
 # can never outlive the dict entry it was built from — that invariant used to
@@ -92,7 +111,7 @@ _L1_INVALIDATION_CHANNEL = "tenant:l1_invalidate"
 _tenant_l1_seam = L1Cache(
     name="tenant_l1",
     channel=_L1_INVALIDATION_CHANNEL,
-    codec=RawKeyCodec(),
+    codec=_TenantSlugKeyCodec(),
     caches=[_L1_TENANT_CACHE, _L1_TENANT_NEGATIVE, _L1_TENANT_PARSED],
     logger_name="tenant_l1",
 )
@@ -144,8 +163,9 @@ async def publish_tenant_l1_invalidation(slug: str | None) -> None:
     redis_client = get_redis()
     if redis_client is None:
         return
+    payload = "*" if (slug is None or slug == "*") else slug.strip().lower()
     try:
-        await redis_client.publish(_L1_INVALIDATION_CHANNEL, slug or "*")
+        await redis_client.publish(_L1_INVALIDATION_CHANNEL, payload)
     except Exception as e:  # noqa: BLE001 - invalidation must never break requests
         logger.warning("tenant_l1_invalidation_publish_failed", error=str(e))
         from src.app.core.observability.metrics import record_tenant_l1_publish_failed

@@ -27,6 +27,7 @@ from src.app.modules.auth.schemas import (
 from src.app.modules.auth.services.passkey import passkey_service
 from src.app.modules.auth.services.step_up import (
     STEP_UP_TOKEN_TTL_SECONDS,
+    consume_step_up_nonce,
     extract_session_jti,
     issue_step_up_for_user,
     issue_step_up_token,
@@ -129,11 +130,12 @@ async def register_complete(
 ):
     """Complete passkey registration (verify attestation)."""
     if request.step_up_token:
-        verify_step_up_token(
+        step_up_payload = verify_step_up_token(
             request.step_up_token,
             user_id=ctx.user_id,
             session_jti=extract_session_jti(fastapi_request),
         )
+        await consume_step_up_nonce(step_up_payload, redis_client=redis)
     else:
         await verify_step_up_password(db=ctx.db, user_id=ctx.user_id, password=request.password)
     credential = await passkey_service.verify_registration(
@@ -182,11 +184,12 @@ async def delete_credential(
     """
     token = x_step_up_token or (step_up.step_up_token if step_up is not None else None)
     if token:
-        verify_step_up_token(
+        step_up_payload = verify_step_up_token(
             token,
             user_id=ctx.user_id,
             session_jti=extract_session_jti(fastapi_request),
         )
+        await consume_step_up_nonce(step_up_payload)
     elif step_up is not None and step_up.password:
         await verify_step_up_password(db=ctx.db, user_id=ctx.user_id, password=step_up.password)
     else:

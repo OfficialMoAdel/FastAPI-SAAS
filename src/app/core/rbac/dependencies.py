@@ -542,14 +542,26 @@ async def invalidate_user_permissions_cache(user_id: int, tenant_id: int | UUID)
     bitmask_cache_key = _get_bitmask_cache_key(user_id, tenant_id)
 
     try:
-        # P1-2 (17.2): Bump Redis generation counter BEFORE deleting the bitmask
-        # so any concurrent DB recomputation sees gen_after != gen_before and
-        # skips write-back. Delete stays last before L1 publish (P3-4 invariant).
+        # P1-2 (17.2) + P1 (R1-63): Bump Redis generation counter BEFORE deleting
+        # the bitmask so concurrent DB recomputations see gen_after != gen_before
+        # and skip write-back. Isolate the counter bump in its own try/except so
+        # a WRONGTYPE/transient error on gen_key can never skip the L2 DELETE or
+        # the subsequent L1 publish (P3-4 invariant).
         gen_key = _get_bitmask_gen_key(user_id, tenant_id)
         if hasattr(redis_client, "incr"):
-            await redis_client.incr(gen_key)
-            if hasattr(redis_client, "expire"):
-                await redis_client.expire(gen_key, PERMISSIONS_CACHE_TTL * 2)
+            from redis.exceptions import RedisError
+
+            try:
+                await redis_client.incr(gen_key)
+                if hasattr(redis_client, "expire"):
+                    await redis_client.expire(gen_key, PERMISSIONS_CACHE_TTL * 2)
+            except (RedisError, OSError, TimeoutError, RuntimeError, ValueError, TypeError) as gen_err:
+                logger.warning(
+                    "Failed to bump bitmask generation counter",
+                    user_id=user_id,
+                    tenant_id=tenant_id,
+                    error=str(gen_err),
+                )
         # Delete cache
         await redis_client.delete(bitmask_cache_key)
     except Exception as e:

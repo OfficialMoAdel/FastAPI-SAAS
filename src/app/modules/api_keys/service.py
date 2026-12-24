@@ -265,41 +265,60 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
             raise DuplicateError("name", api_key_data.name) from None
         await self.db.refresh(key_record)
 
-        # P0-B (15.2): Eagerly warm the newly created key into Redis so its very
-        # first request resolves `ctx.api_key_identity` at the admission edge
-        # (avoiding a cold-cache miss that would treat request #1 as anonymous).
+        # P0-B (15.2) + P1 (R0-23): Eagerly warm the newly created key into Redis so its
+        # very first request resolves `ctx.api_key_identity` at the admission edge.
+        # Best-effort only: the key is already committed and `full_key` is only returned
+        # once, so a warm-up failure must NEVER turn creation into a 500 and lose the secret.
         if cache_client.client is not None:
-            tier_id: int | None = None
-            tier_name: str | None = None
-            from src.app.modules.tiers.models import Tier
-            from src.app.modules.users.models import User
+            from redis.exceptions import RedisError
+            from sqlalchemy.exc import SQLAlchemyError
 
-            tier_result = await self.db.execute(
-                select(User.tier_id, Tier.name)
-                .outerjoin(Tier, User.tier_id == Tier.id)
-                .where(User.id == owner_user_id)
-            )
-            tier_row = tier_result.first()
-            if tier_row is not None:
-                raw_tid, raw_tname = tier_row[0], tier_row[1]
-                tier_id = raw_tid if isinstance(raw_tid, int) else None
-                tier_name = raw_tname if isinstance(raw_tname, str) else None
+            try:
+                tier_id: int | None = None
+                tier_name: str | None = None
+                from src.app.modules.tiers.models import Tier
+                from src.app.modules.users.models import User
 
-            warm_payload = json_dumps(
-                {
-                    "user_id": owner_user_id,
-                    "tenant_id": str(tenant_id),
-                    "scopes": list(api_key_data.scopes or []),
-                    "key_id": key_record.id,
-                    "expires_at": key_record.expires_at.isoformat() if key_record.expires_at else None,
-                    "valid_from": key_record.valid_from.isoformat() if key_record.valid_from else None,
-                    "is_active": True,
-                    "tier_id": tier_id,
-                    "tier_name": tier_name,
-                },
-                as_str=True,
-            )
-            await cache_client.set(api_key_cache_key(hashed_key), str(warm_payload), ttl=API_KEY_CACHE_TTL)
+                tier_result = await self.db.execute(
+                    select(User.tier_id, Tier.name)
+                    .outerjoin(Tier, User.tier_id == Tier.id)
+                    .where(User.id == owner_user_id)
+                )
+                tier_row = tier_result.first()
+                if tier_row is not None:
+                    raw_tid, raw_tname = tier_row[0], tier_row[1]
+                    tier_id = raw_tid if isinstance(raw_tid, int) else None
+                    tier_name = raw_tname if isinstance(raw_tname, str) else None
+
+                warm_payload = json_dumps(
+                    {
+                        "user_id": owner_user_id,
+                        "tenant_id": str(tenant_id),
+                        "scopes": list(api_key_data.scopes or []),
+                        "key_id": key_record.id,
+                        "expires_at": key_record.expires_at.isoformat() if key_record.expires_at else None,
+                        "valid_from": key_record.valid_from.isoformat() if key_record.valid_from else None,
+                        "is_active": True,
+                        "tier_id": tier_id,
+                        "tier_name": tier_name,
+                    },
+                    as_str=True,
+                )
+                await cache_client.set(api_key_cache_key(hashed_key), str(warm_payload), ttl=API_KEY_CACHE_TTL)
+            except (
+                SQLAlchemyError,
+                RedisError,
+                OSError,
+                TimeoutError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+            ) as warm_err:
+                logger.warning(
+                    "api_key_cache_warmup_failed",
+                    key_id=key_record.id,
+                    error=str(warm_err),
+                )
 
         # Audit log the creation. The OWNER is the subject, because the row
         # belongs to them; `issued_for_user_id` is recorded alongside so an audit

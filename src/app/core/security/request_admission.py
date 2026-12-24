@@ -171,9 +171,14 @@ class RequestAdmissionService:
         if norm_path in _REFRESH_BUDGET_PATHS:
             return await self._evaluate_refresh_budget(client_ip)
 
-        # P1-2 (16.2): Reject dual credentials (Bearer + X-API-Key) with 400 at
-        # the admission edge so metering and resolve_principal can never diverge.
+        # P1-2 (16.2) + P1 (R1-55): Reject dual credentials (Bearer + X-API-Key)
+        # with 400 at the admission edge, while keeping the auto-ban verdict
+        # authoritative so a banned IP still receives 403 reject_banned.
         if "x-api-key" in request.headers and request.headers.get("Authorization", "").lower().startswith("bearer "):
+            if settings.security.AUTO_BAN_ENABLED:
+                ban_info = await get_ban_info(client_ip)
+                if ban_info.is_banned:
+                    return AdmissionOutcome("reject_banned", client_ip, ban_info=ban_info)
             logger.warning("ambiguous_dual_credentials_rejected", client_ip=client_ip, path=norm_path)
             return AdmissionOutcome("reject_invalid", client_ip)
 

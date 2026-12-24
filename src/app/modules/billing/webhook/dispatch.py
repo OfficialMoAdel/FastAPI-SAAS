@@ -23,6 +23,7 @@ EVENT_HANDLERS: dict[str, str] = {
     "invoice.payment_succeeded": "handle_invoice_payment_succeeded",
     "invoice.payment_failed": "handle_invoice_payment_failed",
     "charge.refunded": "handle_charge_refunded",
+    "refund.updated": "handle_refund_updated",
 }
 
 

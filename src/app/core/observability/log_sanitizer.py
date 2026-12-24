@@ -238,8 +238,14 @@ class LogSanitizer:
             return tuple(cls._redact_sensitive_value(item, _depth + 1, _max_depth) for item in value)
         if isinstance(value, set | frozenset):
             return type(value)(cls._redact_sensitive_value(item, _depth + 1, _max_depth) for item in value)
+        # P1 (R1-58): Only preserve specific pattern masks for str/bytes leaves.
+        # Non-primitive objects (dataclasses, Pydantic models, custom classes)
+        # stringify to a different type so `cleaned != value` is always True and
+        # would leak raw fields/reprs instead of redacting to `[REDACTED]`.
         cleaned = cls.sanitize_value(value, _depth, _max_depth)
-        return cleaned if cleaned != value else "[REDACTED]"
+        if isinstance(value, str | bytes) and cleaned != value:
+            return cleaned
+        return "[REDACTED]"
 
     @classmethod
     def sanitize_dict(cls, data: dict[str, Any], _depth: int = 0, _max_depth: int = 10) -> dict[str, Any]:
@@ -269,7 +275,10 @@ class LogSanitizer:
                     sanitized[key] = cls._redact_sensitive_value(value, _depth + 1, _max_depth)
                 else:
                     cleaned = cls.sanitize_value(value, _depth, _max_depth)
-                    sanitized[key] = cleaned if cleaned != value else "[REDACTED]"
+                    if isinstance(value, str | bytes) and cleaned != value:
+                        sanitized[key] = cleaned
+                    else:
+                        sanitized[key] = "[REDACTED]"
                 continue
             sanitized[key] = cls.sanitize_value(value, _depth, _max_depth)
 

@@ -78,8 +78,11 @@ class RequestBodyLimitMiddleware:
 
         if content_lengths:
             raw_cl = content_lengths[0].strip()
-            # RFC 9110 §8.6: Content-Length = 1*DIGIT (non-negative ASCII integer only)
-            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+            # RFC 9110 §8.6 + P1 (R1-54): Content-Length = 1*DIGIT (non-negative
+            # ASCII integer). Bound digit count and guard int() against Python 3.11+
+            # sys.get_int_max_str_digits() (4300) ValueError so malformed headers
+            # return 400 instead of 500.
+            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit() or len(raw_cl) > 20:
                 logger.warning(
                     "invalid_content_length_header",
                     path=scope.get("path", ""),
@@ -87,7 +90,16 @@ class RequestBodyLimitMiddleware:
                 )
                 await self._send_400(scope, receive, send, b"Bad Request - Invalid Content-Length header")
                 return
-            length = int(raw_cl)
+            try:
+                length = int(raw_cl)
+            except ValueError:
+                logger.warning(
+                    "invalid_content_length_header",
+                    path=scope.get("path", ""),
+                    client=scope.get("client", ["unknown"])[0] if scope.get("client") else "unknown",
+                )
+                await self._send_400(scope, receive, send, b"Bad Request - Invalid Content-Length header")
+                return
             if length > self.max_body_size:
                 logger.warning(
                     "request_body_too_large",

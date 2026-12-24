@@ -89,6 +89,11 @@ class TestUploadSizeFallback:
 
         storage, blob_client = mocked_storage
 
+        async def _consume_stream(stream, **_kwargs) -> None:
+            async for _chunk in stream:
+                pass
+
+        blob_client.upload_blob = AsyncMock(side_effect=_consume_stream)
         result = await storage.upload(io.BytesIO(b"0123456789"), "path/blob.txt", "text/plain")
 
         assert result.success is True

@@ -253,4 +253,82 @@ async def handle_charge_refunded(event: StripeEvent) -> None:
     _pkg.logger.info("Created refunded billing record(s) for charge", val=charge["id"])
 
 
-__all__ = ["handle_charge_refunded"]
+async def handle_refund_updated(event: StripeEvent) -> None:
+    """Handle ``refund.updated`` events for async/off-card refund rails (P1 R1-46).
+
+    ``charge.refunded`` filters out ``pending`` refunds so unsettled refunds are
+    never booked as financial credits. When an async refund later transitions to
+    ``succeeded``, Stripe delivers ``refund.updated``; this handler idempotently
+    records the refund row keyed on ``stripe_refund_id``.
+    """
+    refund = event["data"]["object"]
+    refund_id = refund.get("id")
+    status = refund.get("status")
+    if status != "succeeded":
+        _pkg.logger.info(
+            "Skipping non-succeeded refund.updated event",
+            val=refund_id,
+            status=status,
+        )
+        return
+
+    stripe_payment_intent_id = refund.get("payment_intent")
+    charge_id = refund.get("charge")
+    if not stripe_payment_intent_id:
+        _pkg.logger.warning(
+            "refund.updated missing payment_intent, cannot attribute billing record",
+            val=refund_id,
+            charge=charge_id,
+        )
+        return
+
+    subscription_ref, _tenant_hint = await find_refund_owner_by_billing_record(
+        None,
+        stripe_payment_intent_id,
+    )
+    if subscription_ref is None:
+        _pkg.logger.warning(
+            "Could not resolve billing owner for refund.updated",
+            val=refund_id,
+            payment_intent=stripe_payment_intent_id,
+        )
+        return
+
+    tenant_id = subscription_ref.tenant_id
+    user_id = subscription_ref.user_id
+    subscription_id = subscription_ref.subscription_id
+
+    async with _pkg.job_tenant_context(tenant_id) as db:
+        if refund_id and await _pkg.crud_billing_records.exists(db=db, stripe_refund_id=refund_id):
+            _pkg.logger.info("Refund already recorded, skipping duplicate refund.updated", val=refund_id)
+            return
+
+        amount = int(refund.get("amount", 0) or 0)
+        if amount <= 0:
+            _pkg.logger.info("refund.updated has non-positive amount, skipping", val=refund_id, amount=amount)
+            return
+
+        billing_record = BillingRecordCreateInternal(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            user_subscription_id=subscription_id,
+            stripe_payment_intent_id=stripe_payment_intent_id,
+            stripe_invoice_id=None,
+            stripe_refund_id=refund_id,
+            amount_cents=-amount,
+            currency=str(refund.get("currency") or "usd"),
+            status="refunded",
+            description=f"Refund {refund_id} processed for charge {charge_id or stripe_payment_intent_id}",
+        )
+        try:
+            await _pkg.crud_billing_records.create(db=db, object=billing_record)
+        except IntegrityError:
+            await db.rollback()
+            _pkg.logger.info("Refund row already exists (race), skipping duplicate refund.updated", val=refund_id)
+            return
+        await db.commit()
+
+    _pkg.logger.info("Created refunded billing record from refund.updated", val=refund_id)
+
+
+__all__ = ["handle_charge_refunded", "handle_refund_updated"]

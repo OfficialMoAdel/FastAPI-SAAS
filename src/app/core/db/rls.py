@@ -589,7 +589,12 @@ async def bypass_rls(
             else:
                 session_info.pop("rls_bypass_depth", None)
                 session_info.pop("rls_bypass", None)
-                session_info.pop("rls_user_id", None)
+                # P1 (R0-02): Restore outer rls_user_id (e.g. from enclosing rls_context)
+                # when returning to depth 0 instead of unconditionally discarding it.
+                if prev_user_id is not None:
+                    session_info["rls_user_id"] = prev_user_id
+                else:
+                    session_info.pop("rls_user_id", None)
         elif session_info is None:
             if hasattr(session, "info"):
                 session.info.pop("rls_bypass", None)

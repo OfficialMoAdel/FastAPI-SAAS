@@ -397,6 +397,16 @@ class StepUpIssueRequest(BaseModel):
     def normalize_backup_code(cls, v: str | None) -> str | None:
         return _normalize_backup_code(v)
 
+    @model_validator(mode="after")
+    def _validate_at_most_one_factor(self) -> StepUpIssueRequest:
+        # P1 (R1-59): Allow 0 factors (passwordless recent_auth) or exactly 1
+        # explicit factor; reject ambiguous multi-factor combinations with 422
+        # instead of crashing inside MFAVerifyRequest (500) or ignoring fields.
+        provided = sum(1 for val in (self.password, self.totp_token, self.backup_code) if val is not None)
+        if provided > 1:
+            raise ValueError("Provide at most one step-up factor (password, totp_token, or backup_code)")
+        return self
+
 
 class StepUpTokenResponse(BaseModel):
     """Short-lived, single-purpose step-up token bound to ``user_id`` + ``jti``."""

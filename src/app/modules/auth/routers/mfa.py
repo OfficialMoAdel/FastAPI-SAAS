@@ -30,7 +30,12 @@ from src.app.modules.auth.schemas import (
     StepUpRequest,
 )
 from src.app.modules.auth.services.mfa import MFAService, get_mfa_service
-from src.app.modules.auth.services.step_up import verify_step_up_password
+from src.app.modules.auth.services.step_up import (
+    consume_step_up_nonce,
+    extract_session_jti,
+    verify_step_up_password,
+    verify_step_up_token,
+)
 from src.app.schemas.responses import MFADisableResponse, MFAEnableResponse
 from src.app.shared.exceptions import (  # noqa: F401 — re-exported for test patch targets
     RateLimitExceededError,
@@ -80,9 +85,18 @@ async def setup_mfa(
     # The step-up seam charges the MFA_MUTATE budget before bcrypt, so setup is
     # throttled without a second charge here (a router charge would count one
     # request twice).
-    # Run-3: enrolling a second factor requires step-up re-authentication, not
-    # merely a valid session. Matches disable_mfa's existing bar.
-    await verify_step_up_password(db=ctx.db, user_id=ctx.user_id, password=step_up.password)
+    # Run-3 + P1 (R1-75 / R1-32): enrolling a second factor requires step-up
+    # re-authentication via either a verified single-use step_up_token or the
+    # current password, matching the shared StepUpRequest contract.
+    if step_up.step_up_token:
+        step_up_payload = verify_step_up_token(
+            step_up.step_up_token,
+            user_id=ctx.user_id,
+            session_jti=extract_session_jti(fastapi_request),
+        )
+        await consume_step_up_nonce(step_up_payload)
+    else:
+        await verify_step_up_password(db=ctx.db, user_id=ctx.user_id, password=step_up.password)
     result = await service.generate_totp_secret(
         user_id=ctx.user_id,
         db=ctx.db,

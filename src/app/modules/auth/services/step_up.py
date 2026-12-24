@@ -117,6 +117,10 @@ def verify_step_up_token(
         raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_invalid")
 
     body, sig = parts
+    # P1 (R1-42): Reject non-ASCII attacker-controlled segments cleanly with 401
+    # instead of raising UnicodeEncodeError / hmac.compare_digest TypeError (500).
+    if not body or not sig or not body.isascii() or not sig.isascii():
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_invalid")
     expected_sig = _b64url_encode(hmac.new(_step_up_signing_key(), body.encode("ascii"), hashlib.sha256).digest())
     if not hmac.compare_digest(sig, expected_sig):
         raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_bad_sig")
@@ -143,6 +147,51 @@ def verify_step_up_token(
         raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_jti_mismatch")
 
     return payload
+
+
+async def consume_step_up_nonce(
+    payload: dict[str, Any],
+    *,
+    redis_client: Any | None = None,
+) -> None:
+    """Mark a verified step-up token's ``nonce`` as consumed in Redis (P1 R1-32).
+
+    Enforces single-use semantics on terminal factor-mutation endpoints
+    (``DELETE /auth/passkey/credentials/{id}``, ``POST /auth/passkey/register/verify``,
+    ``POST /mfa/setup``) so a token captured from a proxy access log cannot be
+    replayed across operations during its 180s TTL. Deliberately NOT called on
+    ``POST /auth/passkey/register`` so the two-step ``/register -> /register/verify``
+    flow keeps working with a single token.
+    """
+    nonce = payload.get("nonce")
+    if not isinstance(nonce, str) or not nonce:
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_malformed")
+
+    client = redis_client
+    if client is None:
+        from src.app.core.redis_provider import get_redis
+
+        client = get_redis()
+    if client is None:
+        logger.debug("step_up_nonce_consumption_skipped_no_redis")
+        return
+
+    exp = payload.get("exp")
+    remaining_ttl = (
+        max(1, min(STEP_UP_TOKEN_TTL_SECONDS, int(float(exp) - time.time()) + 1))
+        if isinstance(exp, int | float)
+        else STEP_UP_TOKEN_TTL_SECONDS
+    )
+    key = f"step_up:used:{nonce}"
+    from redis.exceptions import RedisError
+
+    try:
+        claimed = await client.set(key, "1", nx=True, ex=remaining_ttl)
+    except (RedisError, OSError, TimeoutError, RuntimeError) as exc:
+        logger.warning("step_up_nonce_consume_redis_error", error=str(exc))
+        return
+    if not claimed:
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_replayed")
 
 
 async def _user_has_totp_mfa(db: Any, user_id: int) -> bool:
@@ -347,6 +396,7 @@ async def revoke_user_passkeys(db: Any, user_id: int, tenant_id: Any | None = No
 __all__ = [
     "STEP_UP_FRESH_AUTH_WINDOW_SECONDS",
     "STEP_UP_TOKEN_TTL_SECONDS",
+    "consume_step_up_nonce",
     "extract_session_jti",
     "issue_step_up_for_user",
     "issue_step_up_token",

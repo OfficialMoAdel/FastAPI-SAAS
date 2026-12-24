@@ -370,9 +370,9 @@ class TestP0B241ClientIpHardening:
             "   ",
         ],
     )
-    def test_malformed_or_empty_xff_fails_closed_to_peer(self, malformed_xff: str) -> None:
+    def test_malformed_or_empty_xff_fails_closed_to_unknown(self, malformed_xff: str) -> None:
         req = _make_request(peer="127.0.0.1", headers={"X-Forwarded-For": malformed_xff})
-        assert get_client_ip(req) == "127.0.0.1"
+        assert get_client_ip(req) == "unknown"
 
     def test_ipv6_and_ipv4_mapped_addresses_are_canonicalized(self) -> None:
         expanded_v6 = "2001:0db8:0000:0000:0000:0000:0000:0001"

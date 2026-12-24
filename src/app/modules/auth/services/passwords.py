@@ -317,16 +317,32 @@ class PasswordLifecycleService:
             raise ValidationError(str(e))
 
         # Mark token as used AFTER successful validation, and revoke all open sibling
-        # reset tokens for this user within the same transaction (P1-3 14.3).
+        # reset tokens for this user within the same transaction (P1-3 14.3 + P1 R1-26).
+        # Lock sibling rows in deterministic PK order before updating so two
+        # concurrent resets with distinct valid tokens cannot deadlock in Postgres.
         reset_token.used = True
-        await db.execute(
-            update(PasswordResetToken)
-            .where(
-                PasswordResetToken.user_id == reset_token.user_id,
-                PasswordResetToken.used.is_(False),
+        sibling_ids = list(
+            (
+                await db.execute(
+                    select(PasswordResetToken.id)
+                    .where(
+                        PasswordResetToken.user_id == reset_token.user_id,
+                        PasswordResetToken.used.is_(False),
+                        PasswordResetToken.id != reset_token.id,
+                    )
+                    .order_by(PasswordResetToken.id.asc())
+                    .with_for_update()
+                )
             )
-            .values(used=True)
+            .scalars()
+            .all()
         )
+        if sibling_ids:
+            await db.execute(
+                update(PasswordResetToken)
+                .where(PasswordResetToken.id.in_(sibling_ids))
+                .values(used=True)
+            )
         await db.flush()  # Ensure tokens are marked as used before proceeding
 
         # Update password

@@ -54,6 +54,7 @@ from .handlers import (  # noqa: E402,F401
     handle_checkout_session_completed,
     handle_invoice_payment_failed,
     handle_invoice_payment_succeeded,
+    handle_refund_updated,
     handle_subscription_deleted,
     handle_subscription_updated,
 )

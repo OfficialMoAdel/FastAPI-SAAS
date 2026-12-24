@@ -122,6 +122,22 @@ async def _check_db_fallback(
                 task = asyncio.create_task(_check_db())
                 in_flight[cache_key] = task
 
+                def _cleanup_in_flight(done_task: asyncio.Task[bool], _key: str = cache_key) -> None:
+                    # P1 (R0-25): Remove from singleflight map only when the shared
+                    # task actually completes, and retrieve any unhandled exception
+                    # so a detached shielded task never leaks "Task exception was never retrieved".
+                    if in_flight.get(_key) is done_task:
+                        del in_flight[_key]
+                    if not done_task.cancelled():
+                        task_exc = done_task.exception()
+                        if task_exc is not None:
+                            log.error(
+                                "DB fallback background task failed during token verification.",
+                                error=str(task_exc),
+                            )
+
+                task.add_done_callback(_cleanup_in_flight)
+
         try:
             is_blacklisted = bool(await asyncio.shield(task))
             if is_blacklisted:
@@ -129,7 +145,7 @@ async def _check_db_fallback(
             return is_blacklisted
         finally:
             async with lock:
-                if in_flight.get(cache_key) is task:
+                if task.done() and in_flight.get(cache_key) is task:
                     del in_flight[cache_key]
     except Exception as e:
         log.error("DB fallback failed during token verification. Failing closed.", error=str(e))

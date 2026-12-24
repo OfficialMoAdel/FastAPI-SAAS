@@ -155,7 +155,15 @@ async def register_login_session(
         # unconfigured or the Lua registration errored. Both must honor the
         # configured fail mode, otherwise fail_closed silently fails open.
         if not result.get("registered", True):
-            logger.warning("session_registration_failed", reason=result.get("reason"))
+            reason = result.get("reason")
+            # P1 (R1-43/R1-49): A revoked/evicted session missing from Redis on
+            # refresh is an authentication rejection (401), never a 503 outage.
+            if reason == "session_missing":
+                from src.app.shared.exceptions import UnauthorizedError
+
+                logger.warning("session_refresh_missing_rejected", user_id=user_id, session_id=resolved_session_id)
+                raise UnauthorizedError("Session has been revoked.")
+            logger.warning("session_registration_failed", reason=reason)
             _enforce_session_registration_fail_mode()
     except redis.exceptions.RedisError as e:
         logger.warning("session_registration_failed", error=str(e))
