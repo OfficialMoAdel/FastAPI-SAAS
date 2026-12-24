@@ -57,7 +57,7 @@ async def _close_provider_safely(provider: StorageProvider) -> None:
     """Close an evicted StorageProvider without raising into the event loop."""
     try:
         await provider.close()
-    except Exception as exc:
+    except (OSError, RuntimeError, TimeoutError) as exc:
         logger.warning("Failed to close evicted storage provider", error=str(exc))
 
 

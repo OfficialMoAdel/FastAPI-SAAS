@@ -211,8 +211,9 @@ async def test_under_the_byte_cap_but_over_the_entry_cap_is_422() -> None:
 
     assert out.status == 422
     assert out.inner_bytes_read > 0  # the body WAS parsed — that is where it failed
-    loc = out.json["detail"][0]["loc"]
-    assert loc == ["body", "credential"]
+    assert out.json["error"]["code"] == "VALIDATION_ERROR"
+    fields = out.json["error"]["details"]["fields"]
+    assert any(entry.get("location") == "body.credential" for entry in fields)
 
 
 async def test_under_the_byte_cap_but_deeply_nested_is_400() -> None:

@@ -313,7 +313,9 @@ class TestP2MediumPriorityRegressions:
             ai.AI_ACTIVE_PROVIDER = "ollama"
             ai.OLLAMA_BASE_URL = "http://127.0.0.1:9999"
 
-            with patch("httpx.get", side_effect=Exception("Connection refused")):
+            import httpx
+
+            with patch("httpx.get", side_effect=httpx.ConnectError("Connection refused")):
                 results = EnvironmentValidator._check_ai_providers()
                 assert len(results) >= 1
                 assert any("OLLAMA_BASE_URL" in r.key for r in results)

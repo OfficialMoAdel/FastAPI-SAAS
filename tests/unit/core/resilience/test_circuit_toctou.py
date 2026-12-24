@@ -283,7 +283,7 @@ async def test_monitoring_metrics_recorded():
             await breaker.record_failure(ValueError("Test error"))
 
             # Verify transition to OPEN was recorded
-            mock_record.assert_called_with("open")
+            mock_record.assert_called_with("open", breaker=breaker.name)
 
             # Wait for recovery
             await asyncio.sleep(0.15)

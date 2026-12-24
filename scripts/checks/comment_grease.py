@@ -151,7 +151,7 @@ ALLOWLIST: dict[tuple[str, int], str] = {
     # Names a test because the seam's whole purpose is that HTTP tests
     # observe the same metrics production does; "metrics are observed" is
     # the real claim, and the test is the instrument, not the subject.
-    (_SG, 419): "documents the real requirement (metrics observable via UserService)",
+    (_SG, 502): "documents the real requirement (metrics observable via UserService)",
     # A retired key kept so a historical search still lands here. It makes a
     # claim about the CODE's history, which is why it is allow-listed rather
     # than rewritten - but it is the weakest form of the habit, so it is

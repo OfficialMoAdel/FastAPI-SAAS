@@ -167,28 +167,34 @@ def parse_migration_indexes(path: Path) -> list[IndexDef]:
     than no check, because its output looks authoritative.
     """
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    # Only inspect upgrade() so downgrade() rollback recreations do not shadow upgrade().
+    upgrade_nodes = [
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "upgrade"
+    ]
+    roots: list[ast.AST] = upgrade_nodes if upgrade_nodes else [tree]
     found: list[IndexDef] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        if not (isinstance(func, ast.Attribute) and func.attr == "create_index"):
-            continue
-        args = _string_args(node)
-        if len(args) < 2:
-            continue
-        cols: tuple[str, ...] = ()
-        if len(node.args) >= 3 and isinstance(node.args[2], ast.List):
-            cols = tuple(
-                elt.value
-                for elt in node.args[2].elts
-                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-            )
-        where_node = _keyword(node, "postgresql_where")
-        where = _predicate_literal(where_node) if where_node is not None else ""
-        unique_kw = _keyword(node, "unique")
-        unique = isinstance(unique_kw, ast.Constant) and unique_kw.value is True
-        found.append(IndexDef(args[0], cols, where, unique, f"MIGRATION {path.name}"))
+    for root in roots:
+        for node in ast.walk(root):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not (isinstance(func, ast.Attribute) and func.attr == "create_index"):
+                continue
+            args = _string_args(node)
+            if len(args) < 2:
+                continue
+            cols: tuple[str, ...] = ()
+            if len(node.args) >= 3 and isinstance(node.args[2], ast.List):
+                cols = tuple(
+                    elt.value
+                    for elt in node.args[2].elts
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                )
+            where_node = _keyword(node, "postgresql_where")
+            where = _predicate_literal(where_node) if where_node is not None else ""
+            unique_kw = _keyword(node, "unique")
+            unique = isinstance(unique_kw, ast.Constant) and unique_kw.value is True
+            found.append(IndexDef(args[0], cols, where, unique, f"MIGRATION {path.name}"))
     return found
 
 
@@ -225,7 +231,8 @@ def build_report(verbose: bool) -> Report:
     migration: dict[str, IndexDef] = {}
     for mig in sorted(MIGRATIONS_DIR.glob("*.py")):
         for idx in parse_migration_indexes(mig):
-            migration.setdefault(idx.name, idx)
+            # Later migrations supersede earlier definitions of the same index name.
+            migration[idx.name] = idx
 
     report = Report()
     for name, mig_def in migration.items():

@@ -244,6 +244,7 @@ class TestRefreshInvalidatesBySid:
             ) as mock_sm,
         ):
             mock_bus.publish = AsyncMock()
+            mock_sm.is_session_valid = AsyncMock(return_value=True)
             mock_sm.invalidate_session = AsyncMock(return_value=True)
             mock_ud.return_value.auth_info = AsyncMock(return_value=_dumpable(db_user))
 

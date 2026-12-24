@@ -24,7 +24,7 @@ def _safe_pool_int(pool: Any, attr: str, default: int = 0) -> int:
     if callable(val):
         try:
             val = val()
-        except Exception:
+        except (AttributeError, TypeError, ValueError, RuntimeError):
             return default
     return int(val) if isinstance(val, int) else default
 

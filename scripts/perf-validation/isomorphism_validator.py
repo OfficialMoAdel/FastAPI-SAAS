@@ -376,6 +376,7 @@ C1_URL_PATH_LOGGING = frozenset(
     {
         ("src/app/core/errors.py", "_register_framework_handlers.http_exception_handler"),
         ("src/app/core/errors.py", "_register_framework_handlers.validation_exception_handler"),
+        ("src/app/core/errors.py", "_register_framework_handlers._build_validation_error_response"),
         ("src/app/core/errors.py", "_register_framework_handlers.db_timeout_exception_handler"),
         ("src/app/core/errors.py", "_make_app_exception_handler._handler"),
         ("src/app/core/errors.py", "_register_global_handler.global_exception_handler"),
@@ -395,6 +396,8 @@ C1_SCOPE_PATH_READERS = frozenset(
         # is about: a path the tenant middleware treats as exempt while
         # the rest of the app does not would run under NO_TENANT.
         ("src/app/middleware/tenant.py", "__call__"),
+        # P2-B (30.4): selects scoped non-prod CSP for /docs and /redoc.
+        ("src/app/middleware/security_headers.py", "__call__"),
     }
 )
 
@@ -873,6 +876,7 @@ C3_DB_CALLERS: frozenset[tuple[str, str]] = frozenset(
 # test_c3_session_opener_enumeration_complete until it is classified.
 C3_SESSION_OPENERS: frozenset[tuple[str, str]] = frozenset(
     {
+        ("src/app/admin/initialize.py", "_dispatch_admin_invalidations"),
         ("src/app/admin/initialize.py", "_get_db_session"),
         ("src/app/api/deps/auth.py", "_resolve_optional_bearer_flow"),
         ("src/app/api/deps/auth.py", "_resolve_strict_bearer_flow"),

@@ -283,7 +283,7 @@ class TestFailureTransitions:
         with patch(_METRIC) as metric:
             await breaker.record_failure(RuntimeError("probe failed"), token)
 
-        metric.assert_called_once_with("open")
+        metric.assert_called_once_with("open", breaker="reopen-metric")
 
     async def test_a_failed_probe_starts_a_fresh_recovery_window(self) -> None:
         breaker = await _half_open("reopen-window")

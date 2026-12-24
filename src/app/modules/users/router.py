@@ -168,8 +168,8 @@ async def _verify_gdpr_step_up(
 
     # 3. TOTP step-up (when user has MFA enabled and supplied a TOTP code)
     if body is not None and body.totp_code:
-        from src.app.modules.auth import get_mfa_service
         from src.app.modules.auth.schemas import MFAVerifyRequest
+        from src.app.modules.auth.services.mfa import get_mfa_service
         from src.app.shared.exceptions import AppException
 
         mfa_svc = get_mfa_service()

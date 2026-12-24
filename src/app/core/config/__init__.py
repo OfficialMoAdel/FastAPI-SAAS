@@ -30,10 +30,14 @@ from dotenv import load_dotenv
 # set). Keys in the dotenv file are equally explicit operator choices.
 _RAW_ENV_KEYS: frozenset[str] = frozenset(os.environ.keys())
 
-# P1-D (40.4): Resolve explicit .env paths relative to repo root instead of
-# depending on process CWD.
+# P1-D (40.4): Resolve explicit .env paths relative to CWD first; fall back to
+# repo-root src/.env and .env only when CWD is inside the repository so isolated
+# external directories (e.g. fail-closed boot tests) do not inherit repo .env.
 _REPO_ROOT = Path(__file__).resolve().parents[4]
-_ENV_CANDIDATES = (_REPO_ROOT / "src" / ".env", _REPO_ROOT / ".env")
+_CWD = Path.cwd().resolve()
+_ENV_CANDIDATES: list[Path] = [_CWD / ".env"]
+if _CWD == _REPO_ROOT or _REPO_ROOT in _CWD.parents:
+    _ENV_CANDIDATES.extend((_REPO_ROOT / "src" / ".env", _REPO_ROOT / ".env"))
 _load_dotenv_result = False
 for _env_path in _ENV_CANDIDATES:
     if _env_path.is_file():

@@ -54,7 +54,7 @@ class OpenAIProvider(AIProvider):
 
     def _get_client(self) -> AsyncClient:
         """Get or create HTTP client with bounded connection pool (P1-C 29.3)."""
-        if self._client is None or self._client.is_closed:
+        if self._client is None or getattr(self._client, "is_closed", False):
             self._client = AsyncClient(
                 base_url=self.base_url,
                 headers={"Authorization": f"Bearer {self.api_key}"},

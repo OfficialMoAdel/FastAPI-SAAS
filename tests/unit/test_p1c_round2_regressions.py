@@ -207,9 +207,10 @@ def test_30_3_decode_keyset_cursor_handles_non_ascii_digits_and_rejects_empty_or
     with pytest.raises(ValueError, match="Malformed keyset cursor"):
         decode_keyset_cursor(_b64("2026-01-01T00:00:00+00:00|"))
 
-    # Naive timestamp must raise ValueError
-    with pytest.raises(ValueError, match="Malformed keyset cursor"):
-        decode_keyset_cursor(_b64("2026-01-01T00:00:00|42"))
+    # Naive timestamp is normalized to UTC so asyncpg TIMESTAMPTZ bindings succeed
+    naive_dt, naive_id = decode_keyset_cursor(_b64("2026-01-01T00:00:00|42"))
+    assert naive_dt.tzinfo is not None
+    assert naive_id == 42
 
 
 # ---------------------------------------------------------------------------

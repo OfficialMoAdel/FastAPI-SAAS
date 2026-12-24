@@ -105,10 +105,18 @@ class TestReconcilePermissionCatalog:
 
     @pytest.mark.asyncio
     async def test_inserts_only_missing_slugs(self) -> None:
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def _nested():
+            yield
+
         present = {p.value for p in Permission if p is not Permission.DASHBOARD_READ}
         db = AsyncMock()
         db.execute = AsyncMock(return_value=_present_result(present))
         db.add = MagicMock()
+        db.begin_nested = MagicMock(side_effect=_nested)
+        db.flush = AsyncMock()
         db.commit = AsyncMock()
 
         report = await catalog_mod.reconcile_permission_catalog(db)
@@ -161,21 +169,27 @@ class TestReconcilePermissionCatalog:
 
     @pytest.mark.asyncio
     async def test_conflict_is_downgraded_not_raised(self) -> None:
-        """A concurrent writer must not crash startup."""
+        """A concurrent writer must not crash startup (P1-A 26.3: per-slug savepoint)."""
+        from contextlib import asynccontextmanager
+
         from sqlalchemy.exc import IntegrityError
+
+        @asynccontextmanager
+        async def _nested():
+            yield
 
         db = AsyncMock()
         db.execute = AsyncMock(return_value=_present_result([]))
         db.add = MagicMock()
-        db.commit = AsyncMock(
-            side_effect=IntegrityError("INSERT", {}, Exception("unique slug"))
-        )
+        db.begin_nested = MagicMock(side_effect=_nested)
+        db.flush = AsyncMock(side_effect=IntegrityError("INSERT", {}, Exception("unique slug")))
+        db.commit = AsyncMock()
         db.rollback = AsyncMock()
 
         report = await catalog_mod.reconcile_permission_catalog(db)
 
-        assert report.created != ()
-        db.rollback.assert_awaited_once()
+        assert report.created == ()
+        db.commit.assert_not_awaited()
 
 
 class TestGrantPathAfterReconcile:

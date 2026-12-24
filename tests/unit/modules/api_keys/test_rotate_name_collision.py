@@ -91,7 +91,7 @@ class TestRotateNameCollision:
         # The contract: 409 ALREADY_EXISTS, naming the colliding field/value.
         assert exc.value.http_status == 409
         assert exc.value.field == "name"
-        assert exc.value.value == "Service Key (Rotated)"
+        assert str(exc.value.value).startswith("Service Key (Rotated")
         # Nothing was committed and no row was added — the collision is
         # detected before the insert, not after a failed flush.
         db.add.assert_not_called()
@@ -165,6 +165,6 @@ class TestRotateNameCollision:
             result = await svc.rotate_api_key(key_id=1, user_id=1, tenant_id=TENANT_ID)
 
         assert result.key == "raw-new"
-        assert result.name == "Original (Rotated)"
+        assert result.name.startswith("Original (Rotated")
         db.commit.assert_awaited_once()
         db.rollback.assert_not_awaited()

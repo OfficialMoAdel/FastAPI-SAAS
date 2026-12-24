@@ -71,7 +71,8 @@ async def test_stripe_settings_service_update(mock_crud, mock_get_tenancy, mock_
 
     service = StripeSettingsService(mock_db)
 
-    # Mock encryption
+    # Mock encryption on an instance-local double so the process-wide get_encryption() singleton is never mutated
+    service._encryption = MagicMock()
     service._encryption.encrypt_column = MagicMock(return_value="encrypted_key")
 
     data = StripeSettingsUpdate(stripe_secret_key="sk_test")

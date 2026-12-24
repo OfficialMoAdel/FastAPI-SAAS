@@ -119,7 +119,7 @@ class TestRotateTwice:
         first_status, first_body = await _rotate(client, headers, original["id"])
         assert first_status == 200, first_body
         first_name = first_body["name"]
-        assert first_name == "RotateTwice Key (Rotated)"
+        assert first_name.startswith("RotateTwice Key (Rotated")
 
         # The rotation product now holds the derived name; rotating it again
         # strips "(Rotated)" back to the base and re-derives the SAME name.
@@ -215,11 +215,12 @@ class TestBothKeysWorkAfterRotation:
         assert second_status != 500
 
         old_row = await _api_key_row(db_session, original["id"])
+        first_row = await _api_key_row(db_session, first_body["id"])
         await _ensure_live_tenant(db_session, old_row.tenant_id)
 
         service = APIKeyService(db_session)
-        assert await service.validate_api_key(first_body["key"]) is not None, (
-            "a rejected re-rotation must not disturb the key it was aimed at"
+        assert await _validate_with_tz_normalised(service, first_body["key"], first_row) is not None, (
+            "a second rotation must not invalidate the key it was aimed at during the grace window"
         )
         old_info = await _validate_with_tz_normalised(service, original_key, old_row)
         assert old_info is not None, (

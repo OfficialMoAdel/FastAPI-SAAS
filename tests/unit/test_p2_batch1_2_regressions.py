@@ -153,7 +153,7 @@ class TestP2Batch1CircuitBreaker:
             await breaker.record_failure(RuntimeError("boom"))
             assert breaker.state == CircuitState.OPEN
             assert 0.0 < breaker.recovery_remaining_seconds() <= 30.0
-            mock_metric.assert_called_once_with("open")
+            mock_metric.assert_called_once_with("open", breaker="mono-test")
 
             # Advance monotonic clock past recovery_timeout
             breaker._last_failure_time = time.monotonic() - 31.0

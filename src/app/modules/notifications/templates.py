@@ -132,7 +132,7 @@ def validate_override_content(template_name: str, content: str) -> None:
         sample_ctx = {var: f"https://example.invalid/{var}" for var in undeclared}
         try:
             compiled.render(**sample_ctx)
-        except Exception as exc:
+        except (TemplateError, TypeError, ValueError, KeyError, AttributeError) as exc:
             log.warning("template_override_render_error", template_name=template_name, error=str(exc))
             raise ValidationError(
                 f"Template override for '{template_name}' failed sandbox render check: {exc}"

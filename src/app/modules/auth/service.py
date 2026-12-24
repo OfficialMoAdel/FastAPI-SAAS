@@ -797,26 +797,26 @@ class AuthService:
         username = user_data.username_or_email if user_data else "unknown"
         user_id_val = db_user["id"] if db_user else None
         tenant_id_val = db_user.get("tenant_id") if db_user else None
-        # P0-C (42.1): Stage auth.logout webhook event via transactional outbox.
+        # P0-C (42.1): Publish auth.logout webhook event via event bus without
+        # calling db.commit() on the session blacklist_tokens() already committed.
         if tenant_id_val is not None:
             try:
-                from src.app.core.events import EventPriority, enqueue_outbox_event
+                from redis.exceptions import RedisError
 
-                await enqueue_outbox_event(
-                    db,
-                    event_name="auth.logout",
-                    payload={
+                from src.app.core.events import EventPriority, event_bus
+
+                await event_bus.publish(
+                    "auth.logout",
+                    {
                         "user_id": user_id_val,
                         "username": username,
                         "tenant_id": str(tenant_id_val),
                         "session_revoked": session_revoked,
                     },
-                    tenant_id=tenant_id_val,
                     priority=EventPriority.NORMAL,
                 )
-                await db.commit()
-            except Exception as outbox_err:
-                logger.warning("auth_logout_outbox_failed", user_id=user_id_val, error=str(outbox_err))
+            except (RedisError, OSError, RuntimeError, TimeoutError) as event_err:
+                logger.warning("auth_logout_event_publish_failed", user_id=user_id_val, error=str(event_err))
         await audit(
             action="auth.logout",
             entity_type="user",

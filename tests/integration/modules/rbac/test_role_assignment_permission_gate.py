@@ -163,13 +163,9 @@ class TestSystemRoleGuard:
 
     @pytest.mark.asyncio
     async def test_remove_system_role_still_revokes(self) -> None:
-        """Revocation must keep working for system roles — removal is not blocked.
-
-        Behavioral, not a docstring probe: seeds a membership on a system role
-        and asserts the row is actually deleted. An is_system guard added to
-        remove_role_from_user would raise here instead.
-        """
+        """P0-B (26.2): System roles (e.g. Owner) cannot be removed from users."""
         from src.app.modules.rbac.service import RoleService
+        from src.app.shared.exceptions import ForbiddenError
 
         service = RoleService.__new__(RoleService)
         service.tenant_id = 1
@@ -181,9 +177,6 @@ class TestSystemRoleGuard:
         system_role = MagicMock()
         system_role.is_system = True
 
-        # Patching get_role keeps a mutant's await well-formed, so a guard
-        # added to this method fails as ForbiddenError (the real reason)
-        # rather than a mock TypeError.
         with (
             patch("src.app.modules.users.UserDirectory") as directory_cls,
             patch.object(RoleService, "get_role", new_callable=AsyncMock, return_value=system_role),
@@ -195,11 +188,10 @@ class TestSystemRoleGuard:
             patch("src.app.modules.users.session_invalidation.invalidate_user_sessions", new_callable=AsyncMock),
         ):
             directory_cls.return_value.member = AsyncMock(return_value=user_record)
-            await service.remove_role_from_user(user_id=2, role_id=1)
+            with pytest.raises(ForbiddenError, match="System roles cannot be removed"):
+                await service.remove_role_from_user(user_id=2, role_id=1)
 
-        # The membership was deleted, not short-circuited by a guard.
-        remove_mock.assert_awaited_once()
-        assert remove_mock.await_args[0][2:] == (2, 1)
+        remove_mock.assert_not_awaited()
 
 
 class TestPermissionSlugs:

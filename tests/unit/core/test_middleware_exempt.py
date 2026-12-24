@@ -20,7 +20,8 @@ class TestIsPathExempt:
 
     def test_prefix_subpath_hit(self):
         assert is_path_exempt("/health/live/extra") is True
-        assert is_path_exempt("/api/v1/billing/webhook/more") is True
+        # P1-D (40.4): webhook endpoints are exact-match only, never prefix-exempt.
+        assert is_path_exempt("/api/v1/billing/webhook/more") is False
 
     def test_miss(self):
         assert is_path_exempt("/api/v1/users") is False

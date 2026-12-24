@@ -67,7 +67,7 @@ async def main() -> int:
         if started_worker:
             try:
                 await worker_shutdown(cast(Any, ctx))
-            except Exception as shutdown_err:
+            except (OSError, RuntimeError, TimeoutError) as shutdown_err:
                 logger.warning("Worker container shutdown failed", error=str(shutdown_err))
         await redis.close()
 

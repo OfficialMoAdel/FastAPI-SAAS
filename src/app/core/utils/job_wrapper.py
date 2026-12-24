@@ -4,6 +4,7 @@ from collections.abc import Callable
 from typing import Any, TypeVar, cast
 
 from arq.worker import Retry
+from redis.exceptions import RedisError
 
 from src.app.core.job_monitoring import get_job_monitor
 from src.app.core.logger import get_logger
@@ -52,7 +53,7 @@ def monitor_job(function_name: str | None = None) -> Callable[[F], F]:
 
             try:
                 await monitor.record_job_start(job_id, name)
-            except Exception as mon_err:
+            except (RedisError, OSError, RuntimeError, TimeoutError) as mon_err:
                 logger.warning("job_monitor_record_start_failed", job_id=job_id, function=name, error=str(mon_err))
 
             start_time = time.perf_counter()
@@ -65,7 +66,7 @@ def monitor_job(function_name: str | None = None) -> Callable[[F], F]:
                 stage_dlq = _is_final_attempt(ctx)
                 try:
                     await monitor.record_job_failure(job_id, name, str(e), stage_dlq=stage_dlq)
-                except Exception as mon_err:
+                except (RedisError, OSError, RuntimeError, TimeoutError) as mon_err:
                     logger.warning(
                         "job_monitor_record_failure_failed", job_id=job_id, function=name, error=str(mon_err)
                     )
@@ -74,7 +75,7 @@ def monitor_job(function_name: str | None = None) -> Callable[[F], F]:
             duration = time.perf_counter() - start_time
             try:
                 await monitor.record_job_success(job_id, name, duration)
-            except Exception as mon_err:
+            except (RedisError, OSError, RuntimeError, TimeoutError) as mon_err:
                 logger.warning("job_monitor_record_success_failed", job_id=job_id, function=name, error=str(mon_err))
             return result
 

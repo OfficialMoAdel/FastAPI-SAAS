@@ -63,7 +63,7 @@ class TestPreferencesService:
     async def test_get_preferences_returns_user_preferences(self, service, mock_db, mock_prefs_record):
         """Test get_preferences returns existing user preferences."""
         with patch("src.app.modules.user_preferences.service.crud_user_preferences") as mock_crud:
-            mock_crud.get_or_create = AsyncMock(return_value=mock_prefs_record)
+            mock_crud.get_by_user = AsyncMock(return_value=mock_prefs_record)
 
             result = await service.get_preferences(db=mock_db, user_id=1)
 
@@ -71,7 +71,7 @@ class TestPreferencesService:
             assert result["push_notifications"] is False
             assert result["timezone"] == "America/New_York"
             assert "updated_at" in result
-            mock_crud.get_or_create.assert_called_once_with(db=mock_db, user_id=1)
+            mock_crud.get_by_user.assert_called_once_with(db=mock_db, user_id=1)
 
     @pytest.mark.asyncio
     async def test_get_preferences_fills_missing_with_defaults(self, service, mock_db):
@@ -87,7 +87,7 @@ class TestPreferencesService:
         partial_record.updated_at = datetime.now(UTC)
 
         with patch("src.app.modules.user_preferences.service.crud_user_preferences") as mock_crud:
-            mock_crud.get_or_create = AsyncMock(return_value=partial_record)
+            mock_crud.get_by_user = AsyncMock(return_value=partial_record)
 
             result = await service.get_preferences(db=mock_db, user_id=1)
 
@@ -111,7 +111,7 @@ class TestPreferencesService:
         empty_record.updated_at = datetime.now(UTC)
 
         with patch("src.app.modules.user_preferences.service.crud_user_preferences") as mock_crud:
-            mock_crud.get_or_create = AsyncMock(return_value=empty_record)
+            mock_crud.get_by_user = AsyncMock(return_value=empty_record)
 
             result = await service.get_preferences(db=mock_db, user_id=1)
 
@@ -187,7 +187,7 @@ class TestPreferencesService:
         # updates = UserPreferencesUpdate()  # No fields set
 
         with patch("src.app.modules.user_preferences.service.crud_user_preferences") as mock_crud:
-            mock_crud.get_or_create = AsyncMock(return_value=mock_prefs_record)
+            mock_crud.get_by_user = AsyncMock(return_value=mock_prefs_record)
 
             result = await service.get_preferences(db=mock_db, user_id=1)
 

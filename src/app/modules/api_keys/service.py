@@ -341,7 +341,7 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
                 },
                 priority=EventPriority.NORMAL,
             )
-        except Exception as event_err:
+        except (OSError, RuntimeError, TimeoutError) as event_err:
             logger.warning("api_key_created_event_publish_failed", key_id=key_record.id, error=str(event_err))
 
         return APIKeyResponse(
@@ -697,7 +697,7 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
                     object={"hashed_key": current_digest},
                     commit=True,
                 )
-            except Exception as exc:
+            except (IntegrityError, OSError, RuntimeError, TimeoutError) as exc:
                 logger.warning("legacy_api_key_digest_upgrade_failed", key_id=result["key_id"], error=str(exc))
                 write_cache_key = legacy_cache_key
 

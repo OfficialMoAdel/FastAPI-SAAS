@@ -1229,7 +1229,7 @@ class TestThePremiseTheRuntimeGateRestsOn:
         expectations would be wrong and the gate would refuse the shipped image -
         so the premise is asserted rather than assumed."""
         cmd_line = next(
-            (line for line in DOCKERFILE.read_text(encoding="utf-8").splitlines() if line.strip().startswith("CMD")),
+            (line for line in DOCKERFILE.read_text(encoding="utf-8").splitlines() if line.startswith("CMD ")),
             None,
         )
         assert cmd_line is not None, "the Dockerfile declares no CMD, so there is no shipped runtime to check"

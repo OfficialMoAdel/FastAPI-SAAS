@@ -177,9 +177,19 @@ class TestGitHubProvider:
             "avatar_url": "https://avatars.githubusercontent.com/u/12345?v=4",
         }
 
-        # Email endpoint fails (no scope)
-        with patch.object(
-            provider, "_http_get", new_callable=AsyncMock, side_effect=[mock_user_data, Exception("Not Found")]
+        # Email endpoint returns 403 (missing user:email scope)
+        import httpx
+
+        req = httpx.Request("GET", "https://api.github.com/user/emails")
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=httpx.Response(403, request=req))
+        with (
+            patch.object(provider, "_http_get", new_callable=AsyncMock, return_value=mock_user_data),
+            patch(
+                "src.app.modules.auth.http_client.get_sso_http_client",
+                new_callable=AsyncMock,
+                return_value=mock_client,
+            ),
         ):
             user_info = await provider.get_user_info("test-access-token")
 
@@ -207,7 +217,19 @@ class TestGitHubProvider:
             "avatar_url": "https://avatars.githubusercontent.com/u/12345?v=4",
         }
 
-        with patch.object(provider, "_http_get", new_callable=AsyncMock, return_value=mock_user_data):
+        import httpx
+
+        req = httpx.Request("GET", "https://api.github.com/user/emails")
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=httpx.Response(403, request=req))
+        with (
+            patch.object(provider, "_http_get", new_callable=AsyncMock, return_value=mock_user_data),
+            patch(
+                "src.app.modules.auth.http_client.get_sso_http_client",
+                new_callable=AsyncMock,
+                return_value=mock_client,
+            ),
+        ):
             user_info = await provider.get_user_info("test-access-token")
 
         assert user_info.name == "testuser"

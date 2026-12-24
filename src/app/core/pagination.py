@@ -16,7 +16,7 @@ import base64
 import binascii
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import Query
@@ -146,7 +146,9 @@ def decode_keyset_cursor(cursor: str) -> tuple[datetime, int | str]:
             raise ValueError("Missing delimiter or empty id in keyset cursor")
         created_at = datetime.fromisoformat(created_at_str)
         if created_at.tzinfo is None:
-            raise ValueError("Keyset cursor timestamp must be timezone-aware")
+            # Normalize naive timestamps (e.g. SQLite-backed rows) to UTC so
+            # asyncpg TIMESTAMPTZ bindings never raise DataError.
+            created_at = created_at.replace(tzinfo=UTC)
         # P1-C (30.3): Require ASCII digits so non-ASCII Unicode digits like "²"
         # never crash int() outside the try block.
         row_id: int | str = int(id_str) if (id_str.isascii() and id_str.isdigit()) else id_str

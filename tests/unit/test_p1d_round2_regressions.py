@@ -156,6 +156,9 @@ def test_34_3_setup_logging_stdout_only_in_prod_and_closes_old_handlers() -> Non
     import src.app.core.logger as logger_mod
 
     root = logging.getLogger()
+    prior_structlog_cfg = structlog.get_config()
+    prior_handlers = list(root.handlers)
+    prior_level = root.level
     sentinel_handler = MagicMock(spec=logging.Handler)
     root.addHandler(sentinel_handler)
 
@@ -178,6 +181,9 @@ def test_34_3_setup_logging_stdout_only_in_prod_and_closes_old_handlers() -> Non
             assert f"app.{os.getpid()}.log" in getattr(file_handler, "baseFilename", "")
     finally:
         shutdown_logging()
+        root.handlers[:] = prior_handlers
+        root.setLevel(prior_level)
+        structlog.configure(**prior_structlog_cfg)
 
 
 # ---------------------------------------------------------------------------

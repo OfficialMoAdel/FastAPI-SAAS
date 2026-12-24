@@ -223,5 +223,5 @@ async def shutdown() -> None:
 
     try:
         await close_redis_pool()
-    except Exception as e:
+    except (OSError, RuntimeError, TimeoutError) as e:
         logger.warning("redis_pool_disconnect_failed", error=str(e))

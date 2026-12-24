@@ -17,62 +17,62 @@ class TestWorkerMain:
         original_argv = sys.argv
         sys.argv = ["arq"]
         try:
-            with mock.patch.object(worker_main_module, "cli") as mock_cli:
-                with mock.patch.object(worker_main_module, "asyncio") as mock_asyncio:
-                    # Force the win32 branch so uvloop import is skipped (portable)
-                    with mock.patch.object(worker_main_module, "sys") as mock_sys:
-                        mock_sys.platform = "win32"
-                        mock_sys.argv = ["arq"]
-                        worker_main_module.main()
-                        # default settings path appended
-                        assert mock_sys.argv == [
-                            "arq",
-                            "src.app.core.worker.settings.WorkerSettings",
-                        ]
-                        mock_asyncio.set_event_loop_policy.assert_not_called()
-                        mock_cli.assert_called_once()
+            with (
+                mock.patch.object(worker_main_module, "setup_logging") as mock_setup_log,
+                mock.patch.object(worker_main_module, "cli") as mock_cli,
+                mock.patch.object(worker_main_module, "sys") as mock_sys,
+            ):
+                mock_sys.platform = "win32"
+                mock_sys.argv = ["arq"]
+                worker_main_module.main()
+                assert mock_sys.argv == [
+                    "arq",
+                    "src.app.core.worker.settings.WorkerSettings",
+                ]
+                mock_setup_log.assert_called_once()
+                mock_cli.assert_called_once()
         finally:
             sys.argv = original_argv
 
     def test_main_sets_uvloop_policy_on_non_win32(self) -> None:
-        """On non-win32, uvloop event loop policy is configured when available."""
+        """On non-win32, uvloop.install() is invoked when available (P2-C 42.4)."""
         original_argv = sys.argv
         sys.argv = ["arq"]
         try:
-            with mock.patch.object(worker_main_module, "cli") as mock_cli:
-                with mock.patch.object(worker_main_module, "asyncio") as mock_asyncio:
-                    with mock.patch.object(worker_main_module, "sys") as mock_sys:
-                        mock_sys.platform = "linux"
-                        mock_sys.argv = ["arq"]
-                        fake_uvloop = mock.MagicMock()
-                        with mock.patch.dict("sys.modules", {"uvloop": fake_uvloop}):
-                            worker_main_module.main()
-                            mock_asyncio.set_event_loop_policy.assert_called_once_with(
-                                fake_uvloop.EventLoopPolicy.return_value
-                            )
-                        assert mock_sys.argv == [
-                            "arq",
-                            "src.app.core.worker.settings.WorkerSettings",
-                        ]
-                        mock_cli.assert_called_once()
+            with (
+                mock.patch.object(worker_main_module, "setup_logging"),
+                mock.patch.object(worker_main_module, "cli") as mock_cli,
+                mock.patch.object(worker_main_module, "sys") as mock_sys,
+            ):
+                mock_sys.platform = "linux"
+                mock_sys.argv = ["arq"]
+                fake_uvloop = mock.MagicMock()
+                with mock.patch.dict("sys.modules", {"uvloop": fake_uvloop}):
+                    worker_main_module.main()
+                    fake_uvloop.install.assert_called_once()
+                assert mock_sys.argv == [
+                    "arq",
+                    "src.app.core.worker.settings.WorkerSettings",
+                ]
+                mock_cli.assert_called_once()
         finally:
             sys.argv = original_argv
 
     def test_main_falls_back_when_uvloop_missing(self) -> None:
-        """When uvloop is not installed, falls back to default asyncio policy."""
+        """When uvloop is not installed, falls back cleanly without error."""
         original_argv = sys.argv
         sys.argv = ["arq"]
         try:
-            with mock.patch.object(worker_main_module, "cli") as mock_cli:
-                with mock.patch.object(worker_main_module, "asyncio") as mock_asyncio:
-                    with mock.patch.object(worker_main_module, "sys") as mock_sys:
-                        mock_sys.platform = "linux"
-                        mock_sys.argv = ["arq"]
-                        # uvloop absent from sys.modules -> ImportError path
-                        with mock.patch.dict("sys.modules", {"uvloop": None}):
-                            worker_main_module.main()
-                            mock_asyncio.set_event_loop_policy.assert_not_called()
-                        mock_cli.assert_called_once()
+            with (
+                mock.patch.object(worker_main_module, "setup_logging"),
+                mock.patch.object(worker_main_module, "cli") as mock_cli,
+                mock.patch.object(worker_main_module, "sys") as mock_sys,
+            ):
+                mock_sys.platform = "linux"
+                mock_sys.argv = ["arq"]
+                with mock.patch.dict("sys.modules", {"uvloop": None}):
+                    worker_main_module.main()
+                mock_cli.assert_called_once()
         finally:
             sys.argv = original_argv
 

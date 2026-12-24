@@ -12,7 +12,7 @@ Tests cover:
 """
 
 import asyncio
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -57,6 +57,7 @@ def mock_circuit_breaker():
         mock.success_threshold = success_threshold
         mock.last_failure_time = last_failure_time
         mock.reset = MagicMock()
+        mock.reset_async = AsyncMock(side_effect=lambda: mock.reset())
         return mock
 
     return _create_mock

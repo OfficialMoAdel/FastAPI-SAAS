@@ -110,9 +110,9 @@ async def _dispatch_admin_invalidations(events: list[tuple[str, dict[str, Any]]]
                             await tier_service.on_deleted(data["id"])
                         elif kind == "feature_flag":
                             await flag_service._purge_registry_caches(data["key"])
-                    except Exception as exc:
+                    except (OSError, RuntimeError, TimeoutError, ValueError, KeyError) as exc:
                         logger.warning("crudadmin_post_commit_invalidation_failed", kind=kind, error=str(exc))
-    except Exception as exc:
+    except (OSError, RuntimeError, TimeoutError) as exc:
         logger.warning("crudadmin_invalidation_session_failed", error=str(exc))
 
 

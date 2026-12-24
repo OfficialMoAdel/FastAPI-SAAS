@@ -463,7 +463,7 @@ class TestSSOSettingsReadRouteIsSuperuserOnly:
             # (``routers/sso_settings.py:124``), so the name to patch is the
             # one on the service module, not on the router module.
             with patch(
-                "src.app.modules.auth.services.sso_settings.sso_settings_service.get_decrypted_settings",
+                "src.app.modules.auth.services.sso_settings.sso_settings_service.get_settings_by_provider",
                 seam,
             ):
                 return TestClient(app).get("/api/v1/ssos/google")
