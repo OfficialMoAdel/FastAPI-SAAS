@@ -20,7 +20,7 @@ from fastapi import UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.logger import get_logger
-from src.app.core.tenancy.context import get_current_tenant
+from src.app.core.tenancy.context import NO_TENANT, get_current_tenant
 from src.app.modules.user_preferences.crud import crud_user_preferences
 from src.app.modules.user_preferences.models import DEFAULT_PREFERENCES
 from src.app.modules.user_preferences.protocols import ProfileImageStore
@@ -403,7 +403,7 @@ class PreferencesService:
         # NOT StorageService.put(): profile images are not File entities — no
         # quota/File-row semantics.
         tenant_ctx = get_current_tenant()
-        if tenant_ctx is None:
+        if tenant_ctx is None or tenant_ctx is NO_TENANT:
             raise PreferenceStorageError("upload", "Tenant context not available")
         storage = await _resolve_image_store(db, tenant_ctx.tenant_id, image_store)
 
@@ -438,32 +438,26 @@ class PreferencesService:
         # so slow S3/Azure transfers do not pin a pooled DB connection.
         await db.rollback()
 
-        # UploadFile.file IS a binary file-like object
-        result = await storage.upload(file.file, new_path, file.content_type)
+        # P0-C (27.1): Upload with verified magic-byte MIME type (never untrusted client Content-Type).
+        result = await storage.upload(file.file, new_path, detected_kind.mime)
         if not result.success:
             logger.error("Failed to upload image for user", user_id=user_id, error=result.error)
             raise PreferenceStorageError("upload", result.error or "Unknown error")
 
-        # 6. Point the user at the new object FIRST. Until this commits, the old
-        #    object is still the referenced one and must stay untouched.
-        #
-        #    ``get_url`` is INSIDE the guard on purpose: the S3 provider fails
-        #    closed on presigning errors (it raises rather than emitting an empty
-        #    URL), and a raise between the upload and this try orphaned the
-        #    object we had just written — nothing referenced it and nothing would
-        #    ever clean it up. Covering upload-then-reference as one step keeps
-        #    the rollback total.
+        # 6. P0-C (27.1): Persist the durable storage key (not a 1-hour expiring
+        #    presigned URL or unserved local path) so avatars never expire after 1h
+        #    and can be served inline via GET /api/v1/users/{id}/avatar.
         try:
-            image_url = await storage.get_url(new_path)
-            await crud_users.update(db=db, object={"profile_image_url": image_url}, id=user_id)
+            await crud_users.update(db=db, object={"profile_image_url": new_path}, id=user_id)
         except Exception:
+            await db.rollback()
             # The DB still names the old object, so the object we just wrote is
             # unreferenced. Drop it and re-raise the real failure.
             await _delete_object_quietly(storage, new_path, user_id=user_id)
             raise
 
         # Invalidate the profile/auth caches — profile_image_url is embedded
-        # in both (user:profile:* and user:auth:*); without this the old URL
+        # in both (user:profile:* and user:auth:*); without this the old key
         # is served for up to USER_CACHE_TTL / AUTH_INFO_CACHE_TTL.
         await UserCacheInvalidator.invalidate_user_cache(
             user,
@@ -477,7 +471,48 @@ class PreferencesService:
         if previous_path is not None and previous_path != new_path:
             await _delete_object_quietly(storage, previous_path, user_id=user_id)
 
-        return {"image_url": image_url, "message": "Profile image uploaded successfully"}
+        avatar_url = f"/api/v1/users/{user_id}/avatar"
+        return {"image_url": avatar_url, "message": "Profile image uploaded successfully"}
+
+    async def get_profile_image(
+        self,
+        db: AsyncSession,
+        user_id: int,
+        image_store: ProfileImageStore | None = None,
+    ) -> tuple[bytes, str]:
+        """Load a user's avatar bytes and verified raster MIME type for inline serving (P0-C 27.1)."""
+        tenant_ctx = get_current_tenant()
+        if tenant_ctx is None or tenant_ctx is NO_TENANT:
+            raise PreferenceStorageError("download", "Tenant context not available")
+
+        user = await crud_users.get(db=db, id=user_id)
+        if not user:
+            raise ModelNotFoundError("User", user_id)
+
+        stored_ref = (
+            user.get("profile_image_url") if isinstance(user, dict) else getattr(user, "profile_image_url", None)
+        )
+        storage_key = _profile_key_from_url(stored_ref, user_id, tenant_id=tenant_ctx.tenant_id)
+        if storage_key is None:
+            raise ModelNotFoundError("ProfileImage", user_id)
+
+        storage = await _resolve_image_store(db, tenant_ctx.tenant_id, image_store)
+        chunks: list[bytes] = []
+        total_bytes = 0
+        try:
+            async for chunk in storage.download(storage_key):
+                total_bytes += len(chunk)
+                if total_bytes > MAX_IMAGE_SIZE_BYTES:
+                    raise PreferenceStorageError("download", "Profile image exceeds maximum allowed size")
+                chunks.append(chunk)
+        except FileNotFoundError as exc:
+            raise ModelNotFoundError("ProfileImage", user_id) from exc
+
+        data = b"".join(chunks)
+        detected_kind = filetype.guess(data[:261])
+        if detected_kind is None or detected_kind.mime not in ALLOWED_IMAGE_TYPES:
+            raise ValidationError("Stored profile image is not an allowed raster image type")
+        return data, detected_kind.mime
 
     async def delete_profile_image(
         self,
@@ -498,7 +533,7 @@ class PreferencesService:
 
         # Tenant-aware provider from the storage admin facade (P2-#10)
         tenant_ctx = get_current_tenant()
-        if tenant_ctx is None:
+        if tenant_ctx is None or tenant_ctx is NO_TENANT:
             raise PreferenceStorageError("delete", "Tenant context not available")
         storage = await _resolve_image_store(db, tenant_ctx.tenant_id, image_store)
         user = await crud_users.get(db=db, id=user_id)

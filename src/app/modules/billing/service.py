@@ -401,6 +401,7 @@ class ProductService(TenantScopedService):
             raise ModelNotFoundError("Product", product_id)
         pricing_data = data.model_dump()
         pricing_data["product_id"] = product_id
+        pricing_data["tenant_id"] = tid
         create_obj = PricingCreateInternal(**pricing_data)
         return cast(
             dict[str, Any], await crud_pricing.create(db=self.db, object=create_obj, schema_to_select=PricingRead)
@@ -425,6 +426,7 @@ class PricingService(TenantScopedService):
             raise ModelNotFoundError("Product", product_id)
         pricing_data = data.model_dump()
         pricing_data["product_id"] = product_id
+        pricing_data["tenant_id"] = tid
         create_obj = PricingCreateInternal(**pricing_data)
         return cast(
             dict[str, Any], await crud_pricing.create(db=self.db, object=create_obj, schema_to_select=PricingRead)

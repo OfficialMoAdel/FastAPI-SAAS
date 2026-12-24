@@ -10,10 +10,8 @@ from datetime import UTC, datetime
 from typing import Annotated, Literal, cast
 
 from fastapi import APIRouter, Depends, Response, status
-from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.app.core.cache import async_get_redis
 from src.app.core.config import settings
 from src.app.core.db.database import async_get_db
 from src.app.core.health import (
@@ -45,12 +43,12 @@ async def health() -> HealthCheck:
 @router.get("/ready", response_model=ReadyCheck)
 async def ready(
     response: Response,
-    redis: Annotated[Redis, Depends(async_get_redis)],
     db: Annotated[AsyncSession, Depends(async_get_db)],
 ) -> ReadyCheck:
-    database_result, redis_result, queue_result, events_ready = await collect_readiness_results(
-        db=db, redis=redis
-    )
+    # P0-A (38.1): Never inject Depends(async_get_redis) here — an uninitialized
+    # or disabled Redis client would raise MissingClientError (HTTP 500) before
+    # collect_readiness_results() can report structured 503/200 readiness.
+    database_result, redis_result, queue_result, events_ready = await collect_readiness_results(db=db)
     overall_status = resolve_readiness_status(
         database=database_result,
         redis=redis_result,

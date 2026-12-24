@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.db.tenant_crud import TenantAwareCRUD
 from src.app.core.tenancy.scope import ExplicitTenant
+from src.app.core.utils.ip_utils import sanitize_ip_for_db
 from src.app.modules.auth.models import (
     MagicLink,
     MFAMethod,
@@ -376,6 +377,7 @@ async def create_magic_link(
     ip_address: str | None = None,
     user_agent: str | None = None,
     expires_in_minutes: int = 15,
+    commit: bool = True,
 ) -> MagicLink:
     """Create a magic link record in the database."""
     expires_at = datetime.now(UTC) + timedelta(minutes=expires_in_minutes)
@@ -387,12 +389,13 @@ async def create_magic_link(
         token=hashed_token,
         action=action,
         expires_at=expires_at,
-        ip_address=ip_address,
+        ip_address=sanitize_ip_for_db(ip_address),
         user_agent=user_agent,
     )
     db.add(magic_link)
-    await db.commit()
-    await db.refresh(magic_link)
+    if commit:
+        await db.commit()
+        await db.refresh(magic_link)
     return magic_link
 
 

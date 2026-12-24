@@ -53,10 +53,18 @@ def resolve_readiness_status(
 ) -> str:
     """Resolve one readiness answer from all required runtime dependencies.
 
-    ``healthy`` is the only ready state. A non-database dependency failure is
-    ``degraded`` in the body but must still return HTTP 503 at the route.
+    ``healthy`` is the only ready state. Intentionally disabled optional
+    dependencies (``status == "disabled"`` via ``REDIS_CACHE_ENABLED=False`` or
+    ``REDIS_QUEUE_ENABLED=False``) are treated as satisfied (P0-A 30.2); an
+    enabled-but-uninitialized dependency remains ``degraded`` and returns 503.
     """
-    if database.status == "healthy" and redis.status == "healthy" and queue.status == "healthy" and events_ready:
+    ready_optional_states = ("healthy", "disabled")
+    if (
+        database.status == "healthy"
+        and redis.status in ready_optional_states
+        and queue.status in ready_optional_states
+        and events_ready
+    ):
         return "healthy"
     if database.status == "unhealthy":
         return "unhealthy"
@@ -128,9 +136,15 @@ def _settled(result: HealthResult | BaseException) -> HealthResult:
     it here (rather than letting it propagate) is what makes the per-dependency
     answer total: ``/ready`` reports WHICH dependency broke even when the break
     happened before the check could run.
+
+    P0-A (30.2): Non-``Exception`` ``BaseException`` instances (such as
+    ``asyncio.CancelledError``, ``KeyboardInterrupt``, ``SystemExit``) are
+    always re-raised rather than masked as ``unhealthy``.
     """
     if isinstance(result, HealthResult):
         return result
+    if not isinstance(result, Exception):
+        raise result
     return HealthResult(status="unhealthy", error=f"Probe crashed: {type(result).__name__}: {result}")
 
 
@@ -147,10 +161,13 @@ async def _database_probe(db: AsyncSession | None) -> HealthResult:
 async def _redis_probe(redis: Redis | None) -> HealthResult:
     """``check_redis_health`` over the caller's client, or over the shared one."""
     if redis is None:
+        from src.app.core.config import settings
         from src.app.core.redis_provider import get_redis
 
         redis_client = get_redis()
         if redis_client is None:
+            if not settings.redis_cache.REDIS_CACHE_ENABLED:
+                return HealthResult(status="disabled")
             return HealthResult(status="degraded", error="Redis not configured")
         return await check_redis_health(redis=redis_client)
     return await check_redis_health(redis=redis)
@@ -220,9 +237,12 @@ async def check_redis_queue_health() -> HealthResult:
     -------
         HealthResult with status, latency, and any error details
     """
+    from src.app.core.config import settings
     from src.app.core.utils.queue import pool
 
     if pool is None:
+        if not settings.redis_queue.REDIS_QUEUE_ENABLED:
+            return HealthResult(status="disabled")
         LOGGER.warning("Redis queue pool not initialized")
         return HealthResult(status="degraded", error="Pool not initialized")
 

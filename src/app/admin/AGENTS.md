@@ -36,8 +36,16 @@ async with get_db_context() as session:
 Everything is configured via the `settings.admin` namespace
 (`core/config/services.py`): enable flag, mount path, Redis session backend,
 allowed IPs/networks, session limits, secure cookies, HTTPS enforcement
-(auto-on in production), event/session tracking. Initial superuser creds come
-from `settings.first_user` (empty → `initial_admin=None`, no bootstrap user).
+(auto-on in `PRODUCTION` and `STAGING`), event/session tracking, and a
+domain-separated HMAC-SHA256 signing key derived from `settings.crypt.SECRET_KEY`
+(never the raw JWT secret). Initial superuser creds come from
+`settings.first_user` (empty → `initial_admin=None`, no bootstrap user).
+
+### DO: Propagate cache & session invalidations on admin writes
+`_get_db_session()` attaches `before_flush` / `after_commit` / `after_rollback`
+listeners so committed mutations to `User`, `Tenant`, `Tier`, and `FeatureFlag`
+immediately flush L1/L2 caches and bump user `token_version` on security-sensitive
+changes. The `User` view uses `UserUpdateInternal` for partial updates.
 
 ### DO: Hash passwords via PasswordTransformer
 User creation through the panel hashes passwords with a sync bcrypt wrapper

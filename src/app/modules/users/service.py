@@ -589,7 +589,25 @@ class UserService:
 
         # 1B: seam owns SQL bump + commit + cache — a credential change
         # can never bump twice or diverge Redis from the DB.
+        # P0-C (42.1): Stage user.updated business webhook event inside the same
+        # transaction via transactional outbox before commit.
         tenant_id_val = get_user_attr(db_user, "tenant_id")
+        if tenant_id_val is not None:
+            from src.app.core.events import EventPriority, enqueue_outbox_event
+
+            await enqueue_outbox_event(
+                self.db,
+                event_name="user.updated",
+                payload={
+                    "user_id": db_user_id,
+                    "username": values.username if username_changed else db_username,
+                    "email": values.email if email_changed else db_email,
+                    "tenant_id": str(tenant_id_val),
+                    "updated_fields": sorted(update_payload.keys()),
+                },
+                tenant_id=tenant_id_val,
+                priority=EventPriority.NORMAL,
+            )
         await self.invalidate_sessions(db_user, reason, tenant_id=tenant_id_val, commit=True)
 
         if email_changed or username_changed:
@@ -698,6 +716,22 @@ class UserService:
         )
         # 1B: seam owns SQL bump + commit + cache; soft-delete flag staged
         # above commits atomically with the seam's bump.
+        # P0-C (42.1): Stage user.deleted business webhook event atomically via outbox.
+        if user_tenant_id is not None:
+            from src.app.core.events import EventPriority, enqueue_outbox_event
+
+            await enqueue_outbox_event(
+                self.db,
+                event_name="user.deleted",
+                payload={
+                    "user_id": user_id_val,
+                    "username": username,
+                    "tenant_id": str(user_tenant_id),
+                    "deleted_by": current_user.username,
+                },
+                tenant_id=user_tenant_id,
+                priority=EventPriority.NORMAL,
+            )
         await self.invalidate_sessions(
             db_user,
             InvalidationReason.DELETION,

@@ -24,6 +24,7 @@ from types import MappingProxyType
 from typing import Any, Final, Literal, NamedTuple, TypedDict, Unpack, overload
 
 from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
@@ -425,12 +426,13 @@ def _register_framework_handlers(app: FastAPI) -> None:
             request_id=request_id,
         )
 
-    @app.exception_handler(ValidationError)
-    async def validation_exception_handler(request: Request, exc: ValidationError) -> JSONResponse:
-        """Handle Pydantic validation errors."""
+    def _build_validation_error_response(
+        request: Request,
+        exc: ValidationError | RequestValidationError,
+    ) -> JSONResponse:
+        """Format Pydantic and FastAPI RequestValidationError into the standard 422 envelope (P0-C 35.1)."""
         request_id = getattr(request.state, "request_id", None)
 
-        # Format validation errors
         details: dict[str, Any] = {"fields": []}
         for error in exc.errors():
             details["fields"].append(
@@ -455,6 +457,18 @@ def _register_framework_handlers(app: FastAPI) -> None:
             details=details,
             request_id=request_id,
         )
+
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_exception_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        """Handle FastAPI request validation errors (P0-C 35.1)."""
+        return _build_validation_error_response(request, exc)
+
+    @app.exception_handler(ValidationError)
+    async def validation_exception_handler(request: Request, exc: ValidationError) -> JSONResponse:
+        """Handle Pydantic validation errors."""
+        return _build_validation_error_response(request, exc)
 
     @app.exception_handler(SQLAlchemyTimeoutError)
     async def db_timeout_exception_handler(request: Request, exc: SQLAlchemyTimeoutError) -> JSONResponse:

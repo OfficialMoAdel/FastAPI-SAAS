@@ -18,6 +18,7 @@ from src.app.core.config import settings
 from src.app.core.db.scoped import criterion
 from src.app.core.observability.log_sanitizer import LogSanitizer
 from src.app.core.tenancy.context import get_current_tenant
+from src.app.core.utils.ip_utils import sanitize_ip_for_db
 from src.app.modules.audit_logs.models import AuditLog
 from src.app.modules.audit_logs.schemas import AuditLogEventData
 
@@ -195,7 +196,7 @@ async def audit(
         entity_type=resolved_entity_type,
         entity_id=resolved_entity_id,
         details=sanitized_details,
-        ip_address=ip_address,
+        ip_address=sanitize_ip_for_db(ip_address),
         user_agent=user_agent,
     )
 

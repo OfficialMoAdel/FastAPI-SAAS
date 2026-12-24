@@ -173,7 +173,10 @@ async def is_token_blacklisted(token: str, jti: str | None = None) -> bool | Non
     try:
         allowed, probe_token = await token_cache_circuit.allow_single_flight_with_claim()
         if not allowed:
-            return await _is_token_blacklisted_fallback(token, jti)
+            # P0-A (30.1): Short-circuit when circuit is OPEN or a HALF_OPEN probe
+            # is already in flight — never hammer the struggling Redis instance
+            # with the 4-command fallback path.
+            return True if fail_closed else None
 
         # P0-3: atomic Lua check via the shared manager (EVALSHA + NOSCRIPT fallback)
         script_sha = await _ensure_script_loaded()
@@ -293,6 +296,7 @@ async def check_refresh_preflight(
         await token_cache_circuit.record_success(probe_token)
         return blacklisted, version_value, marker
     except Exception as e:
+        await token_cache_circuit.record_failure(e, probe_token)
         logger.debug("Redis refresh preflight unavailable", error=e)
         return None
     finally:
@@ -342,6 +346,7 @@ async def check_blacklist_and_token_version(
         await token_cache_circuit.record_success(probe_token)
         return blacklisted, version_value
     except Exception as e:
+        await token_cache_circuit.record_failure(e, probe_token)
         logger.debug("Redis blacklist/version check unavailable", error=e)
         return None
     finally:

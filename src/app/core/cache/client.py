@@ -216,6 +216,16 @@ class RedisCacheAdapter:
             # is not.
             logger.warning("cache_set_failed", key=key, error=str(e))
 
+    async def set_strict(self, key: str, value: str, ttl: int | None = _DEFAULT_TTL) -> None:
+        """Set a key without swallowing backend errors or missing-client failures (P0-B 33.1)."""
+        from src.app.core.exceptions.cache_exceptions import MissingClientError
+        from src.app.core.redis_provider import get_redis
+
+        client = get_redis()
+        if client is None:
+            raise MissingClientError("Redis client is not initialized")
+        await client.set(key, value, ex=ttl if ttl is not None else _DEFAULT_TTL)
+
     async def set_nx(self, key: str, value: str, ttl: int) -> bool:
         from src.app.core.redis_provider import get_redis
 

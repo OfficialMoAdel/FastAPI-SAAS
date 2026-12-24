@@ -446,6 +446,7 @@ class AuthService:
         old_jti: str,
         raw: Any,
         *,
+        db: AsyncSession | None = None,
         ip_address: str | None = None,
         user_agent: str | None = None,
     ) -> None:
@@ -473,6 +474,26 @@ class AuthService:
             await add_token_to_blacklist(f"jti:{new_jti}", dt.fromtimestamp(new_exp, tz=UTC))
         except Exception as e:
             logger.warning("refresh-reuse family revocation best-effort failed", error=str(e))
+
+        # P0-B (25.1): Bump token_version across the entire user session family
+        # so any descendant refresh tokens (T1 -> T2 -> T3) can never revive the session.
+        if db is not None:
+            try:
+                from src.app.modules.users.session_invalidation import (
+                    InvalidationReason,
+                    invalidate_user_sessions,
+                )
+
+                await invalidate_user_sessions(
+                    db,
+                    [user_id],
+                    reason=InvalidationReason.CREDENTIAL_CHANGE,
+                    tenant_id=None,
+                    commit=True,
+                )
+            except Exception as e:
+                logger.warning("refresh-reuse token_version bump failed", user_id=user_id, error=str(e))
+
         await audit(
             action="auth.refresh_token_reuse_detected",
             entity_type="session",
@@ -490,6 +511,7 @@ class AuthService:
         self,
         refresh_token: str,
         *,
+        db: AsyncSession | None = None,
         ip_address: str | None = None,
         user_agent: str | None = None,
     ) -> None:
@@ -498,8 +520,8 @@ class AuthService:
         Every successful rotation stores ``refresh_rotated:{old_jti}``. A
         token whose jti carries that marker was already rotated once, so
         presenting it again means the old token was stolen: invalidate the
-        session, blacklist the replacement token, audit, and reject with the
-        same message as an invalid token (no oracle).
+        session, blacklist the replacement token, bump token_version, audit,
+        and reject with the same message as an invalid token (no oracle).
         """
         from src.app.core.cache.client import cache_client
         from src.app.core.security.jwt_utils import extract_jti_unverified
@@ -522,7 +544,9 @@ class AuthService:
             # falling through would treat None as a corrupt marker and warn on
             # every ordinary refresh.
             return
-        await self._consume_rotated_refresh_marker(old_jti, raw, ip_address=ip_address, user_agent=user_agent)
+        await self._consume_rotated_refresh_marker(
+            old_jti, raw, db=db, ip_address=ip_address, user_agent=user_agent
+        )
 
     async def refresh_access_token(
         self,
@@ -576,13 +600,15 @@ class AuthService:
             blacklisted, version_raw, marker_raw = preflight
             if marker_raw:
                 await self._consume_rotated_refresh_marker(
-                    preflight_payload["jti"], marker_raw, ip_address=ip_address, user_agent=user_agent
+                    preflight_payload["jti"], marker_raw, db=db, ip_address=ip_address, user_agent=user_agent
                 )
             user_data = await verify_refresh_token_preflighted(
                 refresh_token, db, payload=preflight_payload, prefetched=(blacklisted, version_raw)
             )
         else:
-            await self._reject_reused_refresh_token(refresh_token, ip_address=ip_address, user_agent=user_agent)
+            await self._reject_reused_refresh_token(
+                refresh_token, db=db, ip_address=ip_address, user_agent=user_agent
+            )
             user_data = await verify_token(refresh_token, TokenType.REFRESH, db)
         if not user_data:
             raise UnauthorizedError("Invalid refresh token.")
@@ -629,6 +655,30 @@ class AuthService:
         user_tenant = db_user.get("tenant_id")
         if payload_tenant is not None and user_tenant is not None and str(payload_tenant) != str(user_tenant):
             raise UnauthorizedError("Invalid refresh token.")
+
+        # P0-B (25.1): Verify the carried session has not been evicted or revoked
+        # before rotating tokens; otherwise rotate_session would resurrect it.
+        raw_sid = old_refresh_payload.get("sid")
+        carried_sid = raw_sid if isinstance(raw_sid, str) and raw_sid else (
+            user_data.sid if isinstance(user_data.sid, str) and user_data.sid else None
+        )
+        if carried_sid:
+            from src.app.core.security.session_manager import session_manager as global_session_manager
+
+            fail_mode = settings.auth.SESSION_REGISTRATION_FAIL_MODE
+            if global_session_manager.redis_client is None:
+                if fail_mode == "fail_closed":
+                    raise UnauthorizedError("Session has been revoked.")
+            else:
+                raw_exp = old_refresh_payload.get("exp") or user_data.exp
+                jwt_exp = float(raw_exp) if isinstance(raw_exp, int | float) else None
+                session_ok = await global_session_manager.is_session_valid(
+                    db_user["id"],
+                    str(carried_sid),
+                    jwt_exp=jwt_exp if fail_mode == "fail_open" else None,
+                )
+                if not session_ok:
+                    raise UnauthorizedError("Session has been revoked.")
 
         # token_version is already enforced by verify_token() above. We skip a redundant DB
         # re-check here; newer versions will be handled on the next refresh.
@@ -730,6 +780,26 @@ class AuthService:
         username = user_data.username_or_email if user_data else "unknown"
         user_id_val = db_user["id"] if db_user else None
         tenant_id_val = db_user.get("tenant_id") if db_user else None
+        # P0-C (42.1): Stage auth.logout webhook event via transactional outbox.
+        if tenant_id_val is not None:
+            try:
+                from src.app.core.events import EventPriority, enqueue_outbox_event
+
+                await enqueue_outbox_event(
+                    db,
+                    event_name="auth.logout",
+                    payload={
+                        "user_id": user_id_val,
+                        "username": username,
+                        "tenant_id": str(tenant_id_val),
+                        "session_revoked": session_revoked,
+                    },
+                    tenant_id=tenant_id_val,
+                    priority=EventPriority.NORMAL,
+                )
+                await db.commit()
+            except Exception as outbox_err:
+                logger.warning("auth_logout_outbox_failed", user_id=user_id_val, error=str(outbox_err))
         await audit(
             action="auth.logout",
             entity_type="user",

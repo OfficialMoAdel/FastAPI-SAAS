@@ -148,12 +148,44 @@ class RoleService:
         await self._invalidate_role_cache(role_id)
         return role
 
-    async def delete_role(self, role_id: int) -> None:
-        """Delete a role. System roles cannot be deleted."""
+    async def _enforce_role_permission_ceiling(
+        self,
+        role_id: int,
+        *,
+        actor_user_id: int | None,
+        actor_is_superuser: bool,
+        action_verb: str,
+    ) -> None:
+        """Enforce that a non-superuser actor holds every permission on ``role_id`` (P0-B 26.2)."""
+        if actor_user_id is None or actor_is_superuser:
+            return
+        actor_perms = await get_user_permissions(actor_user_id, self.tenant_id, self.db)
+        role_perms = {p.slug for p in await crud_permissions.get_by_role(self.db, role_id)}
+        if not role_perms.issubset(actor_perms):
+            raise ForbiddenError(
+                f"Cannot {action_verb} a role containing permissions that you do not hold.",
+                reason="permission_ceiling",
+            )
+
+    async def delete_role(
+        self,
+        role_id: int,
+        *,
+        actor_user_id: int | None = None,
+        actor_is_superuser: bool = False,
+    ) -> None:
+        """Delete a role. System roles cannot be deleted; honors actor permission ceiling."""
         role = await self.get_role(role_id)
 
         if role.is_system:
             raise ForbiddenError("System roles cannot be deleted", reason="system_role")
+
+        await self._enforce_role_permission_ceiling(
+            role_id,
+            actor_user_id=actor_user_id,
+            actor_is_superuser=actor_is_superuser,
+            action_verb="delete",
+        )
         affected_user_ids = await crud_associations.get_role_affected_user_ids(self.db, self.tenant_id, role_id)
         await crud_roles.delete_relations(self.db, role_id, tenant_id=self.tenant_id)
         await self.db.delete(role)
@@ -388,8 +420,15 @@ class RoleService:
 
         await self._invalidate_role_cache(role_id)
 
-    async def remove_permission_from_role(self, role_id: int, permission_slug: str) -> None:
-        """Remove a permission from a role."""
+    async def remove_permission_from_role(
+        self,
+        role_id: int,
+        permission_slug: str,
+        *,
+        actor_user_id: int | None = None,
+        actor_is_superuser: bool = False,
+    ) -> None:
+        """Remove a permission from a role, honoring system-role and permission-ceiling guards."""
         role = await self.get_role(role_id)
 
         if role.is_system:
@@ -399,6 +438,16 @@ class RoleService:
         permission = await crud_permissions.get_by_slug(self.db, permission_slug)
         if not permission:
             raise ModelNotFoundError("Permission", permission_slug)
+
+        # P0-B (26.2): Enforce actor permission ceiling before mutating higher-privileged roles.
+        if actor_user_id is not None and not actor_is_superuser:
+            actor_perms = await get_user_permissions(actor_user_id, self.tenant_id, self.db)
+            role_perms = {p.slug for p in await crud_permissions.get_by_role(self.db, role_id)}
+            if permission.slug not in actor_perms or not role_perms.issubset(actor_perms):
+                raise ForbiddenError(
+                    f"Cannot remove permission '{permission.slug}' from a role exceeding your permissions.",
+                    reason="permission_ceiling",
+                )
 
         # Find and delete the role permission (staged; commits atomically below)
         removed = await crud_associations.remove_role_permission(self.db, self.tenant_id, role_id, permission.id)
@@ -496,15 +545,34 @@ class RoleService:
             commit=True,
         )
 
-    async def remove_role_from_user(self, user_id: int, role_id: int) -> None:
+    async def remove_role_from_user(
+        self,
+        user_id: int,
+        role_id: int,
+        *,
+        actor_user_id: int | None = None,
+        actor_is_superuser: bool = False,
+    ) -> None:
         """Remove a role from a user within the current tenant.
 
-        Security: Validates user belongs to the current tenant.
+        Security (P0-B 26.2): Loads the role first, rejects stripping system
+        roles (such as workspace ``Owner``), enforces the actor's permission
+        ceiling, and validates the target user belongs to the current tenant.
         """
+        role = await self.get_role(role_id)
+        if role.is_system:
+            raise ForbiddenError("System roles cannot be removed from users", reason="system_role")
+
+        await self._enforce_role_permission_ceiling(
+            role_id,
+            actor_user_id=actor_user_id,
+            actor_is_superuser=actor_is_superuser,
+            action_verb="remove",
+        )
+
         # Verify user belongs to the same tenant (P1 fix: tenant isolation).
         # Same membership seam as the assign path — non-deleted,
-        # tenant-scoped, no active gate (cleanup must strip roles from
-        # deactivated users).
+        # tenant-scoped (home tenant or active TenantMembership), no active gate.
         from src.app.modules.users import UserDirectory
 
         user_record = await UserDirectory(self.db).member(id=user_id, tenant_id=self.tenant_id)

@@ -86,8 +86,10 @@ src/app/modules/notifications/
 
 - **Acceptance sequence** — `NotificationService._accept_notification()` is the one
   ordered path into the email pipeline: preference gate (auth-critical templates
-  bypass quiet hours) -> rate-limit refusal (FAILED audit row, then
-  `RateLimitExceededError`) -> render, persist PENDING, enqueue. Both doors run it:
+  including `invitation` bypass quiet hours; `actor_user_id` is recorded for audit/history
+  attribution while `recipient_user_id` strictly governs preference checks so an admin's
+  quiet hours never drop customer/teammate emails) -> rate-limit refusal (FAILED audit row,
+  then `RateLimitExceededError`) -> render, persist PENDING, enqueue. Both doors run it:
   the direct door `send_email()` (returns `Notification | None`) and the event door
   `handle_notification_request_event()` (returns nothing, logs). The doors differ
   only in session/RLS setup and return shape, never in the steps.

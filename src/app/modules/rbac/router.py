@@ -93,10 +93,15 @@ async def update_role(
 )
 async def delete_role(
     role_id: int,
+    auth_context: Annotated[AuthContext, Depends(get_auth_context)],
     service: Annotated[RoleService, Depends(get_role_service)],
 ) -> None:
     """Delete a role. System roles cannot be deleted."""
-    await service.delete_role(role_id)
+    await service.delete_role(
+        role_id,
+        actor_user_id=auth_context.user.id,
+        actor_is_superuser=auth_context.user.is_superuser,
+    )
 
 
 # Permission management for roles
@@ -142,10 +147,16 @@ async def add_permission_to_role(
 async def remove_permission_from_role(
     role_id: int,
     permission_slug: str,
+    auth_context: Annotated[AuthContext, Depends(get_auth_context)],
     service: Annotated[RoleService, Depends(get_role_service)],
 ) -> None:
     """Remove a permission from a role."""
-    await service.remove_permission_from_role(role_id, permission_slug)
+    await service.remove_permission_from_role(
+        role_id,
+        permission_slug,
+        actor_user_id=auth_context.user.id,
+        actor_is_superuser=auth_context.user.is_superuser,
+    )
 
 
 # User role assignment
@@ -177,7 +188,13 @@ async def assign_role_to_user(
 async def remove_role_from_user(
     role_id: int,
     user_id: int,
+    auth_context: Annotated[AuthContext, Depends(get_auth_context)],
     service: Annotated[RoleService, Depends(get_role_service)],
 ) -> None:
     """Remove a role from a user."""
-    await service.remove_role_from_user(user_id, role_id)
+    await service.remove_role_from_user(
+        user_id,
+        role_id,
+        actor_user_id=auth_context.user.id,
+        actor_is_superuser=auth_context.user.is_superuser,
+    )

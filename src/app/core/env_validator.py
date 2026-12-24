@@ -122,13 +122,36 @@ class EnvironmentValidator:
         """Check production-specific settings."""
         results = []
 
-        if os.getenv("ENVIRONMENT") == "production":
+        env_name = (os.getenv("ENVIRONMENT") or "").lower()
+        if env_name == "production":
             if os.getenv("DEBUG", "").lower() in ["true", "1"]:
                 results.append(
                     ValidationResult(
                         key="DEBUG",
                         severity=ValidationSeverity.ERROR,
                         message="DEBUG should not be enabled in production",
+                    )
+                )
+
+        # P0-B (35.2): Multi-worker production/staging deployments with CRUDAdmin
+        # enabled must use Redis session storage rather than process-local memory.
+        if env_name in ("production", "staging"):
+            raw_workers = os.getenv("DB_WORKERS") or os.getenv("WEB_CONCURRENCY") or "1"
+            try:
+                workers = int(raw_workers)
+            except ValueError:
+                workers = 1
+            admin_enabled = os.getenv("CRUD_ADMIN_ENABLED", "true").lower() not in ("false", "0", "no")
+            admin_redis_enabled = os.getenv("CRUD_ADMIN_REDIS_ENABLED", "false").lower() in ("true", "1", "yes")
+            if workers > 1 and admin_enabled and not admin_redis_enabled:
+                results.append(
+                    ValidationResult(
+                        key="CRUD_ADMIN_REDIS_ENABLED",
+                        severity=ValidationSeverity.ERROR,
+                        message=(
+                            "CRUD_ADMIN_REDIS_ENABLED must be true in multi-worker "
+                            f"{env_name} deployments (workers={workers}) to prevent broken admin sessions"
+                        ),
                     )
                 )
 

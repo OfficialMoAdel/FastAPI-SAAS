@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from src.app.core.config import settings
 from src.app.core.db.database import AsyncSession, local_session
+from src.app.core.db.rls import rls_context
 from src.app.core.logger import get_logger
 from src.app.core.security import get_password_hash
 
@@ -65,37 +66,40 @@ async def create_first_user(session: AsyncSession, tenant_slug: str = SYSTEM_TEN
 
     tenant_id = await _resolve_tenant_id(session, tenant_slug)
 
-    # Email and username are unique per tenant (uq_user_email_tenant /
-    # uq_user_username_tenant, partial on is_deleted = false), so the existence
-    # check has to be tenant-scoped — a global one would find an unrelated
-    # tenant's admin and skip creating this tenant's.
-    existing = await session.execute(
-        select(User.id).where(
-            User.tenant_id == tenant_id,
-            User.email == email,
-            User.is_deleted == False,  # noqa: E712
+    # P0-D (36.2): Bind PostgreSQL RLS tenant context so existence check and
+    # INSERT succeed under FORCE ROW LEVEL SECURITY on `users`.
+    async with rls_context(session, str(tenant_id)):
+        # Email and username are unique per tenant (uq_user_email_tenant /
+        # uq_user_username_tenant, partial on is_deleted = false), so the existence
+        # check has to be tenant-scoped — a global one would find an unrelated
+        # tenant's admin and skip creating this tenant's.
+        existing = await session.execute(
+            select(User.id).where(
+                User.tenant_id == tenant_id,
+                User.email == email,
+                User.is_deleted == False,  # noqa: E712
+            )
         )
-    )
-    if existing.scalar_one_or_none() is not None:
-        logger.info("Admin user already exists.", username=username, tenant_id=str(tenant_id))
-        return
+        if existing.scalar_one_or_none() is not None:
+            logger.info("Admin user already exists.", username=username, tenant_id=str(tenant_id))
+            return
 
-    session.add(
-        User(
-            tenant_id=tenant_id,
-            name=name,
-            email=email,
-            username=username,
-            hashed_password=hashed_password,
-            # The model defaults these to False, which would create an admin that
-            # cannot log in. The first superuser is the one account that must be
-            # able to.
-            is_active=True,
-            is_email_verified=True,
-            is_superuser=True,
+        session.add(
+            User(
+                tenant_id=tenant_id,
+                name=name,
+                email=email,
+                username=username,
+                hashed_password=hashed_password,
+                # The model defaults these to False, which would create an admin that
+                # cannot log in. The first superuser is the one account that must be
+                # able to.
+                is_active=True,
+                is_email_verified=True,
+                is_superuser=True,
+            )
         )
-    )
-    await session.commit()
+        await session.commit()
     logger.info("Admin user created successfully.", username=username, tenant_id=str(tenant_id))
 
 

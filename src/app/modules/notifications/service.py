@@ -123,13 +123,27 @@ class NotificationService:
         template_name: str,
         context: dict[str, Any],
         user_id: int | None = None,
+        *,
+        actor_user_id: int | None = None,
+        recipient_user_id: int | None = None,
     ) -> Notification | None:
-        """Shared acceptance sequence (preferences -> rate limit -> outbox enqueue)."""
-        if user_id and template_name not in AUTH_CRITICAL_TEMPLATES:
-            if not await self.should_send_notification(user_id, template_name):
+        """Shared acceptance sequence (preferences -> rate limit -> outbox enqueue).
+
+        P0-C (28.1): Separates ``actor_user_id`` (audit/history attribution on
+        the ``Notification`` row) from ``recipient_user_id`` (the sole subject
+        of preference and quiet-hour checks). Legacy callers passing only
+        ``user_id`` retain self-notification semantics.
+        """
+        attribution_user_id = actor_user_id if actor_user_id is not None else user_id
+        preference_user_id = (
+            recipient_user_id if (recipient_user_id is not None or actor_user_id is not None) else user_id
+        )
+
+        if preference_user_id and template_name not in AUTH_CRITICAL_TEMPLATES:
+            if not await self.should_send_notification(preference_user_id, template_name):
                 logger.info(
                     "notification_skipped_by_user_preferences",
-                    user_id=user_id,
+                    user_id=preference_user_id,
                     template_name=template_name,
                 )
                 return None
@@ -147,7 +161,7 @@ class NotificationService:
             )
             notification = Notification(
                 tenant_id=tenant_id,
-                user_id=user_id,
+                user_id=attribution_user_id,
                 template_name=template_name,
                 to_email=to_email,
                 subject=f"Rate limited: {template_name}",
@@ -159,7 +173,7 @@ class NotificationService:
             await self.db.commit()
             raise RateLimitExceededError(f"Rate limit exceeded: {limit_reason}", retry_after=retry_after)
 
-        return await self._create_and_enqueue(tenant_id, to_email, template_name, context, user_id)
+        return await self._create_and_enqueue(tenant_id, to_email, template_name, context, attribution_user_id)
 
     async def send_email(
         self,
@@ -168,8 +182,21 @@ class NotificationService:
         template_name: str,
         context: dict[str, Any],
         user_id: int | None = None,
+        *,
+        actor_user_id: int | None = None,
+        recipient_user_id: int | None = None,
     ) -> Notification | None:
-        return await self._accept_notification(tenant_id, to_email, template_name, context, user_id)
+        if actor_user_id is None and recipient_user_id is None:
+            return await self._accept_notification(tenant_id, to_email, template_name, context, user_id)
+        return await self._accept_notification(
+            tenant_id,
+            to_email,
+            template_name,
+            context,
+            user_id,
+            actor_user_id=actor_user_id,
+            recipient_user_id=recipient_user_id,
+        )
 
     async def mark_sent(self, notification_id: UUID) -> None:
         await mark_notification_sent(self.db, notification_id)

@@ -5,7 +5,7 @@ import anyio
 from src.app.core.config import EnvironmentOption, Settings
 from src.app.core.db.database import Base, get_async_engine
 from src.app.core.logger import get_logger
-from src.app.core.redis_provider import close_redis_pool
+from src.app.core.redis_provider import close_queue_pool, close_redis_pool
 from src.app.core.runtime import StartupPhase, compose_phases
 from src.app.core.utils import queue
 
@@ -74,28 +74,31 @@ async def create_redis_cache_pool() -> None:
 
 
 async def close_redis_cache_pool() -> None:
-    """Close the shared Redis cache client and clear its global slots.
+    """Close the shared Redis cache client, disconnect pools, and clear global slots.
 
-    Thin lifespan hook (P1-#3): teardown lives in the provider; see
-    :func:`redis_provider.shutdown`.
+    Thin lifespan hook (P1-#3, P0-A 31.1): teardown disconnects the underlying
+    connection pool because redis-py sets ``auto_close_connection_pool=False``
+    on clients constructed with an explicit ``connection_pool``.
     """
     import src.app.core.utils.cache as _cache
 
     if _cache.client is not None:
         # Use aclose() for proper async cleanup if available (redis-py 5.0+)
-        if hasattr(_cache.client, "aclose"):
-            await _cache.client.aclose()  # type: ignore[attr-defined]
+        aclose = getattr(_cache.client, "aclose", None)
+        if callable(aclose):
+            await aclose()
         else:
             await _cache.client.close()
         _cache.client = None
     _cache.pool = None
+    await close_redis_pool()
 
 
 # -------------- queue --------------
 async def create_redis_queue_pool() -> None:
-    """Initialize ARQ queue pool (reuses the shared connection pool).
+    """Initialize ARQ queue pool using the dedicated redis_queue connection pool.
 
-    Thin lifespan hook (P1-#3): construction lives in the provider —
+    Thin lifespan hook (P1-#3, P0-A 31.2): construction lives in the provider —
     :func:`redis_provider.create_arq_pool` is the single construction seam
     (K1: unified ARQ wire serializers via arq_adapter.get_arq_pool_kwargs).
     """
@@ -106,10 +109,11 @@ async def create_redis_queue_pool() -> None:
 
 
 async def close_redis_queue_pool() -> None:
-    """Close ARQ queue pool."""
+    """Close ARQ queue client and disconnect its dedicated connection pool."""
     if queue.pool is not None:
         await queue.pool.close()
         queue.pool = None
+    await close_queue_pool()
 
 
 # -------------- application --------------

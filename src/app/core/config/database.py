@@ -1,6 +1,7 @@
 """R2-03: settings split from core/config.py — database domain."""
 
 import os
+from urllib.parse import quote
 
 from pydantic import BaseModel, Field, SecretStr, ValidationInfo, computed_field, field_validator
 from pydantic_settings import BaseSettings
@@ -143,11 +144,9 @@ class PostgresSettings(DatabaseConfigMixin, BaseSettings):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def POSTGRES_URI(self) -> str:
-        password = self.POSTGRES_PASSWORD.get_secret_value() if self.POSTGRES_PASSWORD else ""
-        if password:
-            import urllib.parse
-
-            password = urllib.parse.quote_plus(password)
-        credentials = f"{self.POSTGRES_USER}:{password}"
+        encoded_user = quote(self.POSTGRES_USER, safe="")
+        raw_password = self.POSTGRES_PASSWORD.get_secret_value() if self.POSTGRES_PASSWORD else ""
+        encoded_password = quote(raw_password, safe="") if raw_password else ""
+        credentials = f"{encoded_user}:{encoded_password}" if encoded_password else encoded_user
         location = f"{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
         return f"{credentials}@{location}"

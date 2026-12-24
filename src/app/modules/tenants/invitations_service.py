@@ -5,7 +5,6 @@ from __future__ import annotations
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import quote
 from uuid import UUID
 
 from sqlalchemy import func, or_, select, update
@@ -202,12 +201,12 @@ class TenantInvitationService:
                 "email", message="An active invitation already exists for this email."
             ) from exc
 
-        # P1-5 (11.3): Stage the invitation email inside the SAME ACID
-        # transaction via the transactional outbox (`db=self.db`) BEFORE commit
-        # so a notification staging failure rolls back the invitation instead of
-        # stranding an undelivered pending invite.
-        frontend_url = (settings.app.FRONTEND_URL or "").rstrip("/")
-        invite_url = f"{frontend_url}/accept-invitation?token={quote(raw_token, safe='')}"
+        # P1-5 (11.3) + P0-C (42.2): Stage the invitation email inside the SAME ACID
+        # transaction via the transactional outbox (`db=self.db`) BEFORE commit,
+        # using actor_user_id (not recipient preferences) and normalized URL encoding.
+        from src.app.core.events.notifications import build_frontend_token_url
+
+        invite_url = build_frontend_token_url(settings.app.FRONTEND_URL, "/accept-invitation", raw_token)
         committed = False
         try:
             await request_notification(
@@ -221,6 +220,8 @@ class TenantInvitationService:
                 },
                 tenant_id=str(tenant_id),
                 user_id=inviter_user_id,
+                actor_user_id=inviter_user_id,
+                recipient_user_id=None,
                 db=self.db,
                 idempotency_key=f"invitation:{invitation.id}",
             )

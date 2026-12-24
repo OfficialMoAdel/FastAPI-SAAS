@@ -404,6 +404,21 @@ class MFAService:
         )
         mfa_method.backup_codes = backup_codes_hashed
 
+        # P0-C (42.1): Stage auth.mfa.enabled webhook event atomically via outbox
+        # before adding mfa_method (same transaction, committed below).
+        from src.app.core.events import EventPriority, enqueue_outbox_event
+
+        await enqueue_outbox_event(
+            db,
+            event_name="auth.mfa.enabled",
+            payload={
+                "user_id": user_id,
+                "tenant_id": str(owner_tenant),
+                "method": "totp",
+            },
+            tenant_id=owner_tenant,
+            priority=EventPriority.NORMAL,
+        )
         db.add(mfa_method)
         try:
             await db.commit()
@@ -817,13 +832,28 @@ class MFAService:
             redis_client=get_redis(),
         )
 
-        # Delete MFA method
-        await crud_mfa_methods.delete(db=db, id=mfa_method_dict["id"])
+        # Delete MFA method and stage auth.mfa.disabled webhook event (P0-C 42.1)
+        await crud_mfa_methods.delete(db=db, id=mfa_method_dict["id"], commit=False)
+        tenant_id = user.get("tenant_id")
+        if tenant_id is not None:
+            from src.app.core.events import EventPriority, enqueue_outbox_event
+
+            await enqueue_outbox_event(
+                db,
+                event_name="auth.mfa.disabled",
+                payload={
+                    "user_id": user_id,
+                    "tenant_id": str(tenant_id),
+                    "method": "totp",
+                },
+                tenant_id=tenant_id,
+                priority=EventPriority.NORMAL,
+            )
+        await db.commit()
 
         logger.info("mfa_disabled", user_id=user_id)
 
         # Audit log: MFA disabled
-        tenant_id = user.get("tenant_id")
         await audit(
             action=MFA_ACTION_DISABLE,
             entity_type="mfa",

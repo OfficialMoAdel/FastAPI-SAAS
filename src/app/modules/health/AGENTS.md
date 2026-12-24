@@ -44,10 +44,12 @@ async def health() -> HealthCheck:
 @router.get("/ready", response_model=ReadyCheck)
 async def ready(
     response: Response,
-    redis: Annotated[Redis, Depends(async_get_redis)],
     db: Annotated[AsyncSession, Depends(async_get_db)],
 ) -> ReadyCheck:
-    """Readiness: every required dependency must be healthy.
+    """Readiness: every enabled dependency must be healthy (intentionally disabled
+    Redis cache/queue report ``disabled`` and stay ready; uninitialized-while-enabled
+    reports ``degraded`` -> 503). Never injects ``Depends(async_get_redis)`` so an
+    unavailable Redis client returns 503 instead of 500.
 
     The 503 is carried on `response.status_code` — returning a
     `JSONResponse` would bypass FastAPI's response-model serialization

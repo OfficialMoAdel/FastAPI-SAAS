@@ -385,9 +385,10 @@ def import_l1_core_owner_modules() -> None:
     from src.app.core.resilience import registry as _cb_registry
     from src.app.core.security import auto_ban as _auto_ban
     from src.app.core.security import rate_limit_cache as _rate_limit_cache
+    from src.app.core.security import runtime_config as _runtime_config
     from src.app.core.tenancy import cache as _tenancy_cache
 
-    _ = (_ip_rules, _rbac_deps, _cb_registry, _auto_ban, _rate_limit_cache, _tenancy_cache)
+    _ = (_ip_rules, _rbac_deps, _cb_registry, _auto_ban, _rate_limit_cache, _runtime_config, _tenancy_cache)
 
 
 __all__ = [

@@ -15,7 +15,7 @@ from src.app.modules.tenants.schemas import TenantCreate, TenantUpdate
 from src.app.modules.tiers.models import Tier
 from src.app.modules.tiers.schemas import TierCreate, TierUpdate
 from src.app.modules.users.models import User
-from src.app.modules.users.schemas import UserCreate, UserCreateInternal, UserUpdate
+from src.app.modules.users.schemas import UserCreate, UserUpdate, UserUpdateInternal
 
 
 def _sync_hash_password(password: str) -> str:
@@ -59,7 +59,7 @@ def register_admin_views(admin: CRUDAdmin) -> None:
         model=User,
         create_schema=UserCreate,
         update_schema=UserUpdate,
-        update_internal_schema=UserCreateInternal,
+        update_internal_schema=UserUpdateInternal,
         password_transformer=password_transformer,
         allowed_actions={"view", "create", "update"},
     )

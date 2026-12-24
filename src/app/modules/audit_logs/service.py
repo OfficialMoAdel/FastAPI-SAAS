@@ -19,6 +19,7 @@ from src.app.core.json_utils import json_dumps
 from src.app.core.pagination import build_keyset_response, paginate_keyset
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.core.utils import cache as redis_cache
+from src.app.core.utils.ip_utils import sanitize_ip_for_db
 from src.app.modules.audit_logs.models import AuditLog
 from src.app.modules.audit_logs.schemas import AuditExportCriteria
 from src.app.modules.audit_logs.trail import AuditGuarantee, audit, system_tenant_id
@@ -318,7 +319,7 @@ class AuditLogService:
             entity_type=entity_type,
             entity_id=entity_id,
             details=details or {},
-            ip_address=ip_address,
+            ip_address=sanitize_ip_for_db(ip_address),
             user_agent=user_agent,
         )
 
@@ -620,7 +621,7 @@ async def _direct_insert_log(log_data: dict[str, Any]) -> None:
                 entity_type=log_data.get("entity_type"),
                 entity_id=str(raw_entity_id) if raw_entity_id is not None else None,
                 details=raw_details if raw_details is not None else {},
-                ip_address=log_data.get("ip_address"),
+                ip_address=sanitize_ip_for_db(log_data.get("ip_address")),
                 user_agent=log_data.get("user_agent"),
             )
             # F14 (cont.): created_at is stamped by trail.audit(), but a direct caller
@@ -701,7 +702,7 @@ async def flush_audit_log_buffer(max_flush_per_run: int | None = None, db: Async
                 "entity_id": str(data["entity_id"]) if data.get("entity_id") is not None else None,
                 "user_id": user_id_val,
                 "details": data.get("details", {}),
-                "ip_address": data.get("ip_address"),
+                "ip_address": sanitize_ip_for_db(data.get("ip_address")),
                 "user_agent": data.get("user_agent"),
             }
             if data.get("created_at"):

@@ -84,14 +84,12 @@ class EmailVerificationService:
                 # Create verification token
                 token_model = EmailVerificationToken(user_id=user_id, token=hashed_token, tenant_id=tenant_id_val)
                 db.add(token_model)
-                await db.commit()
-                await db.refresh(token_model)
 
-                verification_link = f"{settings.app.FRONTEND_URL}/verify-email?token={raw_token}"
+                # P0-C (42.2): Stage verification email inside the same ACID
+                # transaction via outbox (db=db) before commit, with normalized URL.
+                from src.app.core.events.notifications import build_frontend_token_url, request_notification
 
-                # Standardized notification dispatch via event bus outbox seam
-                from src.app.core.events.notifications import request_notification
-
+                verification_link = build_frontend_token_url(settings.app.FRONTEND_URL, "/verify-email", raw_token)
                 await request_notification(
                     to_email=email,
                     template_name="email_verification",
@@ -99,9 +97,12 @@ class EmailVerificationService:
                         "username": user_name,
                         "verification_link": verification_link,
                     },
-                    tenant_id=user_tenant,
+                    tenant_id=tenant_id_val,
                     user_id=user_id,
+                    db=db,
                 )
+                await db.commit()
+                await db.refresh(token_model)
 
         # P1-3 (14.3): Enforce shared monotonic minimum duration across ALL branches.
         remaining = (started + min_duration_s) - time.monotonic()

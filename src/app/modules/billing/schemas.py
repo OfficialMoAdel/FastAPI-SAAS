@@ -188,9 +188,10 @@ class PricingCreate(BaseCreate):
 
 
 class PricingCreateInternal(PricingCreate):
-    """Internal schema for creating a pricing tier with product_id."""
+    """Internal schema for creating a pricing tier with product_id and tenant_id (P0-C 39.1)."""
 
     product_id: int
+    tenant_id: UUID
 
 
 class PricingUpdate(BaseUpdate):

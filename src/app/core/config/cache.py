@@ -1,5 +1,7 @@
 """R2-03: settings split from core/config.py — cache domain."""
 
+from urllib.parse import quote
+
 from pydantic import Field, SecretStr, computed_field
 from pydantic_settings import BaseSettings
 
@@ -26,7 +28,8 @@ class RedisCacheSettings(BaseSettings):
     @property
     def REDIS_CACHE_URL(self) -> str:
         if self.REDIS_CACHE_PASSWORD:
-            return f"redis://:{self.REDIS_CACHE_PASSWORD.get_secret_value()}@{self.REDIS_CACHE_HOST}:{self.REDIS_CACHE_PORT}"
+            encoded_password = quote(self.REDIS_CACHE_PASSWORD.get_secret_value(), safe="")
+            return f"redis://:{encoded_password}@{self.REDIS_CACHE_HOST}:{self.REDIS_CACHE_PORT}"
         return f"redis://{self.REDIS_CACHE_HOST}:{self.REDIS_CACHE_PORT}"
 
 

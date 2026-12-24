@@ -412,37 +412,12 @@ def circuit_breaker(
     ) -> Callable[..., Coroutine[Any, Any, T]]:
         @wraps(func)
         async def wrapper(*args: Any, **kwargs: Any) -> T:
-            from src.app.core.config import settings
-
-            state = breaker.state  # Fast path: no lock
-            probe_token: int | None = None
-
-            # P4-1: double-check under the lock so a state flip between the
-            # lock-free read and the lock is not acted on.
-            if settings.r1_unified.CIRCUIT_BREAKER_USE_DOUBLE_CHECK:
-                if state == CircuitState.OPEN:
-                    async with breaker._get_lock():
-                        if breaker.state == CircuitState.OPEN:
-                            raise CircuitBreakerOpen(breaker.name, breaker.recovery_remaining_seconds())
-                        state = breaker.state
-
-                # HALF_OPEN needs the lock: exactly one probe may pass.
-                if state == CircuitState.HALF_OPEN:
-                    async with breaker._get_lock():
-                        if breaker.state == CircuitState.HALF_OPEN:
-                            # Without this gate every concurrent HALF_OPEN
-                            # caller probes at once, defeating the breaker.
-                            probe_token = breaker.try_acquire_probe()
-                            if probe_token is None:
-                                raise CircuitBreakerOpen(breaker.name, breaker.recovery_remaining_seconds())
-                            # try_acquire_probe stamps the lease, so this claim
-                            # cannot be mistaken for a stale one.
-                        elif breaker.state == CircuitState.OPEN:
-                            raise CircuitBreakerOpen(breaker.name, breaker.recovery_remaining_seconds())
-            else:
-                # Original path (fallback)
-                if state == CircuitState.OPEN:
-                    raise CircuitBreakerOpen(breaker.name, breaker.recovery_remaining_seconds())
+            # P0-A (40.2): Route unconditionally through single-flight admission
+            # so HALF_OPEN never suffers a thundering herd regardless of legacy
+            # double-check feature flags.
+            allowed, probe_token = await breaker.allow_single_flight_with_claim()
+            if not allowed:
+                raise CircuitBreakerOpen(breaker.name, breaker.recovery_remaining_seconds())
 
             try:
                 result = await func(*args, **kwargs)
@@ -452,16 +427,10 @@ def circuit_breaker(
                 await breaker.record_failure(e, probe_token)
                 raise
             except BaseException:
-                # D6: a CANCELLED call is a BaseException, so the arm above
-                # never runs and the HALF_OPEN probe slot would stay claimed
-                # for the life of the process. Every later HALF_OPEN caller
-                # would then be rejected with CircuitBreakerOpen — for the
-                # DB breaker, 503 for all traffic until a restart.
-                # Only clear a probe THIS call claimed: a CLOSED call that did
-                # not claim one must not clear a probe claimed by another
-                # caller after the state flipped.
+                # D6 + P0-A (40.2): Release synchronously without an await point
+                # so a double-cancellation cannot leak the HALF_OPEN probe lease.
                 if probe_token is not None:
-                    await breaker.clear_probe_async(probe_token)
+                    breaker.release_probe(probe_token)
                 raise
 
         return wrapper

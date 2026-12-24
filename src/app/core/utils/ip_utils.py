@@ -59,6 +59,18 @@ def _normalize_ip(ip_str: str) -> str | None:
     return addr.compressed
 
 
+def sanitize_ip_for_db(ip: str | None) -> str | None:
+    """Return a canonical IPv4/IPv6 string for PostgreSQL INET columns, or None (P0-A 37.2).
+
+    Non-IP sentinel strings (e.g. ``"unknown"``, ``"testclient"``, or malformed
+    proxy headers) return ``None`` instead of triggering ``asyncpg.DataError``
+    on ``INET`` columns such as ``audit_logs.ip_address`` and ``magic_links.ip_address``.
+    """
+    if not ip:
+        return None
+    return _normalize_ip(ip)
+
+
 @lru_cache(maxsize=2048)
 def _is_ip_in_trusted_networks(ip_str: str) -> bool:
     """Check if an IP is within any trusted network (network-only check, cached).

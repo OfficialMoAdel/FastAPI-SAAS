@@ -139,14 +139,17 @@ def test_pagination_params_clamps_when_constructed_directly() -> None:
 
 
 async def test_validation_errors_use_the_standard_envelope(async_client: AsyncClient) -> None:
-    """A 422 is FastAPI's standard `detail` envelope, not a custom shape.
+    """A 422 uses the platform's standardized error envelope (P0-C 35.1).
 
-    Clients branch on this shape, so a handler that reformatted it would be
-    a breaking change that no status-code assertion would catch.
+    RequestValidationError is registered alongside pydantic.ValidationError so
+    every 422 returns ``{"error": {"code": "VALIDATION_ERROR", ...}}``.
     """
     response = await async_client.get("/api/v1/users", params={"page": 0})
 
     assert response.status_code == 422
     body = response.json()
     assert isinstance(body, dict), f"unexpected 422 body type: {type(body).__name__}"
-    assert "detail" in body, f"422 body has no 'detail' key: {body}"
+    assert "error" in body, f"422 body missing standard 'error' envelope: {body}"
+    assert body["error"]["code"] == "VALIDATION_ERROR"
+    assert isinstance(body["error"]["details"]["fields"], list)
+    assert len(body["error"]["details"]["fields"]) >= 1

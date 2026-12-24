@@ -8,7 +8,7 @@ from redis.asyncio import ConnectionPool
 
 from src.app.core import setup
 from src.app.core.config import AppSettings, CryptSettings
-from src.app.core.redis_provider import close_redis_pool, get_redis_pool
+from src.app.core.redis_provider import close_redis_pool, get_queue_pool, get_redis_pool
 
 # ==================== Config Secrets ====================
 
@@ -60,17 +60,23 @@ def mock_redis():
 
 @pytest.mark.asyncio
 async def test_redis_factory_singleton():
-    """Verify that get_redis_pool returns the same instance."""
+    """Verify cache pool (decode_responses=True) and queue pool (False) are distinct singletons (P0-A 31.1/31.2)."""
     # Reset factory state
     await close_redis_pool()
 
     pool1 = await get_redis_pool()
     pool2 = await get_redis_pool()
+    queue_pool1 = await get_queue_pool()
+    queue_pool2 = await get_queue_pool()
 
     assert pool1 is pool2
+    assert queue_pool1 is queue_pool2
+    assert pool1 is not queue_pool1
     assert isinstance(pool1, ConnectionPool)
-    # Check decode_responses is False (bytes mode) for ARQ compatibility
-    assert pool1.connection_kwargs.get("decode_responses") is False
+    assert isinstance(queue_pool1, ConnectionPool)
+    # P0-A (31.1/31.2): cache pool decodes to str; dedicated ARQ queue pool stays in bytes mode
+    assert pool1.connection_kwargs.get("decode_responses") is True
+    assert queue_pool1.connection_kwargs.get("decode_responses") is False
 
     await close_redis_pool()
     assert getattr(get_redis_pool, "_pool", None) is None
@@ -78,7 +84,7 @@ async def test_redis_factory_singleton():
 
 @pytest.mark.asyncio
 async def test_setup_uses_shared_pool():
-    """Verify setup delegates to the provider, which uses the shared pool for both cache and queue."""
+    """Verify setup delegates to the provider's dedicated cache and queue pools (P0-A 31.1/31.2)."""
     from src.app.core.utils import cache as cache_module
     from src.app.core.utils import queue as queue_module
 
@@ -87,38 +93,41 @@ async def test_setup_uses_shared_pool():
     cache_module.pool = None
     queue_module.pool = None
 
-    mock_pool = Mock(spec=ConnectionPool)
+    mock_cache_pool = Mock(spec=ConnectionPool)
+    mock_queue_pool = Mock(spec=ConnectionPool)
 
     try:
-        # P1-#3: construction lives in redis_provider — patch the provider seam
+        # P1-#3 + P0-A (31.1/31.2): construction lives in redis_provider with separate cache & queue pools
         with (
             patch("src.app.core.redis_provider.get_redis_pool", new_callable=AsyncMock) as mock_get_pool,
+            patch("src.app.core.redis_provider.get_queue_pool", new_callable=AsyncMock) as mock_get_queue_pool,
             patch("src.app.core.redis_provider.Redis") as mock_redis_cls,
             patch("src.app.core.redis_provider.ArqRedis") as mock_arq_cls,
         ):
-            mock_get_pool.return_value = mock_pool
+            mock_get_pool.return_value = mock_cache_pool
+            mock_get_queue_pool.return_value = mock_queue_pool
 
             # Run creation (thin setup delegates into the provider)
             await setup.create_redis_cache_pool()
             await setup.create_redis_queue_pool()
 
-            # Verify provider pool factory called once per client
-            assert mock_get_pool.call_count == 2
+            # Verify each pool factory called once for its respective client
+            assert mock_get_pool.call_count == 1
+            assert mock_get_queue_pool.call_count == 1
 
             # Verify cache client creation
-            # cache.client = Redis(connection_pool=pool, decode_responses=True)
-            mock_redis_cls.assert_called_with(connection_pool=mock_pool, decode_responses=True)
+            mock_redis_cls.assert_called_with(connection_pool=mock_cache_pool, decode_responses=True)
 
-            # Verify queue client creation
-            # K1: queue.pool = ArqRedis(connection_pool=pool, job_serializer=..., job_deserializer=...)
+            # Verify queue client creation uses the dedicated bytes-mode queue pool + K1 JSON serializers
             call_kwargs = mock_arq_cls.call_args.kwargs
-            assert call_kwargs["connection_pool"] is mock_pool
+            assert call_kwargs["connection_pool"] is mock_queue_pool
             assert "job_serializer" in call_kwargs, "web-side pool must serialize jobs with JSON (K1)"
             assert "job_deserializer" in call_kwargs, "worker expects JSON-encoded job payloads"
 
-            # Verify same pool used + installed into legacy globals via set_clients
-            assert cache_module.pool is mock_pool
+            # Verify installed into legacy globals via set_clients
+            assert cache_module.pool is mock_cache_pool
             assert cache_module.client is mock_redis_cls.return_value
+            assert queue_module.pool is mock_arq_cls.return_value
     finally:
         # Restore globals so mock instances don't leak into other tests
         cache_module.client = None

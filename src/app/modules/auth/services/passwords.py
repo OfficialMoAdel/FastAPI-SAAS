@@ -194,28 +194,33 @@ class PasswordLifecycleService:
         if user:
             raw_token = generate_reset_token()
             hashed_token = hash_token(raw_token)
+            valid_minutes = 60
             # Create password reset token (expires in 1 hour)
             reset_token = PasswordResetToken(user_id=user["id"], token=hashed_token, tenant_id=user["tenant_id"])
             db.add(reset_token)
-            await db.commit()
-            await db.refresh(reset_token)
 
-            logger.info("Password reset token created", user_id=user["id"], token_id=reset_token.id)
+            # P0-C (42.2): Stage password-reset email in the SAME transaction via
+            # transactional outbox (db=db) before commit, pass valid_minutes for
+            # password_reset.html.jinja2, and normalize/quote the reset link.
+            from src.app.core.events.notifications import build_frontend_token_url, request_notification
 
-            reset_link = f"{settings.app.FRONTEND_URL}/reset-password?token={raw_token}"
-            # Standardized notification dispatch via outbox seam
-            from src.app.core.events.notifications import request_notification
-
+            reset_link = build_frontend_token_url(settings.app.FRONTEND_URL, "/reset-password", raw_token)
             await request_notification(
                 to_email=email,
                 template_name="password_reset",
                 context={
                     "reset_link": reset_link,
                     "username": user["username"],
+                    "valid_minutes": valid_minutes,
                 },
                 tenant_id=str(user["tenant_id"]) if user.get("tenant_id") else None,
                 user_id=user["id"],
+                db=db,
             )
+            await db.commit()
+            await db.refresh(reset_token)
+
+            logger.info("Password reset token created", user_id=user["id"], token_id=reset_token.id)
         else:
             # Equalize CPU cost for token generation without emitting fake emails.
             raw_token = generate_reset_token()

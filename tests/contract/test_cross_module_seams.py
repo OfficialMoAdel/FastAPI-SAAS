@@ -269,7 +269,22 @@ class TestBusSurface:
             "If a handler was added or removed, update the count and "
             "DEAD_SUBSCRIPTION_CEILING together."
         )
-        assert published == {"auth.login_issued", "notification.request", "tenant.offboarded", "user.created"}, (
+        expected_published = {
+            "api_key.created",
+            "api_key.deleted",
+            "auth.login",
+            "auth.login_issued",
+            "auth.logout",
+            "auth.mfa.disabled",
+            "auth.mfa.enabled",
+            "notification.request",
+            "sso.login",
+            "tenant.offboarded",
+            "user.created",
+            "user.deleted",
+            "user.updated",
+        }
+        assert published == expected_published, (
             f"publication scan found {sorted(published)}; the bus's own failure mode is "
             "silence, so an empty or partial scan measures nothing"
         )

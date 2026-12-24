@@ -147,7 +147,10 @@ async def test_generate_text_success(provider):
         mock_post.assert_awaited_once()
         kwargs = mock_post.call_args[1]
         assert kwargs["json"]["model"] == "llama2"
-        assert kwargs["json"]["system"] == "Sys"
+        # P0-C (29.1): Ollama /api/chat takes system prompt as the first message, not top-level "system".
+        assert "system" not in kwargs["json"]
+        assert kwargs["json"]["messages"][0] == {"role": "system", "content": "Sys"}
+        assert kwargs["json"]["messages"][1] == {"role": "user", "content": "Hi"}
 
 
 @pytest.mark.asyncio

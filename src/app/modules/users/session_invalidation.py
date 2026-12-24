@@ -137,7 +137,28 @@ async def _extract_user_records(
             )
         else:
             result = await db.execute(stmt)
-        rows = list(result.all())
+        rows: list[Any] = list(result.all())
+        if tenant_id is not None:
+            found_ids = {getattr(r, "id", None) for r in rows}
+            missing_ids = [uid for uid in user_ids if uid not in found_ids]
+            if missing_ids:
+                # P0-B (26.1): Include Multi-Org members holding an active
+                # TenantMembership in ``tenant_id`` whose home User.tenant_id differs.
+                from src.app.core.db.rls import bypass_rls
+                from src.app.modules.tenants.models import TenantMembership
+
+                member_stmt = (
+                    select(User.id, User.email, User.username, User.tenant_id, User.token_version)
+                    .join(TenantMembership, TenantMembership.user_id == User.id)
+                    .where(
+                        User.id.in_(missing_ids),
+                        TenantMembership.tenant_id == tenant_id,
+                        TenantMembership.status == "active",
+                    )
+                )
+                async with bypass_rls(db, reason="Multi-org session invalidation member lookup"):
+                    member_res = await db.execute(member_stmt)
+                    rows.extend(member_res.all())
         return rows, user_ids, True
 
     extracted_users: list[Any] = []
@@ -322,6 +343,105 @@ async def _fetch_fresh_token_versions(
         return {}
 
 
+def _partition_member_ids(
+    extracted_users: list[Any],
+    affected_ids: list[Any],
+    tenant_id: Any,
+) -> tuple[list[Any], list[Any]]:
+    """Split affected user IDs into home-tenant vs Multi-Org external member IDs (P0-B 26.1)."""
+    if tenant_id is None:
+        return list(affected_ids), []
+    local_ids: list[Any] = []
+    external_ids: list[Any] = []
+    for rec in extracted_users:
+        uid = rec.get("id") if isinstance(rec, dict) else getattr(rec, "id", None)
+        rec_tid = rec.get("tenant_id") if isinstance(rec, dict) else getattr(rec, "tenant_id", None)
+        if uid is None:
+            continue
+        if rec_tid is None or str(rec_tid) == str(tenant_id):
+            local_ids.append(uid)
+        else:
+            external_ids.append(uid)
+    if not local_ids and not external_ids:
+        return list(affected_ids), []
+    return local_ids, external_ids
+
+
+async def _bump_token_versions(
+    db: AsyncSession,
+    extracted_users: list[Any],
+    affected_ids: list[Any],
+    tenant_id: Any,
+) -> dict[Any, int] | None:
+    """Atomically increment ``token_version`` for both home-tenant and Multi-Org members."""
+    from src.app.modules.users.models import User
+
+    local_ids, external_ids = _partition_member_ids(extracted_users, affected_ids, tenant_id)
+    merged_fresh: dict[Any, int] = {}
+    all_returning_parsed = True
+    total_bumped_rows = 0
+    any_rowcount_int = False
+
+    if local_ids:
+        update_stmt = (
+            sa_update(User)
+            .where(User.id.in_(local_ids))
+            .values(token_version=User.token_version + 1)
+            .returning(User.id, User.token_version)
+        )
+        if tenant_id is not None:
+            from src.app.core.tenancy.scope import ExplicitTenant
+
+            local_res = await execute_scoped(
+                update_stmt,
+                db=db,
+                model=User,
+                scope=ExplicitTenant(tenant_id=tenant_id, reason="users:token_version_bump"),
+            )
+        else:
+            local_res = await db.execute(update_stmt)
+        rc = getattr(local_res, "rowcount", None)
+        if isinstance(rc, int):
+            any_rowcount_int = True
+            total_bumped_rows += rc
+        parsed_local = _parse_returning_versions(local_res)
+        if parsed_local is None:
+            all_returning_parsed = False
+        else:
+            merged_fresh.update(parsed_local)
+
+    if external_ids:
+        from src.app.core.db.rls import bypass_rls
+
+        ext_stmt = (
+            sa_update(User)
+            .where(User.id.in_(external_ids))
+            .values(token_version=User.token_version + 1)
+            .returning(User.id, User.token_version)
+        )
+        async with bypass_rls(db, reason="Multi-org member token_version bump on workspace mutation"):
+            ext_res = await db.execute(ext_stmt)
+        rc = getattr(ext_res, "rowcount", None)
+        if isinstance(rc, int):
+            any_rowcount_int = True
+            total_bumped_rows += rc
+        parsed_ext = _parse_returning_versions(ext_res)
+        if parsed_ext is None:
+            all_returning_parsed = False
+        else:
+            merged_fresh.update(parsed_ext)
+
+    if any_rowcount_int and total_bumped_rows == 0:
+        from src.app.shared.exceptions import ModelNotFoundError
+
+        logger.warning("session_invalidation_zero_row_bump", affected_ids=affected_ids)
+        raise ModelNotFoundError("User", affected_ids[0] if len(affected_ids) == 1 else affected_ids)
+
+    if all_returning_parsed and merged_fresh:
+        return merged_fresh
+    return await _fetch_fresh_token_versions(db, affected_ids, None if external_ids else tenant_id)
+
+
 async def invalidate_user_sessions(
     db: AsyncSession,
     users: Any,
@@ -357,6 +477,12 @@ async def invalidate_user_sessions(
 
     extracted_users, affected_ids, is_raw_id = await _extract_user_records(db, users_list, tenant_id)
     if not extracted_users:
+        # P0-B (26.1): Never silently discard caller-staged DB mutations or skip
+        # permission cache flushes when no local/member user rows resolved.
+        if commit:
+            await db.commit()
+        if flush_permissions and affected_ids:
+            await _flush_permissions(affected_ids, tenant_id)
         return
 
     # 1. SQL bump if credential/security affecting
@@ -364,50 +490,7 @@ async def invalidate_user_sessions(
 
     fresh_token_versions: dict[Any, int] | None = None
     if bump and affected_ids and explicit_token_version is None:
-        from src.app.modules.users.models import User
-
-        # P2-D: RETURNING returns the post-bump values in the same round
-        # trip, eliminating the legacy re-SELECT below when the dialect
-        # (asyncpg, sqlite >= 3.35) supports it.
-        update_stmt = (
-            sa_update(User)
-            .where(User.id.in_(affected_ids))
-            .values(token_version=User.token_version + 1)
-            .returning(User.id, User.token_version)
-        )
-        if tenant_id is not None:
-            # Optional-by-contract scoping (see _fetch_fresh_token_versions):
-            # RBAC callers always pass their tenant; None = caller owns it.
-            from src.app.core.tenancy.scope import ExplicitTenant
-
-            result = await execute_scoped(
-                update_stmt,
-                db=db,
-                model=User,
-                scope=ExplicitTenant(tenant_id=tenant_id, reason="users:token_version_bump"),
-            )
-        else:
-            result = await db.execute(update_stmt)
-        # Rowcount guard: a 0-row bump (wrong tenant / deleted user) must not
-        # proceed to cache-invalidate, or Redis and DB silently diverge.
-        # Never rollback the caller's session or return silent success here:
-        # callers staged domain writes (commit=False) before this seam, so a
-        # silent return would report success while discarding their write.
-        rowcount = getattr(result, "rowcount", None)
-        if isinstance(rowcount, int) and rowcount == 0:
-            from src.app.shared.exceptions import ModelNotFoundError
-
-            logger.warning("session_invalidation_zero_row_bump", affected_ids=affected_ids)
-            raise ModelNotFoundError("User", affected_ids[0] if len(affected_ids) == 1 else affected_ids)
-        # 1B: read back the fresh post-bump versions so the cache delegate
-        # never seeds Redis with a stale old+1 guess. P2-D: the UPDATE
-        # RETURNing rows carry the fresh values; the legacy re-SELECT only
-        # runs when no rows were returned (dialect without RETURNING or
-        # test double).
-        if explicit_token_version is None:
-            fresh_token_versions = _parse_returning_versions(result)
-            if fresh_token_versions is None:
-                fresh_token_versions = await _fetch_fresh_token_versions(db, affected_ids, tenant_id)
+        fresh_token_versions = await _bump_token_versions(db, extracted_users, affected_ids, tenant_id)
 
     # 2. Atomic DB commit if requested
     if commit:

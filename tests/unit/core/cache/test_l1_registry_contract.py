@@ -39,6 +39,7 @@ _EXPECTED_CHANNELS = frozenset(
         "ip_status_l1",
         "rate_limit_policy_l1",
         "rbac_roles_l1",
+        "security_runtime_config",
         "stripe_api_key_l1",
         "tenant_l1",
     }

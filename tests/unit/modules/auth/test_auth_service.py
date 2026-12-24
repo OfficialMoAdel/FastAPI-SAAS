@@ -491,7 +491,6 @@ class TestAuthServiceEmailFlows:
 
         with (
             patch("src.app.modules.auth.services.passwords.UserDirectory") as mock_get_service,
-            patch("src.app.core.events.notifications.event_bus.publish", new_callable=AsyncMock) as mock_publish,
             patch("src.app.modules.auth.services.passwords.PasswordResetToken") as mock_token_model,
             patch("src.app.modules.auth.services.passwords.settings") as mock_settings,
         ):
@@ -501,7 +500,8 @@ class TestAuthServiceEmailFlows:
             mock_settings.app.FRONTEND_URL = "http://test-frontend"
             mock_settings.FRONTEND_URL = "http://test-frontend"
             # Mock the session.add and commit behavior
-            mock_db.add = MagicMock()
+            added_rows: list[object] = []
+            mock_db.add = MagicMock(side_effect=added_rows.append)
             mock_db.commit = AsyncMock()
             mock_db.refresh = AsyncMock()
 
@@ -516,22 +516,21 @@ class TestAuthServiceEmailFlows:
             # Check user lookup (active-gated named-lookup seam)
             mock_user_service.active.assert_called_once_with(email="test@example.com")
 
-            # Check token saved
-            mock_db.add.assert_called()
-            mock_db.commit.assert_called()
+            # Check token + transactional OutboxEvent staged before commit (P0-C 42.2)
+            from src.app.core.events.outbox import OutboxEvent
 
-            # Check email notification sent via event bus
-            mock_publish.assert_awaited_once()
-            call_args = mock_publish.call_args[0]
-            assert call_args[0] == "notification.request"
-            assert call_args[1]["template_name"] == "password_reset"
-            assert call_args[1]["to_email"] == "test@example.com"
-            assert "reset_link" in call_args[1]["context"]
-            assert "http://test-frontend" in call_args[1]["context"]["reset_link"]
+            mock_db.commit.assert_called_once()
+            outbox_rows = [r for r in added_rows if isinstance(r, OutboxEvent)]
+            assert len(outbox_rows) == 1
+            assert outbox_rows[0].event_name == "notification.request"
+            assert outbox_rows[0].payload["template_name"] == "password_reset"
+            assert outbox_rows[0].payload["to_email"] == "test@example.com"
+            assert outbox_rows[0].payload["context"]["valid_minutes"] == 60
+            assert "http://test-frontend/reset-password?token=" in outbox_rows[0].payload["context"]["reset_link"]
 
     @pytest.mark.asyncio
     async def test_send_verification_email_creates_token_and_event(self, auth_service, mock_db):
-        """Test sending verification email creates token and calls notification service."""
+        """Test sending verification email creates token and stages outbox notification (P0-C 42.2)."""
         from src.app.modules.auth.services.email_verification import EmailVerificationService
         mock_user = {
             "id": 1,
@@ -547,7 +546,6 @@ class TestAuthServiceEmailFlows:
             patch("src.app.modules.auth.services.email_verification.UserService") as mock_svc_cls,
             patch("src.app.modules.auth.services.email_verification.EmailVerificationToken") as mock_token_cls,
             patch("src.app.modules.auth.services.email_verification.settings") as mock_settings,
-            patch("src.app.core.events.notifications.event_bus.publish", new_callable=AsyncMock) as mock_publish,
         ):
             mock_user_service = MagicMock()
             mock_user_service.crud = MagicMock()
@@ -556,13 +554,15 @@ class TestAuthServiceEmailFlows:
             mock_get_service.return_value = mock_user_service
             mock_svc_cls.return_value = mock_user_service
 
+            mock_settings.app.FRONTEND_URL = "http://test-frontend"
             mock_settings.FRONTEND_URL = "http://test-frontend"
 
             mock_token_instance = MagicMock()
             mock_token_instance.token = "verify_token_123"
             mock_token_cls.return_value = mock_token_instance
 
-            mock_db.add = MagicMock()
+            added_rows: list[object] = []
+            mock_db.add = MagicMock(side_effect=added_rows.append)
             mock_db.commit = AsyncMock()
             mock_db.refresh = AsyncMock()
 
@@ -573,16 +573,16 @@ class TestAuthServiceEmailFlows:
             assert mock_token_cls.call_args[1]["user_id"] == 1
             assert "token" in mock_token_cls.call_args[1]
 
-            mock_db.add.assert_called_with(mock_token_instance)
-            mock_db.commit.assert_called()
+            from src.app.core.events.outbox import OutboxEvent
 
-            # Check notification request was published to event bus
-            mock_publish.assert_awaited_once()
-            call_args = mock_publish.call_args[0]
-            assert call_args[0] == "notification.request"
-            assert call_args[1]["template_name"] == "email_verification"
-            assert call_args[1]["to_email"] == "test@example.com"
-            assert "verification_link" in call_args[1]["context"]
+            assert mock_token_instance in added_rows
+            mock_db.commit.assert_called_once()
+            outbox_rows = [r for r in added_rows if isinstance(r, OutboxEvent)]
+            assert len(outbox_rows) == 1
+            assert outbox_rows[0].event_name == "notification.request"
+            assert outbox_rows[0].payload["template_name"] == "email_verification"
+            assert outbox_rows[0].payload["to_email"] == "test@example.com"
+            assert "http://test-frontend/verify-email?token=" in outbox_rows[0].payload["context"]["verification_link"]
 
     @pytest.mark.asyncio
     async def test_verify_email_validates_and_updates_user(self, auth_service, mock_db):

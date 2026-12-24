@@ -155,6 +155,17 @@ class UserDirectory:
             require_active=False,
             tenant_id=tenant_id,
         )
+        if user is None and tenant_id is not None:
+            # P0-B (26.1): Recognize Multi-Org workspace members whose home User.tenant_id
+            # belongs to another tenant but who hold an active TenantMembership here.
+            user = await crud_users.get_multi_org_member_with_tier_eager(
+                db=self.db,
+                id=id,
+                username=username,
+                email=email,
+                require_active=False,
+                tenant_id=tenant_id,
+            )
         return UserAuthInfo.model_validate(user) if user else None
 
     async def by_id(self, user_id: Any) -> UserRead | None:

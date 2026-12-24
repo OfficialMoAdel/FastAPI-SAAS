@@ -110,6 +110,9 @@ SANCTIONED_SEAMS: dict[tuple[str, str], str] = {
     # `InvalidationReason` is data (an enum, not a service); the function
     # is a targeted cross-module side effect that must complete before the
     # credential change is acknowledged, or a revoked credential stays live.
+    ("auth/service.py", "src.app.modules.users.session_invalidation"): (
+        "P0-B (25.1): confirmed refresh-token replay must bump token_version inline to kill the entire token family"
+    ),
     ("auth/services/email_verification.py", "src.app.modules.users.session_invalidation"): (
         "shared invalidation enum; the verification must name why it invalidates"
     ),
@@ -371,10 +374,10 @@ def _string_leads(node: ast.expr | None) -> set[str]:
     return found
 
 
-#: Dead registrations today. A ratchet, not a target: publishing one of
-#: these (the recorded migration candidate) lowers the count, and a new
-#: registration nobody publishes raises it.
-DEAD_SUBSCRIPTION_CEILING = 11
+#: Dead registrations today. A ratchet, not a target: P0-C (42.1) wired all
+#: 11 business webhook events, leaving only the 2 legacy internal bus adapters
+#: (audit.log, webhook.trigger).
+DEAD_SUBSCRIPTION_CEILING = 2
 
 
 def check() -> list[Violation]:

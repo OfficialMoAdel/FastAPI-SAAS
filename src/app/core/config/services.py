@@ -1,6 +1,8 @@
 """R2-03: settings split from core/config.py — services domain."""
 
-from pydantic import Field, SecretStr, model_validator
+from urllib.parse import quote
+
+from pydantic import Field, SecretStr, computed_field, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -13,6 +15,14 @@ class RedisQueueSettings(BaseSettings):
     REDIS_QUEUE_MAX_CONNECTIONS: int = Field(default=50, ge=10, le=500, description="Max connections in queue pool")
     REDIS_QUEUE_CONN_TIMEOUT: int = Field(default=5, ge=1, le=30, description="Connection timeout in seconds")
     REDIS_QUEUE_CONN_RETRIES: int = Field(default=5, ge=1, le=20, description="Number of connection retries")
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def REDIS_QUEUE_URL(self) -> str:
+        if self.REDIS_QUEUE_PASSWORD:
+            encoded_password = quote(self.REDIS_QUEUE_PASSWORD.get_secret_value(), safe="")
+            return f"redis://:{encoded_password}@{self.REDIS_QUEUE_HOST}:{self.REDIS_QUEUE_PORT}"
+        return f"redis://{self.REDIS_QUEUE_HOST}:{self.REDIS_QUEUE_PORT}"
 
 
 class DefaultRateLimitSettings(BaseSettings):

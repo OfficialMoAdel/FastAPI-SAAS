@@ -324,6 +324,25 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
             f"key_id={key_record.id} | key_name={key_record.name}"
         )
 
+        # P0-C (42.1): Publish api_key.created business webhook event post-commit.
+        try:
+            from src.app.core.events import EventPriority, event_bus
+
+            await event_bus.publish(
+                "api_key.created",
+                {
+                    "key_id": key_record.id,
+                    "user_id": owner_user_id,
+                    "tenant_id": str(tenant_id),
+                    "key_name": key_record.name,
+                    "key_prefix": prefix,
+                    "scopes": list(api_key_data.scopes or []),
+                },
+                priority=EventPriority.NORMAL,
+            )
+        except Exception as event_err:
+            logger.warning("api_key_created_event_publish_failed", key_id=key_record.id, error=str(event_err))
+
         return APIKeyResponse(
             id=key_record.id,
             name=key_record.name,
@@ -428,6 +447,23 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         #   * a concurrent validate between the delete and the commit could
         #     re-populate the entry from the still-active row, re-arming the
         #     exact window this finding is about.
+        # P0-C (42.1): Stage api_key.deleted webhook event in the same transaction
+        # right before crud.update() commits both atomically.
+        from src.app.core.events import EventPriority, enqueue_outbox_event
+
+        await enqueue_outbox_event(
+            self.db,
+            event_name="api_key.deleted",
+            payload={
+                "key_id": key_id,
+                "user_id": user_id,
+                "tenant_id": str(tenant_id),
+                "key_name": api_key_name,
+                "key_prefix": api_key_prefix,
+            },
+            tenant_id=tenant_id,
+            priority=EventPriority.NORMAL,
+        )
         await self.crud.update(
             db=self.db,
             id=key_id,
@@ -640,10 +676,24 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         if result is None:
             return None
 
+        write_cache_key = cache_key
         if result.pop("_legacy_digest", False):
-            # Migrate the stored digest forward so future lookups hit the
-            # current single-digest path. Both cache keys are written below.
-            await self.crud.update(db=self.db, id=result["key_id"], object={"hashed_key": current_digest}, commit=False)
+            # P0-B (32.1): Commit the legacy SHA-256 -> HMAC digest migration
+            # BEFORE writing to `api_key:{current_digest}`. Previously commit=False
+            # left PostgreSQL with the legacy digest on read-only GET requests, so
+            # a later revoke tombstoned only `api_key:{legacy_digest}` while the
+            # HMAC cache entry stayed live for 5 minutes. If the upgrade fails,
+            # cache only under `legacy_cache_key` so revocation still tombstones it.
+            try:
+                await self.crud.update(
+                    db=self.db,
+                    id=result["key_id"],
+                    object={"hashed_key": current_digest},
+                    commit=True,
+                )
+            except Exception as exc:
+                logger.warning("legacy_api_key_digest_upgrade_failed", key_id=result["key_id"], error=str(exc))
+                write_cache_key = legacy_cache_key
 
         # Cache the result (adapter noops when Redis is down).
         #
@@ -677,7 +727,7 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
             "tier_name": result.get("tier_name"),
         }
         payload = json_dumps(cache_data, as_str=True)
-        await cache_client.set(cache_key, payload, ttl=API_KEY_CACHE_TTL)
+        await cache_client.set(write_cache_key, payload, ttl=API_KEY_CACHE_TTL)
 
         return {
             "user_id": result["user_id"],

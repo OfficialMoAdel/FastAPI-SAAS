@@ -6,8 +6,8 @@ services:
     # -------- Both of the following commands should be commented to run with nginx --------
 
     # -------- replace with comment to run with gunicorn --------
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-    # command: gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 0.0.0.0:8000
+    command: uvicorn src.app.main:app --host 0.0.0.0 --port 8000 --reload
+    # command: gunicorn src.app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 0.0.0.0:8000
     env_file:
       - ./src/.env
     # environment:
@@ -29,14 +29,14 @@ services:
       - db
       - redis
     volumes:
-      - ./src/app:/code/app
+      - ./src:/code/src
       - ./src/.env:/code/.env
 
   worker:
     build:
       context: .
       dockerfile: Dockerfile
-    command: arq app.core.worker.settings.WorkerSettings
+    command: arq src.app.core.worker.settings.WorkerSettings
     env_file:
       - ./src/.env
     # environment:
@@ -60,7 +60,7 @@ services:
       - db
       - redis
     volumes:
-      - ./src/app:/code/app
+      - ./src:/code/src
       - ./src/.env:/code/.env
   worker-low:
     build:
@@ -68,14 +68,14 @@ services:
       dockerfile: Dockerfile
     # LOW-priority events are enqueued to arq:queue_low_priority, which only
     # this worker consumes. Without it those jobs accumulate unconsumed.
-    command: arq app.core.worker.settings.LowPriorityWorkerSettings
+    command: arq src.app.core.worker.settings.LowPriorityWorkerSettings
     env_file:
       - ./src/.env
     depends_on:
       - db
       - redis
     volumes:
-      - ./src/app:/code/app
+      - ./src:/code/src
       - ./src/.env:/code/.env
 
   db:

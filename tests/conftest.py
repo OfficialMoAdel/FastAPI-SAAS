@@ -1834,10 +1834,10 @@ def mock_redis(request):
 
     from src.app.core.security.session_manager import session_manager
     from src.app.core.security.token_blacklist_cache import _token_cache_key
-    from src.app.core.utils.ip_utils import _is_ip_in_trusted_networks, _is_trusted_proxy_cached
 
     # Clear L1 caches before test to ensure isolation
     from src.app.core.tenancy.cache import _L1_TENANT_CACHE, _L1_TENANT_NEGATIVE, _L1_TENANT_PARSED
+    from src.app.core.utils.ip_utils import _is_ip_in_trusted_networks, _is_trusted_proxy_cached
     from src.app.modules.rbac.service import _L1_RBAC_CACHE
 
     _L1_TENANT_CACHE.clear()
@@ -1879,7 +1879,9 @@ def mock_redis(request):
         patch("src.app.core.utils.rate_limit.RateLimiter.get_client", return_value=fake_redis),
         patch("src.app.core.utils.queue.pool", new=fake_redis),
         patch("src.app.core.redis_provider.get_redis_pool", new=AsyncMock(return_value=fake_redis)),
+        patch("src.app.core.redis_provider.get_queue_pool", new=AsyncMock(return_value=fake_redis)),
         patch("src.app.core.redis_provider.close_redis_pool", new=AsyncMock()),
+        patch("src.app.core.redis_provider.close_queue_pool", new=AsyncMock()),
     ):
         # Keep session manager bound to the same Redis backend used by this test
         session_manager.set_redis_client(fake_redis)
@@ -1939,7 +1941,8 @@ async def init_real_redis_async(request):
     # Also reset GCRA rate limiter which caches script SHAs per connection
     cache.client = None
     cache.pool = None
-    redis_factory._shared_pool = None  # type: ignore[attr-defined]
+    redis_factory._shared_pool = None
+    redis_factory._queue_pool = None
     session_manager.set_redis_client(None)
 
     # Reset GCRA rate limiter to force fresh initialization
@@ -1989,7 +1992,8 @@ async def init_real_redis_async(request):
         # that dead client. Reset them here, on the way out of the failure.
         cache.client = None
         cache.pool = None
-        redis_factory._shared_pool = None  # type: ignore[attr-defined]
+        redis_factory._shared_pool = None
+        redis_factory._queue_pool = None
         gcra_module.gcra_rate_limiter = None
         session_manager.set_redis_client(None)
 
@@ -2009,7 +2013,8 @@ async def init_real_redis_async(request):
         # or a later fixture raised.
         cache.client = None
         cache.pool = None
-        redis_factory._shared_pool = None  # type: ignore[attr-defined]
+        redis_factory._shared_pool = None
+        redis_factory._queue_pool = None
         gcra_module.gcra_rate_limiter = None
         session_manager.set_redis_client(None)
 

@@ -30,6 +30,7 @@ logger = get_logger(__name__)
 AUTH_CRITICAL_TEMPLATES: frozenset[str] = frozenset(
     {
         "email_verification",
+        "invitation",
         "magic_link",
         "password_reset",
     }

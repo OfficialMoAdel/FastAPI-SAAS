@@ -33,7 +33,12 @@ from src.app.modules.storage.router import files_router, storage_settings_router
 from src.app.modules.tenants import tenant_invitations_router
 from src.app.modules.tenants.router import router as tenants_router
 from src.app.modules.tiers.router import router as tiers_router
-from src.app.modules.user_preferences.router import router as user_preferences_router
+from src.app.modules.user_preferences.router import (
+    avatar_router as user_avatar_router,
+)
+from src.app.modules.user_preferences.router import (
+    router as user_preferences_router,
+)
 from src.app.modules.users import users_router  # facade re-export (TID251)
 from src.app.modules.webhooks.router import router as webhooks_router
 
@@ -46,6 +51,7 @@ router.include_router(passkey_router)
 router.include_router(security_router)  # Passkey convenience wrapper
 router.include_router(mfa_router)  # MFA routes (requires auth)
 router.include_router(users_router)
+router.include_router(user_avatar_router)
 router.include_router(user_preferences_router)
 router.include_router(tiers_router)
 router.include_router(rate_limits_router)

@@ -15,11 +15,16 @@ def register_application_event_handlers(bus: EventBus) -> None:
     """Register all application handlers as one readiness-controlled batch."""
     from src.app.modules.audit_logs.service import handle_audit_log_event, handle_login_issued_event
     from src.app.modules.notifications.service import handle_notification_request_event
-    from src.app.modules.webhooks.service import handle_webhook_trigger_event, webhook_event_adapter
+    from src.app.modules.webhooks.service import (
+        handle_login_issued_webhook_bridge,
+        handle_webhook_trigger_event,
+        webhook_event_adapter,
+    )
 
     handlers: list[tuple[str, EventHandler]] = [
         ("audit.log", handle_audit_log_event),
         ("auth.login_issued", handle_login_issued_event),
+        ("auth.login_issued", handle_login_issued_webhook_bridge),
         ("notification.request", handle_notification_request_event),
         ("webhook.trigger", handle_webhook_trigger_event),
     ]

@@ -37,9 +37,12 @@ from src.app.core.logger import get_logger
 logger = get_logger(__name__)
 
 __all__ = [
+    "close_queue_pool",
+    "close_redis_pool",
     "create_arq_pool",
     "create_cache_client",
     "get_arq",
+    "get_queue_pool",
     "get_redis",
     "get_redis_pool",
     "set_clients",
@@ -47,15 +50,15 @@ __all__ = [
 ]
 
 _shared_pool: ConnectionPool | None = None
+_queue_pool: ConnectionPool | None = None
 
 
 async def get_redis_pool() -> ConnectionPool:
-    """Create (or return) the shared raw Redis connection pool.
+    """Create (or return) the shared cache Redis connection pool (decode_responses=True).
 
-    Pool ownership lives here — the provider is the single owner of the
-    Redis lifecycle (clients + pool). The former CacheManager shim
-    (core/cache/manager.py, zero module callers beyond this delegation)
-    was deleted; this is the same pool-config logic, relocated.
+    P0-A (31.1): redis-py ignores ``decode_responses=True`` on ``Redis(connection_pool=...)``
+    and binds decoding strictly to the pool's ``connection_kwargs``. Keeping the cache pool
+    separate from the ARQ queue pool guarantees every cache read returns ``str``.
     """
     global _shared_pool
     from src.app.core.config import settings
@@ -67,22 +70,48 @@ async def get_redis_pool() -> ConnectionPool:
             socket_timeout=settings.redis_cache.REDIS_CACHE_SOCKET_TIMEOUT,
             socket_connect_timeout=settings.redis_cache.REDIS_CACHE_SOCKET_CONNECT_TIMEOUT,
             retry_on_timeout=True,
-            # D5: the pool answers in BYTES while the client built on it
-            # (below) answers in STRINGS. That asymmetry is deliberate: the
-            # ARQ queue client shares this pool, and ARQ's serializers
-            # require bytes. Only code that talks to the pool directly sees
-            # the difference.
-            decode_responses=False,
+            decode_responses=True,
         )
     return cast(ConnectionPool, _shared_pool)
 
 
+async def get_queue_pool() -> ConnectionPool:
+    """Create (or return) the dedicated ARQ queue Redis connection pool (decode_responses=False).
+
+    P0-A (31.2): Targets ``settings.redis_queue`` (``REDIS_QUEUE_URL``) so web job
+    enqueuing and ARQ workers always talk to the same queue Redis instance while
+    preserving bytes wire semantics required by ARQ serializers.
+    """
+    global _queue_pool
+    from src.app.core.config import settings
+
+    if _queue_pool is None:
+        _queue_pool = ConnectionPool.from_url(
+            settings.redis_queue.REDIS_QUEUE_URL,
+            max_connections=settings.redis_queue.REDIS_QUEUE_MAX_CONNECTIONS,
+            socket_timeout=float(settings.redis_queue.REDIS_QUEUE_CONN_TIMEOUT),
+            socket_connect_timeout=float(settings.redis_queue.REDIS_QUEUE_CONN_TIMEOUT),
+            retry_on_timeout=True,
+            decode_responses=False,
+        )
+    return cast(ConnectionPool, _queue_pool)
+
+
+async def close_queue_pool() -> None:
+    """Close the dedicated ARQ queue connection pool."""
+    global _queue_pool
+    if _queue_pool is not None:
+        await _queue_pool.disconnect()
+        _queue_pool = None
+
+
 async def close_redis_pool() -> None:
-    """Close the shared pool (lifespan teardown path)."""
+    """Close both the cache and queue connection pools (lifespan teardown path)."""
     global _shared_pool
     if _shared_pool is not None:
         await _shared_pool.disconnect()
         _shared_pool = None
+    await close_queue_pool()
 
 
 def get_redis() -> Redis | None:
@@ -132,16 +161,16 @@ async def create_cache_client() -> Redis:
 
 
 async def create_arq_pool() -> ArqRedis:
-    """Create the shared ARQ queue client on the shared pool.
+    """Create the shared ARQ queue client on the dedicated queue pool.
 
     Single construction seam for the queue client (K1 wire serializers via
-    :func:`get_arq_pool_kwargs`). Does NOT install into the legacy
-    ``queue.pool`` global — callers that need it installed use
-    :func:`set_clients`.
+    :func:`get_arq_pool_kwargs`, P0-A 31.2 dedicated ``redis_queue`` pool).
+    Does NOT install into the legacy ``queue.pool`` global — callers that need
+    it installed use :func:`set_clients`.
     """
     from src.app.core.events.arq_adapter import get_arq_pool_kwargs
 
-    pool = await get_redis_pool()
+    pool = await get_queue_pool()
     return ArqRedis(connection_pool=pool, **get_arq_pool_kwargs())
 
 
@@ -175,8 +204,9 @@ async def shutdown() -> None:
     if _cache.client is not None:
         try:
             # aclose() for proper async cleanup (redis-py 5.0+)
-            if hasattr(_cache.client, "aclose"):
-                await _cache.client.aclose()  # type: ignore[attr-defined]
+            aclose = getattr(_cache.client, "aclose", None)
+            if callable(aclose):
+                await aclose()
             else:
                 await _cache.client.close()
         except Exception as e:
@@ -190,3 +220,8 @@ async def shutdown() -> None:
         except Exception as e:
             logger.warning("arq_pool_close_failed", error=str(e))
         queue.pool = None
+
+    try:
+        await close_redis_pool()
+    except Exception as e:
+        logger.warning("redis_pool_disconnect_failed", error=str(e))

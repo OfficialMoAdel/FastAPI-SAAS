@@ -31,10 +31,9 @@ class CRUDTokenBlacklist(
         Returns:
             List of (token, expires_at) tuples for active tokens
         """
-        # DB column is likely naive timestamp (UTC) in current schema.
-        # We strip timezone from 'now' to allow comparison with naive columns.
-        # SECURITY: This ensures compatibility across different DB configurations.
-        now = datetime.now(UTC).replace(tzinfo=None)
+        # P0-A (36.1): TokenBlacklist.expires_at is DateTime(timezone=True) (TIMESTAMPTZ).
+        # Bind a timezone-aware UTC datetime so PostgreSQL/asyncpg never raises DataError.
+        now = datetime.now(UTC)
         stmt = (
             select(TokenBlacklist.token, TokenBlacklist.expires_at)
             .where(TokenBlacklist.expires_at > now)

@@ -6,6 +6,7 @@ on this protocol; acquisition happens at the edge (lazy facade resolution
 or test injection), keeping the module's import surface facade-compliant.
 """
 
+from collections.abc import AsyncGenerator
 from typing import BinaryIO, Protocol
 
 from src.app.modules.storage import StorageResult
@@ -15,6 +16,8 @@ class ProfileImageStore(Protocol):
     """The slice of StorageProvider that profile-image handling needs."""
 
     async def upload(self, file: BinaryIO, path: str, mime_type: str) -> StorageResult: ...
+
+    def download(self, path: str) -> AsyncGenerator[bytes]: ...
 
     async def delete(self, path: str) -> StorageResult: ...
 

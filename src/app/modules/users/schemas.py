@@ -130,6 +130,7 @@ class UserUpdateInternal(BaseUpdate):
             default=None,
         ),
     ]
+    hashed_password: str | None = None
     updated_at: datetime | None = None
 
 

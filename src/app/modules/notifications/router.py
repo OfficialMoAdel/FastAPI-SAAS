@@ -49,14 +49,27 @@ async def send_notification(
     Actor attribution: the sending user (ctx.user_id) is recorded on the
     notification so history and audit remain attributable per principal.
     """
+    from src.app.modules.users.crud import crud_users
+
     service = NotificationService(ctx.db)
+    # P0-C (28.1): Resolve recipient by email within the tenant so preference and
+    # quiet-hour checks apply strictly to the recipient (or None for external
+    # recipients), never to the sending admin (actor_user_id).
+    recipient = await crud_users.get_user_with_tier_eager(
+        db=ctx.db,
+        email=request.to_email,
+        require_active=False,
+        tenant_id=ctx.tenant_id,
+    )
+    recipient_user_id = recipient["id"] if recipient is not None else None
 
     notification = await service.send_email(
         tenant_id=ctx.tenant_id,
-        user_id=ctx.user_id,
         template_name=request.template_name,
         to_email=request.to_email,
         context=request.context,
+        actor_user_id=ctx.user_id,
+        recipient_user_id=recipient_user_id,
     )
 
     if notification is None:

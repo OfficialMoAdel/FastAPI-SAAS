@@ -34,7 +34,7 @@ src/app/core/
 ├── logger.py           # get_logger / setup_logging (structlog + sanitizer)
 ├── middleware_exempt.py# is_path_exempt — single source of exempt paths
 ├── pagination.py       # Keyset/offset pagination primitives
-├── redis_provider.py   # THE Redis seam: get_redis / get_redis_pool / close_redis_pool
+├── redis_provider.py   # THE Redis seam: get_redis / get_redis_pool / get_queue_pool / close_redis_pool
 └── schemas.py          # Shared core schemas
 ```
 
@@ -70,7 +70,7 @@ from src.app.core.redis_provider import get_redis            # call-time
 redis: Annotated[Redis, Depends(async_get_redis)]            # router (from core.utils.cache)
 ```
 
-Do not construct `redis.Redis(...)` directly in services or read module-level globals.
+Do not construct `redis.Redis(...)` directly in services or read module-level globals. Cache clients use `get_redis_pool()` (`decode_responses=True` against `REDIS_CACHE_URL`); ARQ queue clients use `get_queue_pool()` (`decode_responses=False` against `REDIS_QUEUE_URL`). Shutdown hooks (`redis_provider.shutdown()` and `setup.close_redis_cache_pool()`) disconnect both pools explicitly.
 
 ## Event bus — priority, degradation, payload contracts
 

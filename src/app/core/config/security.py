@@ -98,8 +98,10 @@ class SecuritySettings(BaseSettings):
         default=None,
         description=(
             "Trusted proxy network CIDRs. Default None = no network-level "
-            "trust (loopback IPs above still apply). Set to your load "
-            "balancer's CIDRs explicitly, e.g. ['10.0.0.0/8']."
+            "trust (loopback IPs above still apply). When running behind Nginx/Docker "
+            "or a load balancer, set your proxy subnet explicitly (e.g. ['172.16.0.0/12'] "
+            "or ['10.0.0.0/8']) so get_client_ip() reads X-Forwarded-For instead of "
+            "attributing all traffic to the proxy's single IP (P0-D 41.2)."
         ),
     )
 

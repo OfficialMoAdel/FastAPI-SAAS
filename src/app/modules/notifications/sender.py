@@ -439,6 +439,8 @@ async def handle_notification_request_event(data: dict[str, Any]) -> None:
             return
 
     user_id = data.get("user_id")
+    actor_user_id = data.get("actor_user_id")
+    recipient_user_id = data.get("recipient_user_id")
     context = data.get("context", {})
 
     from src.app.shared.exceptions import RateLimitExceededError
@@ -457,7 +459,18 @@ async def handle_notification_request_event(data: dict[str, Any]) -> None:
 
             async with ctx_mgr:
                 service = service_cls(db)
-                await service._accept_notification(tenant_id, to_email, template_name, context, user_id)
+                if actor_user_id is None and recipient_user_id is None:
+                    await service._accept_notification(tenant_id, to_email, template_name, context, user_id)
+                else:
+                    await service._accept_notification(
+                        tenant_id,
+                        to_email,
+                        template_name,
+                        context,
+                        user_id,
+                        actor_user_id=actor_user_id,
+                        recipient_user_id=recipient_user_id,
+                    )
 
     except RateLimitExceededError:
         # Permanent refusal: FAILED outbox row already committed; acknowledge without ARQ retry.

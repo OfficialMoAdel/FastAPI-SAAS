@@ -125,6 +125,14 @@ class OllamaProvider(AIProvider):
             **kwargs,
         }
         chat_messages = [m.model_dump() for m in messages]
+        # P0-C (29.1): Ollama /api/chat ignores top-level "system"; prepend a system
+        # role message (avoiding duplication if already present at index 0).
+        if system_prompt and not (
+            chat_messages
+            and chat_messages[0].get("role") == "system"
+            and chat_messages[0].get("content") == system_prompt
+        ):
+            chat_messages.insert(0, {"role": "system", "content": system_prompt})
         if max_tokens is not None:
             options["num_predict"] = max_tokens
 
@@ -134,9 +142,6 @@ class OllamaProvider(AIProvider):
             "stream": False,
             "options": options,
         }
-
-        if system_prompt:
-            payload["system"] = system_prompt
 
         try:
             client = self._get_client()
@@ -179,6 +184,13 @@ class OllamaProvider(AIProvider):
             **kwargs,
         }
         chat_messages = [m.model_dump() for m in messages]
+        # P0-C (29.1): Ollama /api/chat requires system prompt inside messages[].
+        if system_prompt and not (
+            chat_messages
+            and chat_messages[0].get("role") == "system"
+            and chat_messages[0].get("content") == system_prompt
+        ):
+            chat_messages.insert(0, {"role": "system", "content": system_prompt})
         if max_tokens is not None:
             options["num_predict"] = max_tokens
 
@@ -188,9 +200,6 @@ class OllamaProvider(AIProvider):
             "stream": True,
             "options": options,
         }
-
-        if system_prompt:
-            payload["system"] = system_prompt
 
         try:
             client = self._get_client()

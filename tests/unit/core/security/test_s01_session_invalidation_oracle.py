@@ -326,8 +326,8 @@ class TestCommandFootprint:
         # The pipelined window is what the Lua call removed; assert it stays gone.
         assert "cmdstat_multi" not in seen
         assert "cmdstat_exec" not in seen
-        # The script body still removes the session from BOTH structures.
-        assert seen.get("cmdstat_hexists", 0) >= 10
+        # P0-A (40.1): Unconditional HDEL + ZREM in one atomic EVALSHA so
+        # ZSET-only ghost sessions are also cleaned up (3 commands vs 4).
         assert seen.get("cmdstat_hdel", 0) >= 10
         assert seen.get("cmdstat_zrem", 0) >= 10
 
@@ -335,16 +335,18 @@ class TestCommandFootprint:
     async def test_miss_path_costs_one_round_trip_and_writes_nothing(
         self, live_redis: Redis
     ) -> None:
-        """A miss is one EVALSHA that returns 0 having deleted nothing."""
+        """A miss is one EVALSHA that runs unconditional HDEL+ZREM cleanly (P0-A 40.1)."""
         seen: dict[str, int] = {}
         for _ in range(10):
             for key, value in (await _footprint(live_redis, present=False)).items():
                 seen[key] = seen.get(key, 0) + value
         assert seen.get("cmdstat_evalsha", 0) >= 10
-        # The existence guard now runs inside the script, so HEXISTS is counted
-        # server-side — but it must return before either delete executes.
-        assert "cmdstat_hdel" not in seen
-        assert "cmdstat_zrem" not in seen
+        assert "cmdstat_multi" not in seen
+        assert "cmdstat_exec" not in seen
+        # Unconditional HDEL + ZREM prevents ZSET-only ghost sessions from surviving
+        # when the hash field was already absent; both are no-ops on absent keys.
+        assert seen.get("cmdstat_hdel", 0) >= 10
+        assert seen.get("cmdstat_zrem", 0) >= 10
 
     def test_the_info_artifact_is_subtracted_not_counted(self) -> None:
         before = {"cmdstat_hexists": 10, "cmdstat_info": 7}

@@ -221,6 +221,14 @@ class TenantAwareCRUD[
             # frozen=True Pydantic schemas work and caller objects are not mutated.
             if hasattr(object, "tenant_id"):
                 object = object.model_copy(update={"tenant_id": tenant_id})
+            elif hasattr(self.model, "tenant_id"):
+                # P0-C (39.1): Fail clearly when a Pydantic CreateSchema omits
+                # tenant_id for a tenant-scoped ORM model rather than crashing
+                # deep inside SQLAlchemy kw_only construction.
+                raise TypeError(
+                    f"{type(object).__name__} must declare 'tenant_id' for tenant-scoped "
+                    f"model {self.model.__name__}"
+                )
 
         async with db_circuit_guard():
             return await super().create(db, object, **kwargs)  # type: ignore[arg-type]

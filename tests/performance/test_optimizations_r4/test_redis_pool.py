@@ -64,13 +64,13 @@ class TestP22RedisQueuePoolConfiguration:
         assert settings.REDIS_QUEUE_CONN_RETRIES == 5
 
     def test_create_pool_uses_explicit_settings(self) -> None:
-        """create_redis_queue_pool should reuse shared pool from the provider."""
+        """create_arq_pool should use the dedicated redis_queue pool from the provider (P0-A 31.2)."""
         from src.app.core.redis_provider import create_arq_pool
 
         source = inspect.getsource(create_arq_pool)
 
-        # P2-2 + P1-#3: construction lives in the provider (pool reuse, not a separate pool)
-        assert "get_redis_pool" in source
+        # P2-2 + P1-#3 + P0-A (31.2): construction lives in the provider using dedicated queue pool
+        assert "get_queue_pool" in source
         assert "ArqRedis" in source
         assert "connection_pool" in source
 
@@ -117,22 +117,20 @@ class TestP22RedisQueuePoolIsomorphism:
     """Isomorphism tests for queue pool behavior."""
 
     def test_password_handling_unchanged(self) -> None:
-        """Password should be handled by shared pool configuration."""
+        """Password should be handled by the dedicated queue pool configuration (P0-A 31.2)."""
         from src.app.core.redis_provider import create_arq_pool
 
         source = inspect.getsource(create_arq_pool)
 
-        # P2-2 + P1-#3: Password is handled by the shared pool factory, not here
-        # Verify the function uses the shared pool pattern
-        assert "get_redis_pool" in source
+        # P2-2 + P1-#3 + P0-A (31.2): Password is handled by get_queue_pool via REDIS_QUEUE_URL
+        assert "get_queue_pool" in source
 
     def test_host_port_handling_unchanged(self) -> None:
-        """Host and port should be handled by shared pool configuration."""
+        """Host and port should be handled by the dedicated queue pool configuration (P0-A 31.2)."""
         from src.app.core.redis_provider import create_arq_pool
 
         source = inspect.getsource(create_arq_pool)
 
-        # P2-2 + P1-#3: Host/port are handled by the shared pool factory, not here
-        # Verify the function uses the shared pool pattern
-        assert "get_redis_pool" in source
+        # P2-2 + P1-#3 + P0-A (31.2): Host/port are handled by get_queue_pool via REDIS_QUEUE_URL
+        assert "get_queue_pool" in source
 

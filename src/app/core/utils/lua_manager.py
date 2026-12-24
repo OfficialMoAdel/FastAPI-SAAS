@@ -395,42 +395,70 @@ class LuaScriptManager:
                 return {"already_exists"}
             end
 
-            local current_count = redis.call('ZCARD', zset_key)
-            if current_count == 0 then
-                current_count = redis.call('HLEN', hash_key)
+            local zcard = redis.call('ZCARD', zset_key)
+            local hlen = redis.call('HLEN', hash_key)
+            local current_count = zcard
+            if hlen > current_count then
+                current_count = hlen
             end
 
             local evicted_data = {}
-            local final_count = current_count + 1
 
-            -- A9 FIX: eviction was previously capped at a single max_batch
-            -- slice per call, so an over-cap registry remained over cap after
-            -- every registration. Evict repeatedly in bounded batches until
-            -- there is room for the new session; each iteration removes at
-            -- least one entry or breaks, so the loop always terminates.
+            -- A9 + P0-A (40.1): Evict repeatedly in bounded batches until there
+            -- is room for the new session. When ZRANGE returns empty while HLEN
+            -- still holds orphaned hash entries, reconcile them via HKEYS so
+            -- ghost hash entries cannot bypass the max_sessions cap.
             while current_count >= max_sessions do
                 local sessions_to_remove = current_count - max_sessions + 1
                 if sessions_to_remove > max_batch then
                     sessions_to_remove = max_batch
                 end
                 local session_ids = redis.call('ZRANGE', zset_key, 0, sessions_to_remove - 1)
-                if #session_ids == 0 then break end
-                for i, sid in ipairs(session_ids) do
-                    local data = redis.call('HGET', hash_key, sid)
-                    if data then
-                        table.insert(evicted_data, data)
+                if #session_ids > 0 then
+                    for i, sid in ipairs(session_ids) do
+                        local data = redis.call('HGET', hash_key, sid)
+                        if data then
+                            table.insert(evicted_data, data)
+                        end
+                        redis.call('HDEL', hash_key, sid)
+                        redis.call('ZREM', zset_key, sid)
                     end
-                    redis.call('HDEL', hash_key, sid)
-                    redis.call('ZREM', zset_key, sid)
+                else
+                    local hash_keys = redis.call('HKEYS', hash_key)
+                    if #hash_keys == 0 then break end
+                    local removed = 0
+                    for i = 1, #hash_keys do
+                        if removed >= sessions_to_remove then break end
+                        local sid = hash_keys[i]
+                        local data = redis.call('HGET', hash_key, sid)
+                        if data then
+                            table.insert(evicted_data, data)
+                        end
+                        redis.call('HDEL', hash_key, sid)
+                        redis.call('ZREM', zset_key, sid)
+                        removed = removed + 1
+                    end
+                    if removed == 0 then break end
                 end
-                current_count = current_count - #session_ids
-                final_count = current_count + 1
+                local next_zcard = redis.call('ZCARD', zset_key)
+                local next_hlen = redis.call('HLEN', hash_key)
+                current_count = next_zcard
+                if next_hlen > current_count then
+                    current_count = next_hlen
+                end
             end
 
             redis.call('ZADD', zset_key, timestamp, session_id)
             redis.call('HSET', hash_key, session_id, session_data)
             redis.call('EXPIRE', zset_key, ttl)
             redis.call('EXPIRE', hash_key, ttl)
+
+            local final_zcard = redis.call('ZCARD', zset_key)
+            local final_hlen = redis.call('HLEN', hash_key)
+            local final_count = final_zcard
+            if final_hlen > final_count then
+                final_count = final_hlen
+            end
 
             local result = {"success", tostring(final_count)}
             for _, d in ipairs(evicted_data) do
@@ -460,19 +488,19 @@ class LuaScriptManager:
             local count = redis.call('HLEN', hash_key)
             return {"refreshed", tostring(count)}
         """,
-        # Session invalidate: check-exists + HDEL + ZREM in a single atomic
-        # operation so commandstats on Redis sees ONE EVALSHA per invalidate
-        # call (S-1, dxra-adjacent). Returns 1 if the session existed and was
-        # removed, 0 when it was absent.
+        # Session invalidate: unconditional HDEL + ZREM in a single atomic
+        # operation (P0-A 40.1: removes ZSET-only ghost sessions even if the
+        # hash entry was already gone). Returns 1 if either structure removed
+        # the session, 0 when absent from both.
         "session_invalidate": """
             -- KEYS[1]: session hash key, KEYS[2]: session order zset key
             -- ARGV[1]: session_id
-            if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then
-                return 0
+            local hdel_res = redis.call('HDEL', KEYS[1], ARGV[1])
+            local zrem_res = redis.call('ZREM', KEYS[2], ARGV[1])
+            if hdel_res > 0 or zrem_res > 0 then
+                return 1
             end
-            redis.call('HDEL', KEYS[1], ARGV[1])
-            redis.call('ZREM', KEYS[2], ARGV[1])
-            return 1
+            return 0
         """,
         # MFA lockout: atomic check + increment
         # (migrated from mfa/service._MFA_CHECK_LUA)
@@ -779,52 +807,86 @@ class LuaScriptManager:
                 allowed="{is_blacklisted, 1, remaining, 0, 0, '', 0}",
             ) + """
         """,
-        # P2: DLQ source-filtered pop - server-side oldest-first scan + LREM.
+        # P2 + P0-A (40.1): DLQ source-filtered pop - bounded tail-first slice
+        # scan + targeted LSET/LREM(-1) removal so matches near the tail never
+        # load or decode the entire list.
         "dlq_pop_filtered": """
-            -- KEYS[1]: DLQ list key (tail = oldest; RPUSH adds at head)
+            -- KEYS[1]: DLQ list key (tail = oldest; LPUSH adds at head)
             -- ARGV[1]: wanted source ("event_bus" or "arq"; missing field counts as "arq")
+            -- ARGV[2]: optional slice size (default 200)
             -- Returns: matched serialized element, or false when none matches.
-            -- Mirror of DeadLetterQueue._retry_scan: only JSON objects
-            -- participate (raw must start with '{'), unparseable entries are
-            -- skipped, LREM count=1 removes the exact serialized element.
-            local entries = redis.call('LRANGE', KEYS[1], 0, -1)
-            for i = #entries, 1, -1 do
-                local raw = entries[i]
-                if string.match(raw, '^%s*{') then
-                    local ok, obj = pcall(cjson.decode, raw)
-                    if ok and type(obj) == 'table' then
-                        local src = obj['source']
-                        if src == nil then src = 'arq' end
-                        if src == ARGV[1] then
-                            redis.call('LREM', KEYS[1], 1, raw)
-                            return raw
+            local key = KEYS[1]
+            local wanted = ARGV[1]
+            local chunk_size = tonumber(ARGV[2]) or 200
+            if chunk_size < 1 then chunk_size = 200 end
+            local len = redis.call('LLEN', key)
+            if len == 0 then
+                return false
+            end
+            local end_idx = len - 1
+            while end_idx >= 0 do
+                local start_idx = end_idx - chunk_size + 1
+                if start_idx < 0 then start_idx = 0 end
+                local entries = redis.call('LRANGE', key, start_idx, end_idx)
+                for i = #entries, 1, -1 do
+                    local raw = entries[i]
+                    if string.match(raw, '^%s*{') then
+                        local ok, obj = pcall(cjson.decode, raw)
+                        if ok and type(obj) == 'table' then
+                            local src = obj['source']
+                            if src == nil then src = 'arq' end
+                            if src == wanted then
+                                local abs_idx = start_idx + (i - 1)
+                                local sentinel = '__DLQ_POP_SENTINEL__' .. tostring(abs_idx)
+                                redis.call('LSET', key, abs_idx, sentinel)
+                                redis.call('LREM', key, -1, sentinel)
+                                return raw
+                            end
                         end
                     end
                 end
+                end_idx = start_idx - 1
             end
             return false
         """,
-        # P2: DLQ source-filtered clear - server-side scan + per-match LREM.
+        # P2 + P0-A (40.1): DLQ source-filtered clear - single O(N) partition
+        # and chunked RPUSH rebuild, replacing the O(N^2) per-match LREM loop.
         "dlq_clear_filtered": """
             -- KEYS[1]: DLQ list key
             -- ARGV[1]: wanted source ("event_bus" or "arq"; missing field counts as "arq")
             -- Returns: number of entries removed.
-            -- Mirror of DeadLetterQueue._clear_scan: head-to-tail order, one
-            -- LREM count=1 per match, count incremented per match.
-            local entries = redis.call('LRANGE', KEYS[1], 0, -1)
+            local key = KEYS[1]
+            local wanted = ARGV[1]
+            local entries = redis.call('LRANGE', key, 0, -1)
+            local kept = {}
             local cleared = 0
             for i = 1, #entries do
                 local raw = entries[i]
+                local is_match = false
                 if string.match(raw, '^%s*{') then
                     local ok, obj = pcall(cjson.decode, raw)
                     if ok and type(obj) == 'table' then
                         local src = obj['source']
                         if src == nil then src = 'arq' end
-                        if src == ARGV[1] then
-                            redis.call('LREM', KEYS[1], 1, raw)
-                            cleared = cleared + 1
+                        if src == wanted then
+                            is_match = true
                         end
                     end
+                end
+                if is_match then
+                    cleared = cleared + 1
+                else
+                    table.insert(kept, raw)
+                end
+            end
+            if cleared > 0 then
+                redis.call('DEL', key)
+                local _unpack = table.unpack or unpack
+                local chunk = 500
+                for start_i = 1, #kept, chunk do
+                    local end_i = start_i + chunk - 1
+                    if end_i > #kept then end_i = #kept end
+                    redis.call('RPUSH', key, _unpack(kept, start_i, end_i))
                 end
             end
             return cleared
@@ -955,8 +1017,10 @@ class LuaScriptManager:
 
         async def _load_one(name: str, script: LuaScript) -> tuple[str, bool]:
             try:
-                # SCRIPT LOAD returns the server's SHA1 hash
+                # SCRIPT LOAD returns the server's SHA1 hash (bytes or str)
                 loaded_sha = await redis.script_load(script.source)
+                if isinstance(loaded_sha, bytes):
+                    loaded_sha = loaded_sha.decode("ascii", errors="replace")
 
                 # Verify SHA1 matches. A mismatch usually means the mock/test
                 # double returned a fake SHA — never overwrite the local hash,
@@ -1053,6 +1117,8 @@ class LuaScriptManager:
             except RedisError as load_err:
                 raise LuaScriptError(f"Failed to load script '{script_name}' after NOSCRIPT: {load_err}") from load_err
 
+            if isinstance(loaded_sha, bytes):
+                loaded_sha = loaded_sha.decode("ascii", errors="replace")
             if loaded_sha != script.sha1:
                 logger.warning(
                     "Script SHA1 mismatch on reload; keeping locally computed SHA",

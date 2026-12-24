@@ -59,6 +59,7 @@ __all__ = [
     "RETRY_DELAY_30_MINUTES",
     "WEBHOOK_RETRY_DELAYS",
     "WebhookService",
+    "handle_login_issued_webhook_bridge",
     "handle_webhook_trigger_event",
     "webhook_event_adapter",
 ]
@@ -973,3 +974,34 @@ async def webhook_event_adapter(data: dict[str, Any]) -> None:
         await handle_webhook_trigger_event(
             {"tenant_id": str(tenant_id), "event_type": event_type, "payload": external_payload}
         )
+
+
+async def handle_login_issued_webhook_bridge(data: dict[str, Any]) -> None:
+    """Bridge ``auth.login_issued`` to ``auth.login`` / ``sso.login`` webhook events (P0-C 42.1).
+
+    Token refreshes (``channel == "refresh"``) are intentionally excluded so
+    silent background token rotation does not flood tenant login webhooks.
+    """
+    channel = data.get("channel")
+    if not channel or channel == "refresh":
+        return
+
+    tenant_id = data.get("tenant_id")
+    if not tenant_id:
+        return
+
+    from src.app.core.events import EventPriority, event_bus
+
+    payload: dict[str, Any] = {
+        "user_id": data.get("user_id"),
+        "tenant_id": str(tenant_id),
+        "username": data.get("username"),
+        "email": data.get("email"),
+        "channel": channel,
+    }
+    if data.get("provider"):
+        payload["provider"] = data["provider"]
+
+    if channel == "sso":
+        await event_bus.publish("sso.login", payload, priority=EventPriority.NORMAL)
+    await event_bus.publish("auth.login", payload, priority=EventPriority.NORMAL)

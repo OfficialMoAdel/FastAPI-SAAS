@@ -233,6 +233,10 @@ class Settings(BaseSettings):
         return self.redis_cache.REDIS_CACHE_URL
 
     @property
+    def REDIS_QUEUE_URL(self) -> str:
+        return self.redis_queue.REDIS_QUEUE_URL
+
+    @property
     def SECRET_KEY(self) -> SecretStr:
         assert self.crypt.SECRET_KEY is not None
         return self.crypt.SECRET_KEY

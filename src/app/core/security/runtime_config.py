@@ -27,12 +27,15 @@ applies nothing. The write path is best-effort for the same reason: an
 operator's PATCH must succeed for this process even when the store is down.
 """
 
+import asyncio
 from collections.abc import Mapping
 from typing import Any
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 
 from src.app.core.cache.client import cache_client
+from src.app.core.cache.invalidation_channel import InvalidationChannel
+from src.app.core.cache.l1 import register_l1_channel
 from src.app.core.config import settings
 from src.app.core.json_utils import json_dumps, json_loads
 from src.app.core.logger import get_logger
@@ -43,6 +46,7 @@ logger = get_logger(__name__)
 # applying. Changing either is a silent operator-data migration.
 RUNTIME_CONFIG_KEY = "runtime_config:security"
 RUNTIME_CONFIG_TTL = 86400 * 30  # 30 days
+RUNTIME_CONFIG_CHANNEL = "security:runtime_config:invalidation"
 
 _LOCK_KEY = "lock:runtime_config"
 
@@ -78,16 +82,19 @@ class RuntimeConfigUnavailableError(RuntimeError):
 
 
 def _coerce_to_field_type(key: str, value: Any) -> Any:
-    """Coerce one override to the annotated type of its ``settings.security`` field.
+    """Coerce and validate one override through ``SecuritySettings`` field rules (P0-B 33.1).
 
-    ``key`` must already be a member of ``SECURITY_RUNTIME_KEYS``; that tuple
-    is the single declaration of which fields are overridable.
+    Using ``model_validate`` preserves every Pydantic ``Field(ge=..., le=...)``
+    bound and validator on ``settings.security`` instead of checking only the
+    bare type annotation.
     """
-    field = type(settings.security).model_fields[key]
+    settings_cls = type(settings.security)
+    field = settings_cls.model_fields[key]
     if field.annotation is None:
         raise ValueError(f"security field {key!r} has no annotation to coerce to")
     raw = value.strip() if isinstance(value, str) else value
-    return TypeAdapter(field.annotation).validate_python(raw)
+    validated_model = settings_cls.model_validate({key: raw})
+    return getattr(validated_model, key)
 
 
 def apply_runtime_config(config: Mapping[str, Any]) -> list[str]:
@@ -123,7 +130,11 @@ async def read_stored_runtime_config() -> dict[str, Any]:
     if cache_client.client is None:
         return {}
     try:
-        data = await cache_client.get(RUNTIME_CONFIG_KEY)
+        # P0-B (33.1): Use get_strict() so Redis transport errors raise
+        # RuntimeConfigUnavailableError rather than reading as "{}" and letting
+        # a subsequent merge wipe all previously stored overrides.
+        get_fn = getattr(cache_client, "get_strict", cache_client.get)
+        data = await get_fn(RUNTIME_CONFIG_KEY)
     except Exception as e:
         raise RuntimeConfigUnavailableError(str(e)) from e
     try:
@@ -136,13 +147,46 @@ async def read_stored_runtime_config() -> dict[str, Any]:
 
 
 async def _write_stored_runtime_config(config: Mapping[str, Any]) -> bool:
-    """Write the whole override blob back under the preserved key + TTL."""
+    """Write the whole override blob strictly so Redis failures surface (P0-B 33.1)."""
+    payload = json_dumps(config, as_str=True)
     try:
-        await cache_client.set(RUNTIME_CONFIG_KEY, json_dumps(config, as_str=True), ttl=RUNTIME_CONFIG_TTL)
+        set_fn = getattr(cache_client, "set_strict", None)
+        if set_fn is not None:
+            await set_fn(RUNTIME_CONFIG_KEY, payload, ttl=RUNTIME_CONFIG_TTL)
+        else:
+            await cache_client.set(RUNTIME_CONFIG_KEY, payload, ttl=RUNTIME_CONFIG_TTL)
         return True
     except Exception as e:
         logger.error("Failed to persist security runtime config", error=str(e))
         return False
+
+
+def _on_runtime_config_invalidation(payload: str) -> None:
+    """Sync sibling workers when another worker updates security runtime config (P0-B 33.1)."""
+    if payload == "*":
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(load_runtime_config())
+        except RuntimeError:
+            pass
+        return
+    try:
+        decoded = json_loads(payload)
+    except (ValueError, TypeError) as exc:
+        logger.warning("runtime_config_invalidation_decode_failed", error=str(exc))
+        return
+    if isinstance(decoded, dict):
+        apply_runtime_config(decoded)
+
+
+_runtime_config_channel = register_l1_channel(
+    "security_runtime_config",
+    InvalidationChannel(
+        channel=RUNTIME_CONFIG_CHANNEL,
+        on_message=_on_runtime_config_invalidation,
+        logger_name=__name__,
+    ),
+)
 
 
 async def _merge_stored_runtime_config(updates: Mapping[str, Any]) -> bool:
@@ -183,7 +227,9 @@ async def apply_and_store_runtime_config(updates: Mapping[str, Any]) -> None:
     for key, value in validated.items():
         setattr(settings.security, key, value)
 
-    await _merge_stored_runtime_config(validated)
+    persisted = await _merge_stored_runtime_config(validated)
+    if persisted:
+        await _runtime_config_channel.publish(json_dumps(validated, as_str=True))
 
 
 async def load_runtime_config() -> list[str]:

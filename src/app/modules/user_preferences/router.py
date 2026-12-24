@@ -5,7 +5,7 @@ Task: T097 [US10] Add PATCH /user/me/image endpoint
 Task: T098 [US10] Add DELETE /user/me/image endpoint
 """
 
-from fastapi import APIRouter, Depends, File, UploadFile, status
+from fastapi import APIRouter, Depends, File, Response, UploadFile, status
 
 from src.app.api.deps import RequestContextDep
 from src.app.modules.user_preferences.schemas import (
@@ -16,6 +16,13 @@ from src.app.modules.user_preferences.schemas import (
 from src.app.modules.user_preferences.service import PreferencesService, get_preferences_service
 
 router = APIRouter(prefix="/user/me", tags=["user"])
+avatar_router = APIRouter(prefix="/users", tags=["user"])
+
+_AVATAR_HEADERS = {
+    "Content-Disposition": "inline",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "private, max-age=3600",
+}
 
 
 @router.get("/preferences", response_model=UserPreferencesResponse)
@@ -70,6 +77,27 @@ async def upload_profile_image(
         file=file,
     )
     return ImageUploadResponse(**result)
+
+
+@router.get("/image", response_class=Response)
+async def get_my_profile_image(
+    ctx: RequestContextDep,
+    service: PreferencesService = Depends(get_preferences_service),
+) -> Response:
+    """Stream the authenticated user's profile image inline with verified raster MIME type (P0-C 27.1)."""
+    data, mime_type = await service.get_profile_image(db=ctx.db, user_id=ctx.user_id)
+    return Response(content=data, media_type=mime_type, headers=_AVATAR_HEADERS)
+
+
+@avatar_router.get("/{user_id}/avatar", response_class=Response)
+async def get_user_avatar(
+    user_id: int,
+    ctx: RequestContextDep,
+    service: PreferencesService = Depends(get_preferences_service),
+) -> Response:
+    """Serve a tenant user's avatar inline with verified raster MIME type (P0-C 27.1)."""
+    data, mime_type = await service.get_profile_image(db=ctx.db, user_id=user_id)
+    return Response(content=data, media_type=mime_type, headers=_AVATAR_HEADERS)
 
 
 @router.delete("/image", status_code=status.HTTP_204_NO_CONTENT)

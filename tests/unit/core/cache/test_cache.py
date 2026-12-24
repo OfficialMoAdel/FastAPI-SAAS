@@ -92,7 +92,7 @@ async def test_redis_consolidation_single_pool():
 
     # Mock ConnectionPool.from_url to return a specific mock object
     mock_pool_instance = MagicMock(spec=ConnectionPool)
-    mock_pool_instance.connection_kwargs = {"decode_responses": False}
+    mock_pool_instance.connection_kwargs = {"decode_responses": True}
     # We also need to mock disconnect since close_redis_pool calls it
     mock_pool_instance.disconnect = AsyncMock()
 
@@ -103,14 +103,14 @@ async def test_redis_consolidation_single_pool():
         assert pool1 is pool2
         assert mock_from_url.call_count == 1
 
-        # Verify config usage
+        # Verify config usage (P0-A 31.1: cache pool uses decode_responses=True)
         mock_from_url.assert_called_with(
             settings.REDIS_CACHE_URL,
             max_connections=settings.REDIS_CACHE_MAX_CONNECTIONS,
             socket_timeout=settings.REDIS_CACHE_SOCKET_TIMEOUT,
             socket_connect_timeout=settings.REDIS_CACHE_SOCKET_CONNECT_TIMEOUT,
             retry_on_timeout=True,
-            decode_responses=False,
+            decode_responses=True,
         )
 
     # Cleanup
@@ -120,7 +120,7 @@ async def test_redis_consolidation_single_pool():
 @pytest.mark.uses_real_redis
 @pytest.mark.asyncio
 async def test_setup_uses_shared_pool():
-    """Verify setup delegates to the provider, which uses the shared pool."""
+    """Verify setup delegates to the provider's dedicated cache and queue pools (P0-A 31.1/31.2)."""
     # Reset globals to bypass idempotency check
     cache_module.client = None
     cache_module.pool = None
@@ -128,25 +128,28 @@ async def test_setup_uses_shared_pool():
 
     queue_module.pool = None
 
-    mock_pool = MagicMock(spec=ConnectionPool)
+    mock_cache_pool = MagicMock(spec=ConnectionPool)
+    mock_queue_pool = MagicMock(spec=ConnectionPool)
 
     try:
-        # P1-#3: construction lives in redis_provider — patch the provider seam
+        # P1-#3 + P0-A (31.1/31.2): construction lives in redis_provider with separate cache & queue pools
         with (
             patch("src.app.core.redis_provider.get_redis_pool", new_callable=AsyncMock) as mock_get_pool,
+            patch("src.app.core.redis_provider.get_queue_pool", new_callable=AsyncMock) as mock_get_queue_pool,
             patch("src.app.core.redis_provider.Redis") as mock_redis_cls,
             patch("src.app.core.redis_provider.ArqRedis") as mock_arq_cls,
         ):
-            mock_get_pool.return_value = mock_pool
+            mock_get_pool.return_value = mock_cache_pool
+            mock_get_queue_pool.return_value = mock_queue_pool
 
             await setup.create_redis_cache_pool()
             await setup.create_redis_queue_pool()
 
-            # Verify the provider uses the same pool instance for both clients
-            mock_redis_cls.assert_called_with(connection_pool=mock_pool, decode_responses=True)
+            # Verify each client binds to its respective pool
+            mock_redis_cls.assert_called_with(connection_pool=mock_cache_pool, decode_responses=True)
             # K1: web-side ArqRedis must carry JSON serializers matching the worker
             arq_kwargs = mock_arq_cls.call_args.kwargs
-            assert arq_kwargs["connection_pool"] is mock_pool
+            assert arq_kwargs["connection_pool"] is mock_queue_pool
             assert "job_serializer" in arq_kwargs and "job_deserializer" in arq_kwargs
     finally:
         # Restore globals so mock instances don't leak into other tests

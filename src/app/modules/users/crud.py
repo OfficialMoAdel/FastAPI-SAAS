@@ -16,6 +16,84 @@ from src.app.modules.users.schemas import UserCreateInternal, UserDelete, UserRe
 
 
 class CRUDUser(TenantAwareCRUD[User, UserCreateInternal, UserUpdate, UserUpdateInternal, UserDelete, UserRead]):
+    @staticmethod
+    def _user_to_auth_dict(user: User) -> dict[str, Any]:
+        """Convert an ORM User (with optional eagerly-loaded tier) to the auth payload dict."""
+        user_dict: dict[str, Any] = {
+            "id": user.id,
+            "created_at": user.created_at,
+            "updated_at": user.updated_at,
+            "name": user.name,
+            "username": user.username,
+            "email": user.email,
+            "profile_image_url": user.profile_image_url,
+            "tenant_id": user.tenant_id,
+            "tier_id": user.tier_id,
+            "hashed_password": user.hashed_password,
+            "is_superuser": user.is_superuser,
+            "is_deleted": user.is_deleted,
+            "is_active": user.is_active,
+            "is_email_verified": user.is_email_verified,
+            "token_version": user.token_version,
+        }
+        if user.tier:
+            user_dict["tier"] = {
+                "id": user.tier.id,
+                "created_at": user.tier.created_at,
+                "updated_at": user.tier.updated_at,
+                "name": user.tier.name,
+            }
+        else:
+            user_dict["tier"] = None
+        return user_dict
+
+    async def get_multi_org_member_with_tier_eager(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: Any,
+        id: int | None = None,
+        username: str | None = None,
+        email: str | None = None,
+        require_active: bool = False,
+    ) -> dict[str, Any] | None:
+        """Fetch a Multi-Org member via active TenantMembership under audited RLS bypass (P0-B 26.1)."""
+        if tenant_id is None or (not id and not username and not email):
+            return None
+
+        from src.app.core.db.rls import bypass_rls
+        from src.app.modules.tenants.models import TenantMembership
+
+        if id is not None:
+            lookup_clause = User.id == id
+        elif username is not None:
+            lookup_clause = func.lower(User.username) == username.lower()
+        else:
+            email_val = email or ""
+            lookup_clause = func.lower(User.email) == email_val.lower()
+
+        stmt = (
+            select(User)
+            .options(joinedload(User.tier))
+            .join(TenantMembership, TenantMembership.user_id == User.id)
+            .where(
+                lookup_clause,
+                User.is_deleted.is_(False),
+                TenantMembership.tenant_id == tenant_id,
+                TenantMembership.status == "active",
+            )
+            .limit(1)
+        )
+        if require_active:
+            stmt = stmt.where(User.is_active.is_(True))
+
+        async with bypass_rls(db, reason="Multi-org member lookup for active workspace membership"):
+            result = await db.execute(stmt)
+            user = result.unique().scalar_one_or_none()
+        if not user:
+            return None
+        return self._user_to_auth_dict(user)
+
     async def get_user_with_tier_eager(
         self,
         db: AsyncSession,
@@ -73,39 +151,7 @@ class CRUDUser(TenantAwareCRUD[User, UserCreateInternal, UserUpdate, UserUpdateI
         if not user:
             return None
 
-        # Build auth payload directly from ORM object.
-        # NOTE: Do not validate through API/user-input schema here because
-        # auth payload must accept existing DB usernames/emails even when they
-        # don't satisfy current request-time regex constraints.
-        user_dict: dict[str, Any] = {
-            "id": user.id,
-            "created_at": user.created_at,
-            "updated_at": user.updated_at,
-            "name": user.name,
-            "username": user.username,
-            "email": user.email,
-            "profile_image_url": user.profile_image_url,
-            "tenant_id": user.tenant_id,
-            "tier_id": user.tier_id,
-            "hashed_password": user.hashed_password,
-            "is_superuser": user.is_superuser,
-            "is_deleted": user.is_deleted,
-            "is_active": user.is_active,
-            "is_email_verified": user.is_email_verified,
-            "token_version": user.token_version,
-        }
-
-        if user.tier:
-            user_dict["tier"] = {
-                "id": user.tier.id,
-                "created_at": user.tier.created_at,
-                "updated_at": user.tier.updated_at,
-                "name": user.tier.name,
-            }
-        else:
-            user_dict["tier"] = None
-
-        return user_dict
+        return self._user_to_auth_dict(user)
 
 
 crud_users = CRUDUser(User)

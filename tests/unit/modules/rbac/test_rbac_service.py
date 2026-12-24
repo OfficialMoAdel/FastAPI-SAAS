@@ -537,13 +537,14 @@ class TestRoleServiceUserAssignment:
         assert result[0].name == "Test Role"
 
     @pytest.mark.asyncio
-    async def test_remove_role_success(self, role_service, mock_db):
+    async def test_remove_role_success(self, role_service, mock_db, mock_role):
         """Test removing role from user (1B: single seam call owns bump+commit+cache+perm flush)."""
         # Membership check goes through the user membership seam
         # (non-deleted, tenant-scoped, no active gate).
         mock_user_record = {"id": 123, "tenant_id": MockUser.DEFAULT_TENANT_ID}
 
         with (
+            patch.object(role_service, "get_role", new_callable=AsyncMock, return_value=mock_role),
             patch("src.app.modules.users.UserDirectory") as mock_user_dir_cls,
             patch.object(
                 crud_associations, "remove_user_role", new_callable=AsyncMock, return_value=True
@@ -572,9 +573,10 @@ class TestRoleServiceUserAssignment:
             )
 
     @pytest.mark.asyncio
-    async def test_remove_role_user_not_found(self, role_service, mock_db):
+    async def test_remove_role_user_not_found(self, role_service, mock_db, mock_role):
         """Test removing a role when the user seam finds no tenant user in scope."""
         with (
+            patch.object(role_service, "get_role", new_callable=AsyncMock, return_value=mock_role),
             patch("src.app.modules.users.UserDirectory") as mock_user_dir_cls,
             patch.object(crud_associations, "remove_user_role", new_callable=AsyncMock) as mock_remove,
         ):

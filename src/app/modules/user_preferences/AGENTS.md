@@ -80,15 +80,17 @@ class PreferencesService:
 ### Profile Image Upload
 - Stored through the tenant-aware storage provider — NOT the `files` module: a
   profile image is not a `File` entity (no quota or File-row semantics)
-- Key: `users/{user_id}/profile.{ext}.{uuid4().hex}` — **versioned per upload**,
+- Key: `tenants/{tenant_id}/users/{user_id}/profile.{ext}.{uuid4().hex}` — **versioned per upload**,
   which is what makes replacement atomic: upload the new object, repoint the DB,
   then delete the previous object. A fixed `profile.{ext}` key made that
   impossible (an unchanged extension overwrote the only copy)
-- `{ext}` comes from the DETECTED magic-byte type, never the client filename
-- Supports: PNG, JPG, GIF, WebP (max 5MB)
-- URL stored on `users.profile_image_url`
+- `{ext}` and upload MIME type come from the DETECTED magic-byte type, never the client filename/header
+- Supports: PNG, JPG, GIF, WebP (max 5MB; never SVG)
+- Durable storage key stored on `users.profile_image_url` (never 1h expiring presigned URLs); served
+  inline via `GET /api/v1/users/{user_id}/avatar` and `GET /api/v1/user/me/image` with
+  `Content-Disposition: inline` and `X-Content-Type-Options: nosniff`
 - Cleanup marker: every key starts with `users/{user_id}/profile.` —
-  `_profile_key_from_url` is the ONE place that recovers a key from the URL
+  `_profile_key_from_url` is the ONE place that recovers a key from both stored keys and legacy URLs
 
 ## Touch Points / Key Files
 

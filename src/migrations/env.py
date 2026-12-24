@@ -6,7 +6,7 @@ from alembic import context
 from alembic.operations import ops
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
-from sqlalchemy.ext.asyncio import async_engine_from_config
+from sqlalchemy.ext.asyncio import create_async_engine
 
 # Canonical model registry (A-M6): one import wires every model into
 # Base.metadata for autogenerate — no per-module discovery loop.
@@ -19,14 +19,18 @@ from src.app.core.db.token_blacklist import TokenBlacklist  # noqa: F401
 # print("Registered tables:", Base.metadata.tables.keys())
 
 
+def _build_database_url() -> str:
+    """Build the URL-encoded async PostgreSQL DSN from grouped settings (P0-A 37.1)."""
+    return f"{settings.postgres.POSTGRES_ASYNC_PREFIX}{settings.postgres.POSTGRES_URI}"
+
+
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config
 
-config.set_main_option(
-    "sqlalchemy.url",
-    f"{settings.POSTGRES_ASYNC_PREFIX}{settings.POSTGRES_USER}:{settings.POSTGRES_PASSWORD.get_secret_value()}@{settings.POSTGRES_SERVER}:{settings.POSTGRES_PORT}/{settings.POSTGRES_DB}",
-)
+# Escape '%' as '%%' for ConfigParser interpolation safety while online/offline
+# runners pass _build_database_url() directly to SQLAlchemy / Alembic context.
+config.set_main_option("sqlalchemy.url", _build_database_url().replace("%", "%%"))
 
 
 if config.config_file_name is not None:
@@ -120,7 +124,7 @@ def run_migrations_offline() -> None:
 
     Calls to context.execute() here emit the given string to the script output.
     """
-    url = config.get_main_option("sqlalchemy.url")
+    url = _build_database_url()
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -146,9 +150,8 @@ def do_run_migrations(connection: Connection) -> None:
 
 async def run_async_migrations() -> None:
     """In this scenario we need to create an Engine and associate a connection with the context."""
-    connectable = async_engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
+    connectable = create_async_engine(
+        _build_database_url(),
         poolclass=pool.NullPool,
     )
 

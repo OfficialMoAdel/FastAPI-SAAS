@@ -161,6 +161,8 @@ class MagicLinkService:
             )
 
             # Store in database for audit trail with hashed token (H-14).
+            # P0-C (42.2): Defer commit so the magic-link row and its transactional
+            # outbox notification commit atomically in one transaction.
             from src.app.modules.auth.crud import create_magic_link
 
             await create_magic_link(
@@ -171,15 +173,17 @@ class MagicLinkService:
                 action="login",
                 ip_address=ip_address,
                 user_agent=user_agent,
+                commit=False,
             )
 
-            # Queue email for delivery (async task)
+            # Stage email notification via transactional outbox, then commit atomically
             await self._queue_magic_link_email(
                 email=email,
                 token=token,
                 user_id=user_id_val,
                 tenant_id=str(send_tenant),
             )
+            await self.db.commit()
         except Exception as e:
             logger.error("Failed to set up magic link", exc_info=True)
             # R2-23: the token must not outlive the failure that orphaned it —
@@ -439,14 +443,12 @@ class MagicLinkService:
             token: Magic link token.
             user_id: User ID for logging.
         """
-        from urllib.parse import quote
+        from src.app.core.events.notifications import build_frontend_token_url, request_notification
 
-        # Build magic link URL. URL-encode the token to guard against any special
-        # characters in future token formats and prevent URL truncation or injection.
-        magic_link_url = f"{settings.app.FRONTEND_URL}/auth/magic-link?token={quote(token, safe='')}"
-
-        # Standardized notification dispatch via unified outbox seam (Candidate 8)
-        from src.app.core.events.notifications import request_notification
+        # P0-C (42.2): Normalize trailing slash and URL-encode token; stage into
+        # transactional outbox (`db=self.db`) when a session is bound so
+        # magic-link emails survive Redis outages.
+        magic_link_url = build_frontend_token_url(settings.app.FRONTEND_URL, "/auth/magic-link", token)
 
         await request_notification(
             to_email=email,
@@ -454,6 +456,7 @@ class MagicLinkService:
             context={"magic_link_url": magic_link_url},
             tenant_id=tenant_id,
             user_id=user_id,
+            db=getattr(self, "db", None),
         )
 
     async def _discard_magic_link_token(self, manager: PendingTokenStore, token: str) -> None:

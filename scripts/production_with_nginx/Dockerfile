@@ -1,27 +1,43 @@
-# --------- requirements ---------
+# --------- Builder Stage (P0-D 41.1: uv-based, aligned with root Dockerfile) ---------
+FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim AS builder
 
-FROM python:3.13 as requirements-stage
+ENV UV_COMPILE_BYTECODE=1
+ENV UV_LINK_MODE=copy
 
-WORKDIR /tmp
+WORKDIR /app
 
-RUN pip install poetry
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-install-project --no-dev
 
-COPY ./pyproject.toml ./poetry.lock* /tmp/
+COPY . .
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev
 
-RUN poetry export -f requirements.txt --output requirements.txt --without-hashes
+# --------- Final Production Stage ---------
+FROM python:3.13-slim-bookworm
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
 
-# --------- final image build ---------
-FROM python:3.13
+RUN useradd -m -s /bin/bash app
 
 WORKDIR /code
 
-COPY --from=requirements-stage /tmp/requirements.txt /code/requirements.txt
+COPY --from=builder --chown=app:app /app/.venv /app/.venv
+COPY --from=builder --chown=app:app /app/src /code/src
 
-RUN pip install --no-cache-dir --upgrade -r /code/requirements.txt
+ENV PATH="/app/.venv/bin:$PATH"
+ENV PYTHONPATH="/code"
 
-COPY ./src/app /code/app
+RUN mkdir -p /code/logs && chown -R app:app /code/logs
 
-# -------- replace with comment to run with gunicorn --------
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
-# CMD ["gunicorn", "app.main:app", "-w", "4", "-k", "uvicorn.workers.UvicornWorker", "-b", "0.0.0.0:8000"]
+USER app
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8000/api/v1/health || exit 1
+
+CMD ["gunicorn", "src.app.main:app", "-w", "4", "-k", "uvicorn.workers.UvicornWorker", "-b", "0.0.0.0:8000"]
