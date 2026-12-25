@@ -48,7 +48,10 @@ async def test_tenants(
 
     yield tenant_a, tenant_b
 
-    # Cleanup
+    # Cleanup under bypass_rls so FORCE ROW LEVEL SECURITY under a NOBYPASSRLS role
+    # permits removing cascading tenant-scoped test rows.
+    conn = await db_session.connection()
+    await conn.execute(text("SET LOCAL app.bypass_rls = 'true'"))
     await db_session.delete(tenant_a)
     await db_session.delete(tenant_b)
     await db_session.commit()
@@ -69,6 +72,8 @@ async def test_users(
     """
     tenant_a, tenant_b = test_tenants
 
+    conn = await db_session.connection()
+    await conn.execute(text("SET LOCAL app.bypass_rls = 'true'"))
     user_a = User(
         name="User A",
         email="user_a@test.com",
@@ -86,8 +91,6 @@ async def test_users(
 
     db_session.add_all([user_a, user_b])
     await db_session.commit()
-    await db_session.refresh(user_a)
-    await db_session.refresh(user_b)
 
     yield user_a, user_b
 
@@ -102,6 +105,8 @@ async def test_posts(
     tenant_a, tenant_b = test_tenants
     user_a, user_b = test_users
 
+    conn = await db_session.connection()
+    await conn.execute(text("SET LOCAL app.bypass_rls = 'true'"))
     post_a = AIChatSession(
         title="Session by Tenant A",
         tenant_id=tenant_a.id,
@@ -115,8 +120,6 @@ async def test_posts(
 
     db_session.add_all([post_a, post_b])
     await db_session.commit()
-    await db_session.refresh(post_a)
-    await db_session.refresh(post_b)
 
     yield post_a, post_b
 

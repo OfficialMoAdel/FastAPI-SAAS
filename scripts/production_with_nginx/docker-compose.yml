@@ -1,11 +1,11 @@
 services:
   web:
     build:
-      context: .
+      context: ../..
       dockerfile: scripts/production_with_nginx/Dockerfile
     command: gunicorn src.app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 0.0.0.0:8000
     env_file:
-      - ./src/.env
+      - ../../src/.env
     environment:
       # P0-D (41.2): Trust the Docker bridge subnet carrying Nginx so
       # get_client_ip() reads the real client IP from X-Forwarded-For instead of
@@ -17,22 +17,22 @@ services:
       - db
       - redis
     volumes:
-      - ./src:/code/src
-      - ./src/.env:/code/.env
+      - ../../src:/code/src
+      - ../../src/.env:/code/.env
 
   worker:
     build:
-      context: .
+      context: ../..
       dockerfile: scripts/production_with_nginx/Dockerfile
     command: arq src.app.core.worker.settings.WorkerSettings
     env_file:
-      - ./src/.env
+      - ../../src/.env
     depends_on:
       - db
       - redis
     volumes:
-      - ./src:/code/src
-      - ./src/.env:/code/.env
+      - ../../src:/code/src
+      - ../../src/.env:/code/.env
     healthcheck:
       test: ["CMD", "arq", "--check", "src.app.core.worker.settings.WorkerSettings"]
       interval: 30s
@@ -46,7 +46,7 @@ services:
     # or point at a fresh volume (e.g. postgres-data-16) before starting PG 16.
     image: postgres:16
     env_file:
-      - ./src/.env
+      - ../../src/.env
     volumes:
       - postgres-data:/var/lib/postgresql/data
     expose:
@@ -65,7 +65,7 @@ services:
       - "80:80"
       # - "443:443"  # Uncomment with TLS certs mounted for production HTTPS
     volumes:
-      - ./default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ../../default.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
       - web
 

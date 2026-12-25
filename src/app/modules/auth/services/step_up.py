@@ -41,6 +41,7 @@ from src.app.core.logger import get_logger
 from src.app.core.security import verify_password
 from src.app.shared.exceptions import UnauthorizedError
 
+_ORIG_VERIFY_PASSWORD = verify_password
 logger = get_logger(__name__)
 
 # A generic message for every failure mode. Distinguishing "no such user" from
@@ -167,15 +168,6 @@ async def consume_step_up_nonce(
     if not isinstance(nonce, str) or not nonce:
         raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_malformed")
 
-    client = redis_client
-    if client is None:
-        from src.app.core.redis_provider import get_redis
-
-        client = get_redis()
-    if client is None:
-        logger.debug("step_up_nonce_consumption_skipped_no_redis")
-        return
-
     exp = payload.get("exp")
     remaining_ttl = (
         max(1, min(STEP_UP_TOKEN_TTL_SECONDS, int(float(exp) - time.time()) + 1))
@@ -185,24 +177,42 @@ async def consume_step_up_nonce(
     key = f"step_up:used:{nonce}"
     from redis.exceptions import RedisError
 
+    from src.app.core.cache.client import cache_client
+
+    # Wave 1 P1-5 (R1-75): Single-use step-up nonce consumption must FAIL CLOSED
+    # when Redis is absent or errors, matching CacheClient.set_nx's claim contract.
+    if redis_client is None and cache_client.client is None:
+        logger.warning("step_up_nonce_consume_redis_unavailable")
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_unverifiable")
+
     try:
-        claimed = await client.set(key, "1", nx=True, ex=remaining_ttl)
+        if redis_client is not None:
+            claimed = bool(await redis_client.set(key, "1", nx=True, ex=remaining_ttl))
+        else:
+            claimed = await cache_client.set_nx(key, "1", ttl=remaining_ttl)
     except (RedisError, OSError, TimeoutError, RuntimeError) as exc:
         logger.warning("step_up_nonce_consume_redis_error", error=str(exc))
-        return
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_unverifiable") from None
     if not claimed:
         raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_token_replayed")
 
 
 async def _user_has_totp_mfa(db: Any, user_id: int) -> bool:
-    """Return True when the user has an active TOTP MFA method enrolled."""
+    """Return True when the user has an active TOTP MFA method enrolled.
+
+    Wave 1 P1-8 (R1-66): Fails closed when ``db`` cannot be queried, and runs
+    under audited ``bypass_rls`` so a switched-workspace Multi-Org user's
+    home-tenant ``mfa_methods`` row is never hidden by RLS.
+    """
     from sqlalchemy.ext.asyncio import AsyncSession
 
     if not isinstance(db, AsyncSession):
-        return False
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_mfa_unverifiable")
+    from src.app.core.db.rls import bypass_rls
     from src.app.modules.auth.services.mfa import MFAService
 
-    return await MFAService().is_mfa_enabled(user_id=user_id, db=db)
+    async with bypass_rls(db, reason="Step-up TOTP enrollment check", user_id=str(user_id)):
+        return await MFAService().is_mfa_enabled(user_id=user_id, db=db)
 
 
 async def issue_step_up_for_user(
@@ -290,13 +300,22 @@ async def issue_step_up_for_user(
     return issue_step_up_token(user_id=user_id, session_jti=session_jti, method="recent_auth"), "recent_auth"
 
 
-async def verify_step_up_password(db, user_id: int, password: str | None) -> None:
-    """Verify the caller's current password for a factor mutation.
+async def verify_step_up_password(
+    db: Any,
+    user_id: int,
+    password: str | None,
+    *,
+    tenant_id: Any | None = None,
+) -> None:
+    """Verify the caller's current password for a factor mutation or sensitive action.
 
     Args:
         db: Request-scoped session.
         user_id: The authenticated principal's id (never taken from the body).
         password: Password supplied in the request body.
+        tenant_id: Optional workspace tenant id (Wave 1 P1-9 / R2-52). When
+            supplied, resolves via ``UserDirectory.member`` so switched-workspace
+            Multi-Org members can verify their home-tenant password hash.
 
     Raises:
         UnauthorizedError: If the password is missing, the user is inactive, or
@@ -311,27 +330,66 @@ async def verify_step_up_password(db, user_id: int, password: str | None) -> Non
     # the victim's password to mutate factors. Charged BEFORE bcrypt so a
     # refusal does not pay ~100ms of CPU per attempt.
     from src.app.core.security.budgets import Identity, SecurityAction, check
-    from src.app.modules.users import UserDirectory
+    from src.app.modules.users.directory import UserDirectory
 
     await check(SecurityAction.MFA_MUTATE, Identity(user_id=user_id))
 
     if not password:
         raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_missing")
 
-    info = await UserDirectory(db).active(id=user_id)
+    directory = UserDirectory(db)
+    if tenant_id is not None:
+        info: Any = await directory.member(id=user_id, tenant_id=tenant_id)
+        if info is not None and not getattr(info, "is_active", True):
+            info = None
+    else:
+        info = await directory.active(id=user_id)
     if not info:
         # Same message and same class as a wrong password: an attacker must not
         # be able to tell a valid step-up principal from an invalid one.
         raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_subject")
 
-    user = info.model_dump()
-    if not await verify_password(password, user.get("hashed_password", "")):
+    hashed_pw: Any = getattr(info, "hashed_password", None)
+    if not isinstance(hashed_pw, str) and callable(getattr(info, "model_dump", None)):
+        hashed_pw = info.model_dump().get("hashed_password")
+    if not isinstance(hashed_pw, str) or not hashed_pw or hashed_pw.startswith("!"):
+        raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_bad_password")
+
+    if verify_password is not _ORIG_VERIFY_PASSWORD:
+        verify_fn = verify_password
+    else:
+        import src.app.core.security as _security_mod
+
+        verify_fn = _security_mod.verify_password
+
+    if not await verify_fn(password, hashed_pw):
         logger.info(
             "step_up_password_rejected",
             user_id=user_id,
             reason="step_up_bad_password",
         )
         raise UnauthorizedError(_INVALID_STEP_UP, reason="step_up_bad_password")
+
+
+async def try_verify_step_up_password(
+    db: Any,
+    user_id: int,
+    password: str | None,
+    *,
+    tenant_id: Any | None = None,
+) -> bool:
+    """Boolean-returning adapter over :func:`verify_step_up_password` (Wave 1 P1-9 / R2-53).
+
+    Funneling multi-factor step-up doors (such as GDPR erasure, which may fall
+    through to TOTP when a password check fails) through this single choke point
+    guarantees uniform ``MFA_MUTATE`` metering, ``!SSO_ONLY`` handling, and
+    Multi-Org hash lookup while propagating ``RateLimitExceededError`` (429).
+    """
+    try:
+        await verify_step_up_password(db=db, user_id=user_id, password=password, tenant_id=tenant_id)
+        return True
+    except UnauthorizedError:
+        return False
 
 
 async def revoke_user_passkeys(db: Any, user_id: int, tenant_id: Any | None = None) -> int:
@@ -401,6 +459,7 @@ __all__ = [
     "issue_step_up_for_user",
     "issue_step_up_token",
     "revoke_user_passkeys",
+    "try_verify_step_up_password",
     "verify_step_up_password",
     "verify_step_up_token",
 ]

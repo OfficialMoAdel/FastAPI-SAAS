@@ -175,6 +175,25 @@ class PasswordLifecycleService:
         started = time.monotonic()
         min_duration_s = 0.20
 
+        # Wave 1 P1-3 (R2-37 / R2-56): Pre-validate FRONTEND_URL (and ENCRYPTION_KEY
+        # outside local) BEFORE branching on `if user:` so misconfiguration raises a
+        # uniform 503 for all callers instead of a 500 only for existing accounts
+        # (which would create an account-enumeration oracle).
+        from src.app.core.config import EnvironmentOption
+        from src.app.shared.exceptions import ServiceUnavailableError
+
+        if not (settings.app.FRONTEND_URL or "").strip():
+            logger.error("password_reset_frontend_url_unconfigured")
+            raise ServiceUnavailableError("Password reset is temporarily unavailable.")
+        if settings.env.ENVIRONMENT != EnvironmentOption.LOCAL:
+            from src.app.core.security.encryption import EncryptionError, get_encryption
+
+            try:
+                get_encryption()
+            except (ValueError, EncryptionError) as exc:
+                logger.error("password_reset_encryption_unconfigured", error=str(exc))
+                raise ServiceUnavailableError("Password reset is temporarily unavailable.") from exc
+
         # BUG FIX: Also require is_active=True to prevent inactive accounts from
         # resetting their password without going through account reactivation.
         directory = UserDirectory(db)

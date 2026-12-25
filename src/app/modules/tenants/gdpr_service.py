@@ -791,8 +791,9 @@ class GDPRService:
         notifications_scrubbed = int(getattr(notif_res, "rowcount", 0) or 0)
 
         # 4. Scrub IP, user-agent, AND PII inside JSONB details from audit_logs (P0-C2 12.2 + P1 R0-17 + P2 R0-24).
-        # Include both rows authored by the erased user AND rows recorded under another
-        # actor where the erased user is the target (entity_id or email/username in details).
+        # Wave 1 P1-6 (R1-77 / R1-69): Run across ALL tenants under audited bypass_rls
+        # and include both old_email and old_username predicates so cross-tenant
+        # workspace audit rows authored by or referencing the erased user are scrubbed.
         # Process in keyset-paginated batches of 500 so high-volume accounts cannot OOM.
         known_pii = frozenset(v.lower() for v in (old_email, old_username) if v)
         audit_predicates: list[Any] = [
@@ -802,50 +803,47 @@ class GDPRService:
         if old_email:
             escaped_email = old_email.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             audit_predicates.append(cast(AuditLog.details, String).ilike(f"%{escaped_email}%", escape="\\"))
+        if old_username:
+            escaped_username = old_username.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            audit_predicates.append(cast(AuditLog.details, String).ilike(f"%{escaped_username}%", escape="\\"))
         audit_logs_anonymized = 0
         audit_batch_size = 500
         last_audit_id: Any = None
-        while True:
-            batch_stmt = select(AuditLog).where(or_(*audit_predicates))
-            if last_audit_id is not None:
-                batch_stmt = batch_stmt.where(AuditLog.id > last_audit_id)
-            batch_stmt = batch_stmt.order_by(AuditLog.id.asc()).limit(audit_batch_size)
-            audit_rows = list(
-                (
-                    await execute_scoped(
-                        batch_stmt,
-                        db=self.db,
-                        model=AuditLog,
-                        scope=scope,
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            if not audit_rows:
-                break
-            for audit_row in audit_rows:
-                is_author = audit_row.user_id == user_id
-                row_changed = False
-                if is_author:
-                    audit_row.ip_address = None
-                    audit_row.user_agent = None
-                    row_changed = True
-                if audit_row.details is not None:
-                    redacted_details, changed = _redact_audit_details(
-                        audit_row.details,
-                        known_pii=known_pii,
-                        redact_all_pii_keys=is_author,
-                    )
-                    if changed:
-                        audit_row.details = redacted_details
+        async with bypass_rls(
+            self.db,
+            reason="GDPR Art. 17 cross-tenant audit log PII erasure",
+            user_id=actor_ref,
+        ):
+            while True:
+                batch_stmt = select(AuditLog).where(or_(*audit_predicates))
+                if last_audit_id is not None:
+                    batch_stmt = batch_stmt.where(AuditLog.id > last_audit_id)
+                batch_stmt = batch_stmt.order_by(AuditLog.id.asc()).limit(audit_batch_size)
+                audit_rows = list((await self.db.execute(batch_stmt)).scalars().all())
+                if not audit_rows:
+                    break
+                for audit_row in audit_rows:
+                    is_author = audit_row.user_id == user_id
+                    row_changed = False
+                    if is_author:
+                        audit_row.ip_address = None
+                        audit_row.user_agent = None
                         row_changed = True
-                if row_changed:
-                    audit_logs_anonymized += 1
-            await self.db.flush()
-            last_audit_id = audit_rows[-1].id
-            if len(audit_rows) < audit_batch_size:
-                break
+                    if audit_row.details is not None:
+                        redacted_details, changed = _redact_audit_details(
+                            audit_row.details,
+                            known_pii=known_pii,
+                            redact_all_pii_keys=is_author,
+                        )
+                        if changed:
+                            audit_row.details = redacted_details
+                            row_changed = True
+                    if row_changed:
+                        audit_logs_anonymized += 1
+                await self.db.flush()
+                last_audit_id = audit_rows[-1].id
+                if len(audit_rows) < audit_batch_size:
+                    break
 
         # 5. Count retained financial ledgers (BillingRecord & UserSubscription stay untouched).
         billing_retained = int(

@@ -81,15 +81,39 @@ def protect_outbox_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     new_context = dict(context)
     encryption: Any = None
+    encryption_skipped_local = False
     for key, value in context.items():
         if not isinstance(key, str) or not _is_sensitive_context_key(key):
             continue
         if isinstance(value, str) and value and value != _REDACTED_PLACEHOLDER:
-            if encryption is None:
-                from src.app.core.security.encryption import get_encryption
+            if encryption is None and not encryption_skipped_local:
+                from src.app.core.config import EnvironmentOption, settings
+                from src.app.core.security.encryption import EncryptionError, get_encryption
+                from src.app.shared.exceptions import ServiceUnavailableError
 
-                encryption = get_encryption()
-            new_context[key] = {_ENCRYPTED_VALUE_MARKER: encryption.encrypt_column(value)}
+                try:
+                    encryption = get_encryption()
+                except (ValueError, EncryptionError) as exc:
+                    if settings.env.ENVIRONMENT == EnvironmentOption.LOCAL:
+                        logger.warning(
+                            "outbox_payload_encryption_skipped_local_no_key",
+                            error=str(exc),
+                        )
+                        encryption_skipped_local = True
+                    else:
+                        raise ServiceUnavailableError(
+                            "Outbox payload encryption is unavailable; check ENCRYPTION_KEY configuration."
+                        ) from exc
+            if encryption is not None:
+                from src.app.core.security.encryption import EncryptionError
+                from src.app.shared.exceptions import ServiceUnavailableError
+
+                try:
+                    new_context[key] = {_ENCRYPTED_VALUE_MARKER: encryption.encrypt_column(value)}
+                except EncryptionError as exc:
+                    raise ServiceUnavailableError(
+                        "Failed to encrypt sensitive outbox payload."
+                    ) from exc
     protected["context"] = new_context
     return protected
 
@@ -349,16 +373,19 @@ async def drain_outbox_batch(
         except ValueError:
             priority_enum = EventPriority.NORMAL
 
-        envelope_payload = unprotect_outbox_payload(dict(row.payload or {}))
-        # P1 (R0-18): Always stamp the authoritative outbox row id so a recycled
-        # payload carrying a prior `_outbox_id` cannot collide in Redis dedup.
-        envelope_payload["_outbox_id"] = str(row.id)
-        if row.idempotency_key:
-            envelope_payload.setdefault("_idempotency_key", row.idempotency_key)
-        if row.tenant_id != SYSTEM_TENANT_UUID and not envelope_payload.get("tenant_id"):
-            envelope_payload["tenant_id"] = str(row.tenant_id)
-
         try:
+            # P0-2 (R2-59): Decrypt inside the per-row fault-isolation boundary so a
+            # DecryptionError or corrupt/unreadable payload retries or dead-letters
+            # this row without aborting the batch and rolling back published rows.
+            envelope_payload = unprotect_outbox_payload(dict(row.payload or {}))
+            # P1 (R0-18): Always stamp the authoritative outbox row id so a recycled
+            # payload carrying a prior `_outbox_id` cannot collide in Redis dedup.
+            envelope_payload["_outbox_id"] = str(row.id)
+            if row.idempotency_key:
+                envelope_payload.setdefault("_idempotency_key", row.idempotency_key)
+            if row.tenant_id != SYSTEM_TENANT_UUID and not envelope_payload.get("tenant_id"):
+                envelope_payload["tenant_id"] = str(row.tenant_id)
+
             with preserved_tenant():
                 if row.tenant_id != SYSTEM_TENANT_UUID:
                     bind_tenant(fabricate_job_tenant(row.tenant_id))
@@ -369,7 +396,10 @@ async def drain_outbox_batch(
             row.payload = scrub_outbox_payload(row.payload or {})
             published += 1
         except Exception as exc:
-            row.last_error = str(exc)[:1000]
+            from src.app.core.security.encryption import DecryptionError
+
+            err_prefix = "payload_decrypt_failed: " if isinstance(exc, DecryptionError) else ""
+            row.last_error = f"{err_prefix}{exc}"[:1000]
             if row.attempts >= row.max_attempts:
                 row.status = OutboxStatus.DEAD_LETTERED.value
                 row.payload = scrub_outbox_payload(row.payload or {})

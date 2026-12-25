@@ -267,8 +267,17 @@ class StorageAdminService:
                 new_region = new_credentials.get("region")
                 settings.region = new_region if switching_provider else (new_region or settings.region)
         elif target_provider == StorageProviderType.LOCAL and switching_provider:
-            # P2-5: Credential-less switch back to LOCAL clears cloud metadata & stale credentials.
-            settings.credentials_encrypted = None
+            # P2-5 + Wave1 P1-1 (R2-54): Credential-less switch back to LOCAL clears
+            # cloud metadata and seeds a valid, encrypted tenant-scoped base_path under
+            # STORAGE_LOCAL_ROOT so subsequent get_provider_for_settings() calls work
+            # immediately instead of failing with missing 'base_path'.
+            from src.app.modules.storage.schemas import _storage_root
+
+            default_base_path = str((_storage_root() / str(tenant_id)).resolve())
+            default_local_creds = {"base_path": default_base_path, "base_url": "/files"}
+            credentials_json = str(json_dumps(default_local_creds, as_str=True))
+            encryption = get_encryption()
+            settings.credentials_encrypted = encryption.encrypt_credential(credentials_json.encode())
             settings.bucket_name = None
             settings.region = None
 

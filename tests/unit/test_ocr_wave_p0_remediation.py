@@ -477,14 +477,21 @@ async def test_p0_7_outbox_encrypts_at_rest_decrypts_on_relay_scrubs_and_purges(
 
 
 def test_p0_8_docker_compose_paths_and_worker_healthchecks() -> None:
-    prod_compose = yaml.safe_load((REPO_ROOT / "scripts/production_with_nginx/docker-compose.yml").read_text("utf-8"))
+    compose_dir = REPO_ROOT / "scripts/production_with_nginx"
+    prod_compose = yaml.safe_load((compose_dir / "docker-compose.yml").read_text("utf-8"))
     for svc_name in ("web", "worker"):
         svc = prod_compose["services"][svc_name]
-        assert svc["build"]["context"] == "."
+        assert svc["build"]["context"] == "../.."
+        resolved_ctx = (compose_dir / svc["build"]["context"]).resolve()
+        assert resolved_ctx == REPO_ROOT
         assert svc["build"]["dockerfile"] == "scripts/production_with_nginx/Dockerfile"
-        assert "./src/.env" in svc["env_file"]
-        assert not any(".." in str(v) for v in svc["volumes"])
-    assert "./default.conf:/etc/nginx/conf.d/default.conf:ro" in prod_compose["services"]["nginx"]["volumes"]
+        assert (resolved_ctx / svc["build"]["dockerfile"]).is_file()
+        assert "../../src/.env" in svc["env_file"]
+        assert "../../src:/code/src" in svc["volumes"]
+        assert "../../src/.env:/code/.env" in svc["volumes"]
+    assert "../../src/.env" in prod_compose["services"]["db"]["env_file"]
+    assert "../../default.conf:/etc/nginx/conf.d/default.conf:ro" in prod_compose["services"]["nginx"]["volumes"]
+    assert (compose_dir / "../../default.conf").resolve().is_file()
     assert "arq" in prod_compose["services"]["worker"]["healthcheck"]["test"]
     assert "--check" in prod_compose["services"]["worker"]["healthcheck"]["test"]
 
@@ -498,3 +505,164 @@ def test_p0_8_docker_compose_paths_and_worker_healthchecks() -> None:
     )
     assert root_compose["services"]["create_superuser"]["healthcheck"]["disable"] is True
     assert root_compose["services"]["pytest"]["healthcheck"]["disable"] is True
+
+
+# ---------------------------------------------------------------------------
+# Wave 0 (R2-60): Legacy API key upgrade avoids PostgreSQL self-deadlock
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_wave0_p0_1_legacy_api_key_avoids_request_row_lock_and_writes_last_used_isolated() -> None:
+    tenant_id = uuid4()
+    legacy_key_row = SimpleNamespace(
+        id=99,
+        user_id=7,
+        tenant_id=tenant_id,
+        hashed_key="legacy_sha256_digest",
+        scopes='["read"]',
+        expires_at=None,
+        valid_from=None,
+        user=SimpleNamespace(tier_id=2, tier=SimpleNamespace(name="pro")),
+    )
+    request_db = MagicMock()
+    exec_result = MagicMock()
+    exec_result.scalar_one_or_none.return_value = legacy_key_row
+    request_db.execute = AsyncMock(return_value=exec_result)
+
+    svc = APIKeyService(request_db)
+    svc.crud = MagicMock()
+    svc.crud.update = AsyncMock()
+
+    # 1) Legacy hit in _validate_from_db MUST NOT acquire a row lock on self.db
+    res_legacy = await svc._validate_from_db("current_hmac_digest", "legacy_sha256_digest")
+    assert res_legacy is not None
+    assert res_legacy["_legacy_digest"] is True
+    svc.crud.update.assert_not_awaited()
+
+    # 2) Isolated upgrade writes BOTH hashed_key and last_used_at in one atomic UPDATE
+    isolated_db = AsyncMock()
+    rls_cm = MagicMock()
+    rls_cm.__aenter__ = AsyncMock(return_value=None)
+    rls_cm.__aexit__ = AsyncMock(return_value=False)
+    with patch("src.app.core.db.rls.rls_context", return_value=rls_cm):
+        ok = await svc._apply_legacy_digest_update(
+            isolated_db,
+            key_id=99,
+            tenant_id=tenant_id,
+            current_digest="current_hmac_digest",
+        )
+    assert ok is True
+    svc.crud.update.assert_awaited_once()
+    call_kwargs = svc.crud.update.call_args.kwargs
+    assert call_kwargs["db"] is isolated_db
+    assert call_kwargs["commit"] is True
+    assert call_kwargs["object"]["hashed_key"] == "current_hmac_digest"
+    assert isinstance(call_kwargs["object"]["last_used_at"], datetime)
+
+    # 3) Non-legacy hit still updates last_used_at on self.db with commit=False
+    svc.crud.update.reset_mock()
+    legacy_key_row.hashed_key = "current_hmac_digest"
+    res_current = await svc._validate_from_db("current_hmac_digest", "legacy_sha256_digest")
+    assert res_current is not None
+    assert res_current["_legacy_digest"] is False
+    svc.crud.update.assert_awaited_once()
+    assert svc.crud.update.call_args.kwargs["db"] is request_db
+    assert svc.crud.update.call_args.kwargs["commit"] is False
+    assert "last_used_at" in svc.crud.update.call_args.kwargs["object"]
+
+
+# ---------------------------------------------------------------------------
+# Wave 0 (R2-59): Outbox DecryptionError is isolated per row
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_wave0_p0_2_outbox_decrypt_error_isolated_per_row_without_poisoning_batch() -> None:
+    from cryptography.fernet import Fernet
+    from pydantic import SecretStr
+
+    from src.app.core.security.encryption import reset_encryption_caches
+
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    key_v1 = Fernet.generate_key().decode()
+    key_v2 = Fernet.generate_key().decode()
+
+    async with session_factory() as session:
+        tenant = Tenant(name="Outbox Decrypt Tenant", slug="outbox-decrypt-tenant")
+        session.add(tenant)
+        await session.flush()
+
+        # Enqueue row 1 encrypted under key_v1 (simulating lost/rotated key)
+        with (
+            patch.object(settings.crypt, "ENCRYPTION_KEY", SecretStr(key_v1)),
+            patch.object(settings.crypt, "ENCRYPTION_KEY_OLD", None),
+        ):
+            reset_encryption_caches()
+            bad_row = await enqueue_outbox_event(
+                session,
+                event_name="notification.request",
+                payload={
+                    "to_email": "corrupt@example.com",
+                    "template_name": "password_reset",
+                    "context": {"reset_link": "https://app.example.com/reset?token=old-secret"},
+                },
+                tenant_id=tenant.id,
+                max_attempts=1,
+            )
+            bad_row.next_attempt_at = t0
+
+        # Switch active key to key_v2 without ENCRYPTION_KEY_OLD, then enqueue healthy row 2
+        with (
+            patch.object(settings.crypt, "ENCRYPTION_KEY", SecretStr(key_v2)),
+            patch.object(settings.crypt, "ENCRYPTION_KEY_OLD", None),
+        ):
+            reset_encryption_caches()
+            good_row = await enqueue_outbox_event(
+                session,
+                event_name="notification.request",
+                payload={
+                    "to_email": "healthy@example.com",
+                    "template_name": "password_reset",
+                    "context": {"reset_link": "https://app.example.com/reset?token=fresh-secret"},
+                },
+                tenant_id=tenant.id,
+                max_attempts=3,
+            )
+            good_row.next_attempt_at = t0
+            await session.commit()
+
+            relayed: list[dict] = []
+
+            async def _pub(name: str, payload: dict, priority: EventPriority) -> None:
+                relayed.append(payload)
+
+            res = await drain_outbox_batch(session, publisher=_pub, now=t0)
+
+        assert res.claimed == 2
+        assert res.published == 1
+        assert res.dead_lettered == 1
+        assert len(relayed) == 1
+        assert relayed[0]["to_email"] == "healthy@example.com"
+        assert relayed[0]["context"]["reset_link"] == "https://app.example.com/reset?token=fresh-secret"
+
+        await session.refresh(bad_row)
+        await session.refresh(good_row)
+        assert bad_row.status == OutboxStatus.DEAD_LETTERED.value
+        assert bad_row.last_error is not None
+        assert bad_row.last_error.startswith("payload_decrypt_failed:")
+        assert bad_row.payload["context"]["reset_link"] == "[REDACTED]"
+        assert good_row.status == OutboxStatus.PUBLISHED.value
+        assert good_row.payload["context"]["reset_link"] == "[REDACTED]"
+
+    reset_encryption_caches()
+    await engine.dispose()

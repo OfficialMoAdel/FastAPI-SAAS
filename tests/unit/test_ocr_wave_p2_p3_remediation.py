@@ -204,7 +204,12 @@ async def test_p2_5_storage_switch_to_local_without_credentials_clears_cloud_fie
         updated = await service.update_settings(tid, update)
 
     assert updated.provider == "local"
-    assert updated.credentials_encrypted is None
+    assert updated.credentials_encrypted is not None
+    decrypted = service._decrypt_credentials(updated)
+    assert str(tid) in decrypted["base_path"]
+    assert decrypted.get("base_url") == "/files"
+    provider = service.get_provider_for_settings(updated)
+    assert provider is not None
     assert updated.bucket_name is None
     assert updated.region is None
     mock_close.assert_awaited_once()

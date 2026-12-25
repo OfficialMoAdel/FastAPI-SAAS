@@ -104,6 +104,13 @@ _ip_status_l1_seam = L1Cache(
 )
 
 
+def _canonical_ip(ip_address: str) -> str:
+    """Normalize IPv4/IPv6/IPv4-mapped addresses to one canonical key form (Wave 1 P1-7 / R2-41)."""
+    from src.app.core.utils.ip_utils import sanitize_ip_for_db
+
+    return sanitize_ip_for_db(ip_address) or ip_address.strip()
+
+
 def invalidate_ip_status_cache(ip_address: str | None = None) -> None:
     """Drop one or all clean-status negative-cache entries.
 
@@ -115,12 +122,13 @@ def invalidate_ip_status_cache(ip_address: str | None = None) -> None:
     if ip_address is None or ip_address == "*":
         _ip_status_l1_seam.clear()
     else:
-        _ip_status_l1_seam.drop(ip_address)
+        _ip_status_l1_seam.drop(_canonical_ip(ip_address))
 
 
 async def _publish_ip_status_l1_invalidation(ip_address: str | None = None) -> None:
     """Broadcast IP negative-cache invalidation to sibling workers via Pub/Sub."""
-    await _ip_status_l1_seam.publish("*" if ip_address is None else ip_address)
+    payload = "*" if ip_address is None or ip_address == "*" else _canonical_ip(ip_address)
+    await _ip_status_l1_seam.publish(payload)
 
 
 class IPFilterService:
@@ -144,9 +152,7 @@ class IPFilterService:
         whitelist/blacklist entry took up to _IP_STATUS_NEGATIVE_TTL to become
         visible.
         """
-        from src.app.core.utils.ip_utils import sanitize_ip_for_db
-
-        ip_address = sanitize_ip_for_db(ip_address) or ip_address
+        ip_address = _canonical_ip(ip_address)
         key = f"{self.WHITELIST_PREFIX}{ip_address}"
         data = {
             "ip_address": ip_address,
@@ -182,9 +188,7 @@ class IPFilterService:
 
     async def remove_from_whitelist(self, ip_address: str) -> bool:
         """Remove an IP address from the whitelist. (S-39: invalidate after.)"""
-        from src.app.core.utils.ip_utils import sanitize_ip_for_db
-
-        ip_address = sanitize_ip_for_db(ip_address) or ip_address
+        ip_address = _canonical_ip(ip_address)
         try:
             async with get_redis_client() as client:
                 removed = bool(await client.delete(f"{self.WHITELIST_PREFIX}{ip_address}") > 0)
@@ -207,9 +211,7 @@ class IPFilterService:
         S-39: see add_to_whitelist — the cache drop moves after the write so a
         concurrent reader cannot re-arm the stale "not banned" entry.
         """
-        from src.app.core.utils.ip_utils import sanitize_ip_for_db
-
-        ip_address = sanitize_ip_for_db(ip_address) or ip_address
+        ip_address = _canonical_ip(ip_address)
         key = f"{self.BLACKLIST_PREFIX}{ip_address}"
         data = {
             "ip_address": ip_address,
@@ -245,9 +247,7 @@ class IPFilterService:
 
     async def remove_from_blacklist(self, ip_address: str) -> bool:
         """Remove an IP address from the blacklist. (S-39: invalidate after.)"""
-        from src.app.core.utils.ip_utils import sanitize_ip_for_db
-
-        ip_address = sanitize_ip_for_db(ip_address) or ip_address
+        ip_address = _canonical_ip(ip_address)
         try:
             async with get_redis_client() as client:
                 removed = bool(await client.delete(f"{self.BLACKLIST_PREFIX}{ip_address}") > 0)
@@ -262,6 +262,7 @@ class IPFilterService:
         """Check whether an IP is whitelisted."""
         if not settings.security.IP_WHITELIST_ENABLED:
             return False
+        ip_address = _canonical_ip(ip_address)
         async with get_redis_client() as client:
             if client:
                 return bool(await client.exists(f"{self.WHITELIST_PREFIX}{ip_address}") > 0)
@@ -271,6 +272,7 @@ class IPFilterService:
         """Check whether an IP is blacklisted."""
         if not settings.security.IP_BLACKLIST_ENABLED:
             return False
+        ip_address = _canonical_ip(ip_address)
         async with get_redis_client() as client:
             if client:
                 return bool(await client.exists(f"{self.BLACKLIST_PREFIX}{ip_address}") > 0)
@@ -281,6 +283,7 @@ class IPFilterService:
         if not settings.security.IP_BLACKLIST_ENABLED and not settings.security.IP_WHITELIST_ENABLED:
             return False, False
 
+        ip_address = _canonical_ip(ip_address)
         cached = _ip_status_negative_cache.get(ip_address)
         if cached is not None:
             return cached

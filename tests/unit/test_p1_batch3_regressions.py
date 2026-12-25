@@ -294,6 +294,7 @@ class TestP1351MultiFactorStepUpToken:
                 "src.app.modules.users.UserDirectory.active",
                 AsyncMock(return_value=MagicMock(model_dump=lambda: {"id": 42, "hashed_password": "!SSO_ONLY"})),
             ),
+            patch("src.app.modules.auth.services.step_up._user_has_totp_mfa", AsyncMock(return_value=False)),
         ):
             token, method = await issue_step_up_for_user(db=MagicMock(), user_id=42, request=fresh_req)
             assert method == "recent_auth"

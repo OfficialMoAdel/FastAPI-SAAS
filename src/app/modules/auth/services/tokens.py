@@ -94,11 +94,12 @@ class TokenIssuer:
         """
         # A3: mint ONE stable sid per session up front so access and refresh
         # tokens share it (copy data to avoid mutating caller's dict).
-        # P0-B (R1-80): mint an immutable interactive-login ``auth_time`` once
-        # here so refresh rotation can carry it without resetting step-up freshness.
+        # P0-B (R1-80) + Wave 1 P1-8 (R1-67): Always stamp an authoritative
+        # interactive-login ``auth_time`` (never setdefault) so extra_claims
+        # cannot forge step-up freshness. Rotation uses rotate_token_pair().
         data_copy = dict(token_data)
         data_copy.setdefault("sid", str(uuid4()))
-        data_copy.setdefault("auth_time", datetime.now(UTC).timestamp())
+        data_copy["auth_time"] = datetime.now(UTC).timestamp()
         access_token_expires = timedelta(minutes=settings.crypt.ACCESS_TOKEN_EXPIRE_MINUTES)
         return await asyncio.gather(
             create_access_token(data=data_copy, expires_delta=access_token_expires),
@@ -213,7 +214,24 @@ class TokenIssuer:
                 token_data, old_refresh_payload
             )
 
-            # Blacklist the used refresh token (Rotation) AFTER new tokens are successfully generated.
+            # P1-3 (14.1) + Wave 1 P1-10 (R1-56 / R1-57): Validate/refresh the Redis
+            # session BEFORE blacklisting old_refresh_token or planting the rotation
+            # reuse marker. If the session was evicted/revoked, rejecting here (401)
+            # avoids turning a benign client retry into a false-positive token-theft
+            # multi-device logout. For legacy pre-sid refresh tokens (sid is None),
+            # register the migrated session instead of failing with session_missing.
+            old_sid = old_refresh_payload.get("sid")
+            await register_login_session(
+                user_id=user["id"],
+                access_token=new_access_token,
+                request=request,
+                verify=False,
+                device_label=device_label,
+                session_id=old_sid,
+                refresh=bool(old_sid),
+            )
+
+            # Blacklist the used refresh token (Rotation) AFTER new tokens and session refresh succeed.
             # Thread the already-verified payload so blacklist_token() reads
             # 'exp'/'jti' directly instead of performing another verified decode.
             await blacklist_token(token=old_refresh_token, db=db, payload=old_refresh_payload)
@@ -268,18 +286,6 @@ class TokenIssuer:
                     # Bounded by ex=30, but log for incident diagnosis
                     logger.debug("Failed to release refresh lock key", lock_key=lock_key, error=str(e))
 
-        # P1-3 (14.1): Atomically refresh the existing session in place under
-        # the carried sid instead of delete-then-recreate, eliminating the 401
-        # race window for concurrent requests and session-loss risk mid-rotation.
-        await register_login_session(
-            user_id=user["id"],
-            access_token=new_access_token,
-            request=request,
-            verify=False,
-            device_label=device_label,
-            session_id=old_refresh_payload.get("sid"),
-            refresh=True,
-        )
         if response is not None:
             from src.app.core.security.login_helpers import set_refresh_cookie
 
@@ -376,6 +382,7 @@ class TokenIssuer:
                 "sid",
                 "jti",
                 "iat",
+                "auth_time",
                 "absolute_exp",
                 "exp",
                 "token_type",

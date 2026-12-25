@@ -595,6 +595,8 @@ class TenantMembershipService:
         *,
         user_id: int,
         target_tenant_id: UUID,
+        auth_time: float | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Verify active membership in ``target_tenant_id`` and mint a scoped access token."""
         async with bypass_rls(self.db, reason="Multi-org workspace switch verification"):
@@ -656,6 +658,13 @@ class TenantMembershipService:
         }
         if tier_name is not None:
             token_claims["tier_name"] = tier_name
+        # Wave 1 P1-8 (R1-65): Carry original interactive-login auth_time and
+        # session id across workspace switches so passwordless users retain
+        # step-up freshness and session continuity in the switched workspace.
+        if auth_time is not None:
+            token_claims["auth_time"] = auth_time
+        if session_id:
+            token_claims["sid"] = session_id
         access_token = await create_access_token(
             data=token_claims,
             expires_delta=timedelta(minutes=expires_minutes),

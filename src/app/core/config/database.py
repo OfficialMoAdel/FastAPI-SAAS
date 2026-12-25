@@ -4,7 +4,7 @@ import os
 from urllib.parse import quote
 
 from pydantic import BaseModel, Field, SecretStr, ValidationInfo, computed_field, field_validator
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 KNOWN_LEAKED_POSTGRES_PASSWORDS: frozenset[str] = frozenset(
     {
@@ -92,7 +92,17 @@ class DatabaseConfigMixin(BaseModel):
         return v
 
 
+_SUPPORTED_POSTGRES_URL_SCHEMES: tuple[str, ...] = (
+    "postgresql+asyncpg://",
+    "postgresql+psycopg://",
+    "postgresql://",
+    "postgres://",
+)
+
+
 class PostgresSettings(DatabaseConfigMixin, BaseSettings):
+    model_config = SettingsConfigDict(hide_input_in_errors=True)
+
     POSTGRES_USER: str
     POSTGRES_PASSWORD: SecretStr | None
     POSTGRES_SERVER: str = "localhost"  # Override via POSTGRES_SERVER in .env
@@ -101,6 +111,19 @@ class PostgresSettings(DatabaseConfigMixin, BaseSettings):
     POSTGRES_SYNC_PREFIX: str = "postgresql://"
     POSTGRES_ASYNC_PREFIX: str = "postgresql+asyncpg://"
     POSTGRES_URL: str | None = None
+
+    @field_validator("POSTGRES_URL", mode="after")
+    @classmethod
+    def validate_postgres_url_scheme(cls, v: str | None) -> str | None:
+        """Fail fast on unsupported POSTGRES_URL schemes without leaking credentials (Wave 1 P1-11 / R2-34)."""
+        raw_url = (v or "").strip()
+        if not raw_url:
+            return v
+        for prefix in _SUPPORTED_POSTGRES_URL_SCHEMES:
+            if raw_url.startswith(prefix):
+                return v
+        scheme = raw_url.split("://", 1)[0] if "://" in raw_url else "<missing>"
+        raise ValueError(f"Unsupported POSTGRES_URL scheme: {scheme}")
 
     @field_validator("POSTGRES_PASSWORD", mode="after")
     @classmethod
@@ -148,10 +171,10 @@ class PostgresSettings(DatabaseConfigMixin, BaseSettings):
         # whitespace, normalize supported schemes, and reject unsupported ones.
         raw_url = (self.POSTGRES_URL or "").strip()
         if raw_url:
-            for prefix in ("postgresql+asyncpg://", "postgresql+psycopg://", "postgresql://", "postgres://"):
+            for prefix in _SUPPORTED_POSTGRES_URL_SCHEMES:
                 if raw_url.startswith(prefix):
                     return raw_url[len(prefix) :]
-            scheme = raw_url.split("://", 1)[0] if "://" in raw_url else raw_url
+            scheme = raw_url.split("://", 1)[0] if "://" in raw_url else "<missing>"
             raise ValueError(f"Unsupported POSTGRES_URL scheme: {scheme}")
         encoded_user = quote(self.POSTGRES_USER, safe="")
         raw_password = self.POSTGRES_PASSWORD.get_secret_value() if self.POSTGRES_PASSWORD else ""

@@ -146,7 +146,6 @@ async def _verify_gdpr_step_up(
     """
     import time
 
-    from src.app.core.security import verify_password
     from src.app.shared.exceptions import ForbiddenError
 
     if ctx.is_superuser:
@@ -164,19 +163,24 @@ async def _verify_gdpr_step_up(
                 return
 
     # 2. Password step-up (when user has a real password hash and supplied one).
-    # P0-1: Charge the shared MFA_MUTATE brute-force budget BEFORE bcrypt (429
-    # propagates untouched) and load the authoritative hash from UserDirectory
-    # because AuthenticatedUser omits hashed_password (extra="ignore").
+    # P0-1 + Wave 1 P1-9 (R2-52 / R2-53): Funnel through the single auth step-up
+    # choke point (`try_verify_step_up_password`) so MFA_MUTATE metering, !SSO_ONLY
+    # rejection, and Multi-Org `UserDirectory.member` hash resolution share one owner.
     if body is not None and body.password:
-        from src.app.core.security.budgets import Identity, SecurityAction, check
-        from src.app.modules.users.directory import UserDirectory
+        from src.app.modules.auth import try_verify_step_up_password
 
-        await check(SecurityAction.MFA_MUTATE, Identity(user_id=ctx.user_id))
-        info = await UserDirectory(ctx.db).active(id=ctx.user_id)
-        hashed_pw = info.hashed_password if info is not None else None
-        if isinstance(hashed_pw, str) and hashed_pw and not hashed_pw.startswith("!SSO_ONLY"):
-            if await verify_password(body.password, hashed_pw):
-                return
+        tenant_id = (
+            ctx.require_tenant().tenant_id
+            if callable(getattr(ctx, "require_tenant", None))
+            else getattr(ctx, "tenant_id", None)
+        )
+        if await try_verify_step_up_password(
+            db=ctx.db,
+            user_id=ctx.user_id,
+            password=body.password,
+            tenant_id=tenant_id,
+        ):
+            return
 
     # 3. TOTP step-up (when user has MFA enabled and supplied a TOTP code)
     if body is not None and body.totp_code:

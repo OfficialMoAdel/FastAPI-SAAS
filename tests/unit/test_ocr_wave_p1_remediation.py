@@ -378,13 +378,12 @@ async def test_p1_17_to_p1_22_core_infra_fixes() -> None:
     )
     assert pg_ws.POSTGRES_URI == "u@db.local:5432/mydb"
 
-    pg_bad = PostgresSettings(
-        POSTGRES_USER="u",
-        POSTGRES_PASSWORD=None,
-        POSTGRES_URL="postgresql+psycopg2://u:p@host:5432/db",
-    )
-    with pytest.raises(ValueError, match="Unsupported POSTGRES_URL scheme"):
-        _ = pg_bad.POSTGRES_URI
+    with pytest.raises(ValueError, match="Unsupported POSTGRES_URL scheme: postgresql\\+psycopg2"):
+        PostgresSettings(
+            POSTGRES_USER="u",
+            POSTGRES_PASSWORD=None,
+            POSTGRES_URL="postgresql+psycopg2://u:p@host:5432/db",
+        )
 
     # P1-20: httpx.InvalidURL returns WARNING instead of crashing validate_all
     with (

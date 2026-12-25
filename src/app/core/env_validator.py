@@ -175,6 +175,27 @@ class EnvironmentValidator:
                     )
                 )
 
+            # Wave 1 P1-3 (R2-37): Validate FRONTEND_URL at boot in staging/production
+            # so token-link flows (password reset, magic link, verification, invites)
+            # fail fast at startup instead of turning into request-time 500s / oracles.
+            raw_frontend_url = os.getenv("FRONTEND_URL")
+            frontend_url = (
+                raw_frontend_url.strip()
+                if raw_frontend_url is not None
+                else (_settings.app.FRONTEND_URL or "").strip()
+            )
+            if not frontend_url or not frontend_url.startswith(("http://", "https://")):
+                results.append(
+                    ValidationResult(
+                        key="FRONTEND_URL",
+                        severity=ValidationSeverity.ERROR,
+                        message=(
+                            f"FRONTEND_URL must be configured as an http(s) URL in {env_name} "
+                            "deployments for auth and notification token links"
+                        ),
+                    )
+                )
+
         return results
 
     @classmethod

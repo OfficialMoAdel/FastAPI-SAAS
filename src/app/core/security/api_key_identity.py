@@ -30,6 +30,7 @@ that owner, and the entry is still a grant".
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, NamedTuple
@@ -43,6 +44,10 @@ from src.app.core.security.tokens import token_digest_candidates
 # One definition of the format; the service re-exports both names.
 API_KEY_CACHE_PREFIX = "api_key"
 API_KEY_CACHE_TTL = 300  # 5 minutes
+# Wave 1 P1-4 (R1-74): Cap total sliding-TTL lifetime so a continuously polling
+# key still forces periodic DB revalidation (bounding staleness if a revocation
+# tombstone is lost during a Redis blip or if is_active/expires_at changes OOB).
+API_KEY_CACHE_MAX_SLIDING_AGE = API_KEY_CACHE_TTL * 3  # 15 minutes
 
 # P0-B (R0-31): Throttle sliding TTL refreshes to at most once per half-TTL
 # per key per worker so continuously polling valid keys stay warm (avoiding
@@ -52,11 +57,17 @@ _API_KEY_TTL_REFRESH_THROTTLE: TTLCache[str, bool] = TTLCache(
     maxsize=4096,
     ttl=max(1, API_KEY_CACHE_TTL // 2),
 )
+# Fallback first-seen clock for pre-rollout cached payloads lacking `cached_at`.
+_API_KEY_FIRST_SEEN: TTLCache[str, float] = TTLCache(
+    maxsize=4096,
+    ttl=API_KEY_CACHE_MAX_SLIDING_AGE + API_KEY_CACHE_TTL,
+)
 
 #: Why a cached payload is not a grant. ``""`` means it IS one.
 Refusal = Literal["", "revoked", "expired", "not_yet_valid"]
 
 __all__ = [
+    "API_KEY_CACHE_MAX_SLIDING_AGE",
     "API_KEY_CACHE_PREFIX",
     "API_KEY_CACHE_TTL",
     "ApiKeyIdentity",
@@ -213,10 +224,19 @@ async def resolve_api_key_identity(api_key: str) -> ApiKeyIdentity | None:
             continue
         grant = read_cached_grant(parsed)
         if grant.identity is not None:
-            # P0-B (R0-31): Refresh TTL for active valid keys (never tombstones
-            # or refusals) at most once per half-TTL so active integrations do
-            # not periodically drop into the anonymous bucket / auto-ban path.
-            if cache_key not in _API_KEY_TTL_REFRESH_THROTTLE:
+            # P0-B (R0-31) + Wave 1 P1-4 (R1-74): Refresh TTL for active valid keys
+            # (never tombstones or refusals) at most once per half-TTL, bounded by
+            # API_KEY_CACHE_MAX_SLIDING_AGE so entries still force periodic DB revalidation.
+            now_ts = time.time()
+            raw_cached_at = parsed.get("cached_at") if isinstance(parsed, dict) else None
+            if isinstance(raw_cached_at, int | float) and not isinstance(raw_cached_at, bool):
+                first_seen = float(raw_cached_at)
+            else:
+                first_seen = _API_KEY_FIRST_SEEN.setdefault(cache_key, now_ts)
+            if (
+                now_ts - first_seen < API_KEY_CACHE_MAX_SLIDING_AGE
+                and cache_key not in _API_KEY_TTL_REFRESH_THROTTLE
+            ):
                 _API_KEY_TTL_REFRESH_THROTTLE[cache_key] = True
                 await cache_client.expire(cache_key, API_KEY_CACHE_TTL)
             return grant.identity

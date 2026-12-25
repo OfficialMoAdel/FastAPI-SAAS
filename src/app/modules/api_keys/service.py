@@ -323,6 +323,7 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
                         "is_active": True,
                         "tier_id": tier_id,
                         "tier_name": tier_name,
+                        "cached_at": datetime.now(UTC).timestamp(),
                     },
                     as_str=True,
                 )
@@ -751,6 +752,7 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
             # the database read below already joined the user for it.
             "tier_id": result.get("tier_id"),
             "tier_name": result.get("tier_name"),
+            "cached_at": datetime.now(UTC).timestamp(),
         }
         payload = json_dumps(cache_data, as_str=True)
         await cache_client.set(write_cache_key, payload, ttl=API_KEY_CACHE_TTL)
@@ -773,20 +775,21 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         """Execute and commit the legacy digest update on an isolated session with rollback on failure."""
         from src.app.core.db.rls import rls_context
 
+        update_payload = {"hashed_key": current_digest, "last_used_at": datetime.now(UTC)}
         try:
             if tenant_id is not None:
                 async with rls_context(upgrade_db, str(tenant_id)):
                     await self.crud.update(
                         db=upgrade_db,
                         id=key_id,
-                        object={"hashed_key": current_digest},
+                        object=update_payload,
                         commit=True,
                     )
             else:
                 await self.crud.update(
                     db=upgrade_db,
                     id=key_id,
-                    object={"hashed_key": current_digest},
+                    object=update_payload,
                     commit=True,
                 )
             return True
@@ -900,15 +903,21 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         # Update last_used_at without committing — let the request lifecycle handle commit.
         # SECURITY FIX (C4): Previously committed here on the shared request-scoped session,
         # which could flush unrelated pending changes from other parts of the request.
-        try:
-            await self.crud.update(
-                db=self.db,
-                id=key.id,
-                object={"last_used_at": datetime.now(UTC)},
-                commit=False,
-            )
-        except Exception as e:
-            logger.warning("failed_to_update_api_key_last_used", key_id=key.id, error=str(e))
+        # P0-1 (R2-60): Skip writing last_used_at on self.db for legacy digests so the
+        # request transaction holds NO row-level lock on api_keys before
+        # _upgrade_legacy_digest_isolated opens a second connection to UPDATE the same
+        # row (avoiding a PostgreSQL self-deadlock). Both hashed_key and last_used_at
+        # are updated atomically inside the isolated session instead.
+        if not is_legacy:
+            try:
+                await self.crud.update(
+                    db=self.db,
+                    id=key.id,
+                    object={"last_used_at": datetime.now(UTC)},
+                    commit=False,
+                )
+            except Exception as e:
+                logger.warning("failed_to_update_api_key_last_used", key_id=key.id, error=str(e))
 
         return {
             "user_id": key.user_id,

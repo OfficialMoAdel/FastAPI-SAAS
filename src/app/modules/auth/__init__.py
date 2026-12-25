@@ -37,6 +37,7 @@ __all__ = [
     "get_magic_link_service",
     "MFAService",
     "get_mfa_service",
+    "try_verify_step_up_password",
     # Models
     "PasswordResetToken",
     "EmailVerificationToken",
@@ -72,6 +73,9 @@ if TYPE_CHECKING:
     from src.app.modules.auth.services.sso import get_sso_service as get_sso_service
     from src.app.modules.auth.services.sso_settings import SSOSettingsService as SSOSettingsService
     from src.app.modules.auth.services.sso_settings import sso_settings_service as sso_settings_service
+    from src.app.modules.auth.services.step_up import (
+        try_verify_step_up_password as try_verify_step_up_password,
+    )
 
     AuthService = _service.AuthService
     get_auth_service = _service.get_auth_service
@@ -148,6 +152,11 @@ def __getattr__(name: str) -> Any:
         from src.app.modules.auth.services.mfa import MFAService, get_mfa_service
 
         return MFAService if name == "MFAService" else get_mfa_service
+
+    if name == "try_verify_step_up_password":
+        from src.app.modules.auth.services.step_up import try_verify_step_up_password
+
+        return try_verify_step_up_password
 
     if name in ("EnterpriseSSOService", "get_enterprise_sso_service"):
         from src.app.modules.auth.services.enterprise_sso import (

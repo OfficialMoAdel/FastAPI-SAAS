@@ -105,8 +105,15 @@ async def _nonce_was_claimed(redis_client: Any, nonce: str) -> bool:
     return type(result) is int and result == 1
 
 
+def _canonical_ip(client_ip: str) -> str:
+    """Normalize IPv4/IPv6/IPv4-mapped addresses across all auto-ban paths (Wave 1 P1-7 / R2-42)."""
+    from src.app.core.utils.ip_utils import sanitize_ip_for_db
+
+    return sanitize_ip_for_db(client_ip) or client_ip.strip()
+
+
 def _ban_cache_key(client_ip: str) -> str:
-    return f"{_BAN_KEY_PREFIX}{client_ip}"
+    return f"{_BAN_KEY_PREFIX}{_canonical_ip(client_ip)}"
 
 
 # The seam owns the grammar. This is the one owner whose wire payload is NOT the
@@ -191,6 +198,7 @@ async def increment_violations(client_ip: str) -> int:
     Returns:
         Current violation count
     """
+    client_ip = _canonical_ip(client_ip)
     redis_client = get_redis()
     if not redis_client:
         logger.warning("auto_ban_violation_tracking_unavailable", ip=client_ip)
@@ -234,6 +242,7 @@ async def reset_violations(client_ip: str) -> bool:
     Returns:
         True if successful
     """
+    client_ip = _canonical_ip(client_ip)
     redis_client = get_redis()
     if not redis_client:
         return False
@@ -261,6 +270,7 @@ async def get_ban_info(client_ip: str, include_count: bool = False) -> BanInfo:
     Returns:
         BanInfo with ban status and details
     """
+    client_ip = _canonical_ip(client_ip)
     redis_client = get_redis()
     if not redis_client:
         return BanInfo(is_banned=False)
@@ -348,6 +358,7 @@ async def check_ban_and_rate_limit(
     from src.app.core.utils.gcra_rate_limit import get_gcra_rate_limiter
     from src.app.core.utils.lua_manager import get_lua_manager
 
+    client_ip = _canonical_ip(client_ip)
     redis_client = get_redis()
     if not redis_client:
         # P2-4: honor RATE_LIMIT_FAIL_OPEN. The default (False) fails
@@ -604,6 +615,7 @@ async def check_ban_blacklist_and_rate_limit(
     )
     from src.app.core.utils.lua_manager import get_lua_manager
 
+    client_ip = _canonical_ip(client_ip)
     redis_client, fail_closed = _get_available_redis_client_for_blacklist()
     if redis_client is None:
         # Breaker open / Redis down: mirror is_token_blacklisted's
@@ -798,9 +810,7 @@ async def ban_ip(
     Returns:
         True if ban was successful
     """
-    from src.app.core.utils.ip_utils import sanitize_ip_for_db
-
-    client_ip = sanitize_ip_for_db(client_ip) or client_ip
+    client_ip = _canonical_ip(client_ip)
     redis_client = get_redis()
     if not redis_client:
         logger.warning("auto_ban_write_unavailable", ip=client_ip)
@@ -903,9 +913,7 @@ async def unban_ip(client_ip: str) -> bool:
     Returns:
         True if unban was successful (or IP wasn't banned)
     """
-    from src.app.core.utils.ip_utils import sanitize_ip_for_db
-
-    client_ip = sanitize_ip_for_db(client_ip) or client_ip
+    client_ip = _canonical_ip(client_ip)
     redis_client = get_redis()
     if not redis_client:
         return False

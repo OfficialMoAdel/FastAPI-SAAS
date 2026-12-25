@@ -175,6 +175,7 @@ async def delete_credential(
     ctx: RequestContextDep,
     step_up: StepUpRequest | None = Body(default=None),
     x_step_up_token: str | None = Header(default=None, alias="X-Step-Up-Token"),
+    redis: Redis | None = Depends(async_get_redis),
 ):
     """Delete a passkey credential.
 
@@ -189,7 +190,8 @@ async def delete_credential(
             user_id=ctx.user_id,
             session_jti=extract_session_jti(fastapi_request),
         )
-        await consume_step_up_nonce(step_up_payload)
+        effective_redis = redis if (redis is not None and hasattr(redis, "set")) else None
+        await consume_step_up_nonce(step_up_payload, redis_client=effective_redis)
     elif step_up is not None and step_up.password:
         await verify_step_up_password(db=ctx.db, user_id=ctx.user_id, password=step_up.password)
     else:

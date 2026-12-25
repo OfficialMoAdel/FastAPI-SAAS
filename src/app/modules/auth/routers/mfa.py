@@ -12,9 +12,11 @@ Provides API endpoints for:
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Request, Response
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep
+from src.app.core.cache import async_get_redis
 from src.app.core.db.database import async_get_db
 from src.app.core.security.budgets import Identity, SecurityAction, check
 from src.app.modules.auth.schemas import (
@@ -72,6 +74,7 @@ async def setup_mfa(
     service: Annotated[MFAService, Depends(get_mfa_service)],
     fastapi_request: Request,
     step_up: StepUpRequest,
+    redis: Redis | None = Depends(async_get_redis),
 ) -> MFASetupResponse:
     """Generate TOTP secret for MFA setup.
 
@@ -94,7 +97,8 @@ async def setup_mfa(
             user_id=ctx.user_id,
             session_jti=extract_session_jti(fastapi_request),
         )
-        await consume_step_up_nonce(step_up_payload)
+        effective_redis = redis if (redis is not None and hasattr(redis, "set")) else None
+        await consume_step_up_nonce(step_up_payload, redis_client=effective_redis)
     else:
         await verify_step_up_password(db=ctx.db, user_id=ctx.user_id, password=step_up.password)
     result = await service.generate_totp_secret(

@@ -3,7 +3,7 @@
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep, get_current_superuser
@@ -140,11 +140,28 @@ async def list_my_workspaces(
 @router.post("/me/switch", response_model=WorkspaceSwitchResponse)
 async def switch_my_workspace(
     body: WorkspaceSwitchRequest,
+    request: Request,
     ctx: RequestContextDep,
     memberships: TenantMembershipService = Depends(get_membership_service_dep),
 ) -> dict[str, Any]:
     """Switch active workspace and mint a freshly scoped access token (P4.4.4)."""
-    return await memberships.switch_workspace(user_id=ctx.user_id, target_tenant_id=body.tenant_id)
+    from src.app.core.security.jwt_utils import get_cached_jwt_payload
+
+    jwt_payload = get_cached_jwt_payload(request)
+    raw_auth_time = jwt_payload.get("auth_time") if isinstance(jwt_payload, dict) else None
+    auth_time = (
+        float(raw_auth_time)
+        if isinstance(raw_auth_time, int | float) and not isinstance(raw_auth_time, bool)
+        else None
+    )
+    raw_sid = jwt_payload.get("sid") if isinstance(jwt_payload, dict) else None
+    session_id = raw_sid if isinstance(raw_sid, str) and raw_sid else None
+    return await memberships.switch_workspace(
+        user_id=ctx.user_id,
+        target_tenant_id=body.tenant_id,
+        auth_time=auth_time,
+        session_id=session_id,
+    )
 
 
 @router.get("/{tenant_id}", response_model=TenantResponse)
