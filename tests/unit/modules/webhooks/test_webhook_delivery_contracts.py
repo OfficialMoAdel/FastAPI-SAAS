@@ -249,4 +249,4 @@ class TestModelMatchesTheSchema:
             / "07_observability.py"
         )
         source = migration.read_text(encoding="utf-8")
-        assert 'sa.Column("secret", sa.String(length=255), nullable=False)' in source
+        assert 'sa.Column("secret", sa.String(length=512), nullable=False)' in source

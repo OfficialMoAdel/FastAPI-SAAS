@@ -881,6 +881,7 @@ C3_SESSION_OPENERS: frozenset[tuple[str, str]] = frozenset(
         ("src/app/api/deps/auth.py", "_resolve_optional_bearer_flow"),
         ("src/app/api/deps/auth.py", "_resolve_strict_bearer_flow"),
         ("src/app/api/deps/auth.py", "resolve_principal"),
+        ("src/app/modules/api_keys/service.py", "_upgrade_legacy_digest_isolated"),
         ("src/app/modules/audit_logs/service.py", "flush_audit_log_buffer"),
         ("src/app/modules/audit_logs/service.py", "get_audit_logs_for_tenant_async"),
         ("src/app/modules/notifications/recovery.py", "recover_stuck_notifications"),

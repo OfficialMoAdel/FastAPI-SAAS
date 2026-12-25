@@ -179,7 +179,7 @@ class TestTheTwoClosedWorldsArePinned:
 
     def test_the_opener_set_is_a_frozenset_of_eight(self, validator: Any) -> None:
         assert isinstance(validator.C3_SESSION_OPENERS, frozenset)
-        assert len(validator.C3_SESSION_OPENERS) == 9
+        assert len(validator.C3_SESSION_OPENERS) == 10
 
     def test_the_four_former_holders_are_not_in_the_holder_set(self, validator: Any) -> None:
         for key in FORMER_HOLDERS:

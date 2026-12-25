@@ -79,9 +79,10 @@ async def test_stripe_settings_service_update(mock_crud, mock_get_tenancy, mock_
     result = await service.update_settings(data)
 
     mock_crud.update.assert_awaited_once()
+    assert mock_crud.update.await_args.kwargs["object"]["encrypted_secret_key"] == "encrypted_key"
     assert result["id"] == 1
     assert result["stripe_customer_id"] == "old_cus"
-    assert result["encrypted_secret_key"] == "encrypted_key"
+    assert "encrypted_secret_key" not in result
     assert "updated_at" in result
 
 

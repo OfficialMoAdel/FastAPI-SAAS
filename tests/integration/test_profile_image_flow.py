@@ -118,7 +118,7 @@ async def test_upload_profile_image_success(service, mock_db, valid_image_bytes)
                 )
 
     assert result is not None
-    assert result["image_url"] == "/api/v1/users/123/avatar"
+    assert result["image_url"].startswith("/api/v1/users/123/avatar?v=")
 
 
 @pytest.mark.asyncio

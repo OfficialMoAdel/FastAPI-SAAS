@@ -99,7 +99,9 @@ async def test_get_sso_settings_success(ctx):
 
 async def test_get_sso_settings_not_found(ctx):
     with patch("src.app.modules.auth.services.sso_settings.sso_settings_service") as svc:
-        svc.get_settings_by_provider = AsyncMock(return_value=None)
+        svc.get_settings_by_provider = AsyncMock(
+            side_effect=ModelNotFoundError("SSOSettings", "google", message="Settings for provider 'google' not found")
+        )
         with pytest.raises(ModelNotFoundError, match="not found"):
             await sso_router.get_sso_settings(request=MagicMock(), provider="google", ctx=ctx)
 

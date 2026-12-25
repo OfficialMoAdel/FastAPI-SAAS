@@ -282,6 +282,7 @@ async def test_27_3_update_tenant_does_not_read_expired_slug_after_rollback() ->
 async def test_32_4_api_key_create_and_revoke_audit_include_actor_user_id() -> None:
     db = MagicMock()
     db.add = MagicMock(side_effect=lambda obj: setattr(obj, "id", 77))
+    db.flush = AsyncMock()
     db.commit = AsyncMock()
     db.refresh = AsyncMock()
     svc = APIKeyService(db)

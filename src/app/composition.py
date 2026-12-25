@@ -227,11 +227,7 @@ async def lifespan_with_admin(app: FastAPI) -> AsyncGenerator[None]:
             raise RuntimeError("Environment validation failed - refusing to start in production")
 
     default_lifespan = lifespan_factory(settings, create_tables_on_start=settings.app.CREATE_TABLES_ON_STARTUP)
-
-    # P1-1: Keep logging active across BOTH inner (admin_phases) and outer
-    # (factory_tail) teardowns, and drain background tasks BEFORE tearing down
-    # bcrypt executors and L1 pubsub listeners so in-flight tasks never spawn a
-    # leaked thread pool or drop shutdown logs.
+    # P1-1: Drain background tasks before security teardown; stop logging last.
     try:
         async with default_lifespan(app):
             from src.app.core.redis_provider import get_redis
@@ -241,19 +237,12 @@ async def lifespan_with_admin(app: FastAPI) -> AsyncGenerator[None]:
                 StartupPhase("pool_metrics", _lc._start_pool_metrics, None),
                 StartupPhase("observability", partial(_lc._start_observability, app), _lc._stop_observability),
                 StartupPhase("event_bus_queue", partial(_lc._start_event_bus_and_queue, redis_client), None),
-                StartupPhase(
-                    "rate_limiting_security",
-                    partial(_lc._init_rate_limiting_and_security, redis_client),
-                    None,
-                ),
+                StartupPhase("rate_limiting_security", partial(_lc._init_rate_limiting_and_security, redis_client)),
                 StartupPhase("runtime_config", _lc._load_security_runtime_config, None),
                 StartupPhase("warm_token_blacklist", _lc._warm_startup_caches, None),
                 StartupPhase("admin", partial(_lc._init_admin, app), None),
             ]
-            async with compose_phases(
-                admin_phases,
-                tail=(_drain_background_tasks, _lc._teardown_security_listeners),
-            ):
+            async with compose_phases(admin_phases, tail=(_drain_background_tasks, _lc._teardown_security_listeners)):
                 yield
     finally:
         await _lc._teardown_logging()

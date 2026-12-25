@@ -258,6 +258,8 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
             # P1-11: Flush to obtain key_record.id and stage api_key.created in the
             # transactional outbox BEFORE commit so creation webhooks survive Redis
             # outages and never raise post-commit 500s that lose the one-time full_key.
+            # Omit idempotency_key here (a newly minted key cannot duplicate its own
+            # creation event) to avoid an extra SELECT/SAVEPOINT on the hot create path.
             await self.db.flush()
             from src.app.core.events import EventPriority, enqueue_outbox_event
 
@@ -274,7 +276,6 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
                 },
                 tenant_id=tenant_id,
                 priority=EventPriority.NORMAL,
-                idempotency_key=f"api_key.created:{key_record.id}",
             )
             await self.db.commit()
         except IntegrityError:
@@ -761,6 +762,42 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
             "key_id": result["key_id"],
         }
 
+    async def _apply_legacy_digest_update(
+        self,
+        upgrade_db: AsyncSession,
+        *,
+        key_id: Any,
+        tenant_id: Any,
+        current_digest: str,
+    ) -> bool:
+        """Execute and commit the legacy digest update on an isolated session with rollback on failure."""
+        from src.app.core.db.rls import rls_context
+
+        try:
+            if tenant_id is not None:
+                async with rls_context(upgrade_db, str(tenant_id)):
+                    await self.crud.update(
+                        db=upgrade_db,
+                        id=key_id,
+                        object={"hashed_key": current_digest},
+                        commit=True,
+                    )
+            else:
+                await self.crud.update(
+                    db=upgrade_db,
+                    id=key_id,
+                    object={"hashed_key": current_digest},
+                    commit=True,
+                )
+            return True
+        except (SQLAlchemyError, OSError, RuntimeError, TimeoutError) as exc:
+            try:
+                await upgrade_db.rollback()
+            except (SQLAlchemyError, OSError, RuntimeError):
+                pass
+            logger.warning("legacy_api_key_digest_upgrade_failed", key_id=key_id, error=str(exc))
+            return False
+
     async def _upgrade_legacy_digest_isolated(
         self,
         *,
@@ -769,51 +806,29 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         current_digest: str,
     ) -> bool:
         """Persist a legacy SHA-256 -> HMAC digest upgrade in an isolated DB session (P0-4)."""
-        from contextlib import asynccontextmanager
-
         from sqlalchemy.ext.asyncio import AsyncEngine
 
         from src.app.core.db.database import get_db_context
-        from src.app.core.db.rls import rls_context
 
-        @asynccontextmanager
-        async def _isolated_session():
+        try:
             if isinstance(self.db, AsyncSession):
                 bind = self.db.bind
                 engine = bind if isinstance(bind, AsyncEngine) else getattr(bind, "engine", None)
                 if isinstance(engine, AsyncEngine):
-                    async with AsyncSession(bind=engine, expire_on_commit=False) as isolated_db:
-                        yield isolated_db
-                    return
-            async with get_db_context() as isolated_db:
-                yield isolated_db
-
-        try:
-            async with _isolated_session() as upgrade_db:
-                try:
-                    if tenant_id is not None:
-                        async with rls_context(upgrade_db, tenant_id):
-                            await self.crud.update(
-                                db=upgrade_db,
-                                id=key_id,
-                                object={"hashed_key": current_digest},
-                                commit=True,
-                            )
-                    else:
-                        await self.crud.update(
-                            db=upgrade_db,
-                            id=key_id,
-                            object={"hashed_key": current_digest},
-                            commit=True,
+                    async with AsyncSession(bind=engine, expire_on_commit=False) as upgrade_db:
+                        return await self._apply_legacy_digest_update(
+                            upgrade_db,
+                            key_id=key_id,
+                            tenant_id=tenant_id,
+                            current_digest=current_digest,
                         )
-                    return True
-                except (SQLAlchemyError, OSError, RuntimeError, TimeoutError) as exc:
-                    try:
-                        await upgrade_db.rollback()
-                    except (SQLAlchemyError, OSError, RuntimeError):
-                        pass
-                    logger.warning("legacy_api_key_digest_upgrade_failed", key_id=key_id, error=str(exc))
-                    return False
+            async with get_db_context() as upgrade_db:
+                return await self._apply_legacy_digest_update(
+                    upgrade_db,
+                    key_id=key_id,
+                    tenant_id=tenant_id,
+                    current_digest=current_digest,
+                )
         except (SQLAlchemyError, OSError, RuntimeError, TimeoutError) as exc:
             logger.warning("legacy_api_key_digest_upgrade_failed", key_id=key_id, error=str(exc))
             return False

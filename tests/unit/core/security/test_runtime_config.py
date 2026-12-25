@@ -57,10 +57,16 @@ class _StubCache:
             raise self.get_raises
         return self.payload if key == RUNTIME_CONFIG_KEY else None
 
+    async def get_strict(self, key: str) -> str | None:
+        return await self.get(key)
+
     async def set(self, key: str, value: str, ttl: int | None = None) -> bool:
         self.set_calls.append((key, value, ttl))
         self.payload = value
         return True
+
+    async def set_strict(self, key: str, value: str, ttl: int | None = None) -> None:
+        await self.set(key, value, ttl=ttl)
 
 
 def _patch_cache(stub: _StubCache):

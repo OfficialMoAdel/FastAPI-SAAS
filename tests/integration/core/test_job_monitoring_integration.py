@@ -122,9 +122,11 @@ async def test_job_monitoring_e2e_flow(e2e_client, auth_headers):
             assert metrics["total"] >= 1
             assert metrics["success"] >= 1
 
-            # 3. Execute failing task
+            # 3. Execute failing task on final attempt so it stages to DLQ (P0-5)
+            from src.app.core.config import settings as _settings
+
             fail_job_id = f"e2e-fail-{uuid4()}"
-            fail_ctx = {"job_id": fail_job_id, "job_try": 1}
+            fail_ctx = {"job_id": fail_job_id, "job_try": _settings.arq.ARQ_MAX_TRIES}
 
             try:
                 await deliver_webhook_task(fail_ctx, "invalid-uuid")  # type: ignore[arg-type]

@@ -59,12 +59,18 @@ async def test_create_api_key_success() -> None:
     db.refresh.side_effect = lambda obj: setattr(obj, "id", 1) or None
     data = APIKeyCreate(name="prod", scopes=["read:posts"])
     tenant = "11111111-1111-1111-1111-111111111111"
+    from src.app.core.events.outbox import OutboxEvent
+    from src.app.modules.api_keys.models import APIKey
+
     resp = await service.create_api_key(api_key_data=data, user_id=1, tenant_id=tenant)
     assert isinstance(resp, APIKeyResponse)
     assert resp.key.startswith("abcdefgh") is False or len(resp.key) > 8
-    db.add.assert_called_once()
-    added_obj = db.add.call_args.args[0]
-    assert added_obj.scopes is not None
+    added_objs = [c.args[0] for c in db.add.call_args_list]
+    api_key_objs = [o for o in added_objs if isinstance(o, APIKey)]
+    outbox_objs = [o for o in added_objs if isinstance(o, OutboxEvent)]
+    assert len(api_key_objs) == 1
+    assert len(outbox_objs) == 1
+    assert api_key_objs[0].scopes is not None
     db.commit.assert_awaited_once()
     db.refresh.assert_awaited_once()
 

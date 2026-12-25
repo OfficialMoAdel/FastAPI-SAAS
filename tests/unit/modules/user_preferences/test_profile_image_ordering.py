@@ -135,7 +135,7 @@ async def test_the_previous_image_is_deleted_only_after_the_db_points_at_the_new
         index for index, event in enumerate(harness.events) if event.startswith("delete:") and "previous" in event
     )
     assert update_at < old_delete_at, "the old object is unreferenced only after the DB update"
-    assert result["image_url"] == "/api/v1/users/1/avatar"
+    assert result["image_url"].startswith("/api/v1/users/1/avatar?v=")
     stored_key = harness.crud.update.await_args.kwargs["object"]["profile_image_url"]
     assert stored_key.startswith("tenants/tenant-uuid/users/1/profile.png.")
 

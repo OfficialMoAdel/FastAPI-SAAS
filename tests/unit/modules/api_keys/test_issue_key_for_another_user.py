@@ -59,6 +59,7 @@ def _service(user_rows: list[Any]) -> tuple[APIKeyService, MagicMock]:
     db = MagicMock()
     db.execute = AsyncMock(side_effect=[_user_result(row) for row in user_rows] or [_user_result(None)])
     db.add = MagicMock()
+    db.flush = AsyncMock()
     db.commit = AsyncMock()
     # refresh is what gives the record its server-side identity in production;
     # without it APIKeyResponse fails on id=None, which is a fixture artefact
@@ -95,10 +96,12 @@ async def _create(service: APIKeyService, body: APIKeyCreate) -> Any:
 class TestTheCommonPathIsUnchanged:
     @pytest.mark.asyncio
     async def test_no_target_mints_for_the_caller(self) -> None:
+        from src.app.modules.api_keys.models import APIKey
+
         service, db = _service([])
         response, _ = await _create(service, _body())
 
-        added = db.add.call_args[0][0]
+        added = next(c[0][0] for c in db.add.call_args_list if isinstance(c[0][0], APIKey))
         assert added.user_id == CALLER_ID
         assert response.key == RAW_KEY
         # No user lookup: the pre-fix path issued exactly one execute_scoped and
@@ -107,21 +110,27 @@ class TestTheCommonPathIsUnchanged:
 
     @pytest.mark.asyncio
     async def test_naming_yourself_is_not_a_lookup(self) -> None:
+        from src.app.modules.api_keys.models import APIKey
+
         service, db = _service([])
         await _create(service, _body(user_id=CALLER_ID))
 
-        assert db.add.call_args[0][0].user_id == CALLER_ID
+        added = next(c[0][0] for c in db.add.call_args_list if isinstance(c[0][0], APIKey))
+        assert added.user_id == CALLER_ID
         db.execute.assert_not_awaited()
 
 
 class TestIssuingForSomebodyElse:
     @pytest.mark.asyncio
     async def test_the_key_and_the_audit_both_name_the_target(self) -> None:
+        from src.app.modules.api_keys.models import APIKey
+
         # Target row: (id, is_active, is_superuser); caller row: (is_superuser,)
         service, db = _service([(TARGET_ID, True, False), (True,)])
         _response, audit_spy = await _create(service, _body(user_id=TARGET_ID))
 
-        assert db.add.call_args[0][0].user_id == TARGET_ID
+        added = next(c[0][0] for c in db.add.call_args_list if isinstance(c[0][0], APIKey))
+        assert added.user_id == TARGET_ID
         assert audit_spy.await_args.kwargs["user_id"] == TARGET_ID
         assert audit_spy.await_args.kwargs["details"]["issued_for_user_id"] == TARGET_ID
 
