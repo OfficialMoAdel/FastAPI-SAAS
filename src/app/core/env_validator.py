@@ -151,15 +151,17 @@ class EnvironmentValidator:
                 workers = int(raw_workers)
             except ValueError:
                 workers = 1
+            _true_tokens = ("true", "1", "yes", "on", "t", "y")
+            _false_tokens = ("false", "0", "no", "off", "f", "n", "")
             raw_admin_enabled = os.getenv("CRUD_ADMIN_ENABLED")
             admin_enabled = (
-                raw_admin_enabled.strip().lower() not in ("false", "0", "no", "")
+                raw_admin_enabled.strip().lower() not in _false_tokens
                 if raw_admin_enabled is not None
                 else bool(_settings.admin.CRUD_ADMIN_ENABLED)
             )
             raw_admin_redis = os.getenv("CRUD_ADMIN_REDIS_ENABLED")
             admin_redis_enabled = (
-                raw_admin_redis.strip().lower() in ("true", "1", "yes")
+                raw_admin_redis.strip().lower() in _true_tokens
                 if raw_admin_redis is not None
                 else bool(_settings.admin.CRUD_ADMIN_REDIS_ENABLED)
             )

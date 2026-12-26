@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -27,6 +28,18 @@ NOTIFICATION_RECOVERY_BATCH_SIZE: int = 100
 NOTIFICATION_MAX_RECOVERY_RETRIES: int = 3
 
 ERROR_KIND_RECOVERY_EXHAUSTED: str = "recovery_window_exhausted"
+
+
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True when ``fn`` accepts ``kwarg`` (explicitly or via **kwargs)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg:
+            return True
+    return False
 
 
 def _svc_attr(name: str, default: Any) -> Any:
@@ -111,7 +124,7 @@ async def _notifications_jobs_live(
         out: dict[UUID, bool] = {}
         for notification_id in notification_ids:
             rc = retry_counts.get(notification_id, 0) if retry_counts else 0
-            if single_check is _notification_job_is_live and rc > 0:
+            if rc > 0 and _accepts_kwarg(single_check, "retry_count"):
                 out[notification_id] = await single_check(notification_id, retry_count=rc)
             else:
                 out[notification_id] = await single_check(notification_id)
@@ -158,7 +171,7 @@ async def recover_stuck_notifications(ctx: dict[str, Any]) -> int:
             from src.app.core.utils.queue import pool as arq_pool
 
             notif_ids = [notification.id for notification in notifications]
-            if batch_liveness is _notifications_jobs_live:
+            if _accepts_kwarg(batch_liveness, "retry_counts"):
                 retry_counts = {
                     notification.id: rc
                     for notification in notifications

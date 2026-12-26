@@ -33,10 +33,15 @@ class HistogramBuckets:
     )
 
 
+# Severity ranking for r1_circuit_breaker_state (0=closed < 2=half_open < 1=open) (P2-1 + Wave 3 P3-14).
+_BREAKER_STATE_SEVERITY: dict[float, int] = {0.0: 0, 2.0: 1, 1.0: 2}
+
+
 def _normalize_breaker_label(breaker: str) -> str:
-    """Bound dynamic per-endpoint breaker names (e.g. ``webhook:{id}``) to a fixed family (P2-1)."""
-    if breaker.startswith("webhook:"):
-        return "webhook"
+    """Bound dynamic ``family:detail`` breaker names (e.g. ``webhook:{id}``) to their fixed family (P2-1 + P3-14)."""
+    family, sep, _detail = breaker.partition(":")
+    if sep:
+        return family or "default"
     return breaker or "default"
 
 
@@ -159,15 +164,13 @@ class ApplicationMetrics:
 
     def set_labeled_gauge(self, name: str, labels: dict[str, str], value: float) -> None:
         key = tuple(sorted((str(k), str(v)) for k, v in labels.items()))
-        # Severity ranking for r1_circuit_breaker_state (0=closed < 2=half_open < 1=open) (P2-1).
-        _breaker_severity = {0.0: 0, 2.0: 1, 1.0: 2}
         with self._lock:
             series = self._labeled_gauges.get(name)
             if series is not None:
                 series[key] = value
                 if name in self._gauges:
                     if name == "r1_circuit_breaker_state" and series:
-                        self._gauges[name] = max(series.values(), key=lambda v: _breaker_severity.get(v, 0))
+                        self._gauges[name] = max(series.values(), key=lambda v: _BREAKER_STATE_SEVERITY.get(v, 3))
                     else:
                         self._gauges[name] = max(series.values()) if series else value
             elif name in self._gauges:
@@ -261,7 +264,7 @@ class ApplicationMetrics:
                 "gauges": dict(self._gauges),
                 "labeled_counters": {
                     name: {
-                        ",".join(f"{k}={v}" for k, v in labels): lval
+                        _format_prom_labels(labels): lval
                         for labels, lval in sorted(series.items())
                     }
                     for name, series in self._labeled_counters.items()
@@ -269,7 +272,7 @@ class ApplicationMetrics:
                 },
                 "labeled_gauges": {
                     name: {
-                        ",".join(f"{k}={v}" for k, v in labels): lval
+                        _format_prom_labels(labels): lval
                         for labels, lval in sorted(series.items())
                     }
                     for name, series in self._labeled_gauges.items()

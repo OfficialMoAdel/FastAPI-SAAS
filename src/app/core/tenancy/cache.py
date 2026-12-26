@@ -163,8 +163,10 @@ async def publish_tenant_l1_invalidation(slug: str | None) -> None:
     redis_client = get_redis()
     if redis_client is None:
         return
-    payload = "*" if (slug is None or slug == "*") else slug.strip().lower()
     try:
+        from src.app.core.tenancy.resolver import normalize_slug
+
+        payload = "*" if (slug is None or slug == "*") else normalize_slug(slug)
         await redis_client.publish(_L1_INVALIDATION_CHANNEL, payload)
     except Exception as e:  # noqa: BLE001 - invalidation must never break requests
         logger.warning("tenant_l1_invalidation_publish_failed", error=str(e))

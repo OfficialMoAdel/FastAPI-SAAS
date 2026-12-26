@@ -308,10 +308,14 @@ class ChatCompletionService:
                 _last_err.append(e)
                 raise
 
+        failed_model = model
+
         async def _fallback_call() -> dict[str, Any]:
+            nonlocal failed_model
             fb = await self._fallback_candidate()
             if fb is not None:
                 fb_model = self._resolve_fallback_model(fb, model)
+                failed_model = fb_model
                 log.warning(
                     "Primary AI provider failed after retries, attempting fallback provider",
                     fallback_model=fb_model,
@@ -350,7 +354,7 @@ class ChatCompletionService:
             log.error("Chat completion failed: ()", message=err_msg, error_code=err_code)
             if isinstance(e, ChatCompletionError):
                 raise
-            raise ChatCompletionError(err_msg, err_code, model) from e
+            raise ChatCompletionError(err_msg, err_code, failed_model) from e
 
         await self._persist_assistant_message(
             session_id=session_id,

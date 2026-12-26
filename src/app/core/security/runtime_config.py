@@ -159,6 +159,15 @@ async def _write_stored_runtime_config(config: Mapping[str, Any]) -> bool:
 _reload_tasks: set[asyncio.Task[Any]] = set()
 
 
+def _on_reload_task_done(task: asyncio.Task[Any]) -> None:
+    """Discard finished reload task and log any unhandled exception (Wave 3 P3-13 / R2-10)."""
+    _reload_tasks.discard(task)
+    if not task.cancelled():
+        exc = task.exception()
+        if exc is not None:
+            logger.error("runtime_config_background_reload_failed", error=str(exc))
+
+
 def _on_runtime_config_invalidation(payload: str) -> None:
     """Sync sibling workers when another worker updates security runtime config (P0-B 33.1)."""
     if payload == "*":
@@ -166,7 +175,7 @@ def _on_runtime_config_invalidation(payload: str) -> None:
             loop = asyncio.get_running_loop()
             task = loop.create_task(load_runtime_config())
             _reload_tasks.add(task)
-            task.add_done_callback(_reload_tasks.discard)
+            task.add_done_callback(_on_reload_task_done)
         except RuntimeError:
             logger.debug("runtime_config_reload_skipped_no_running_loop")
         return

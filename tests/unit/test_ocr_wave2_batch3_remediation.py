@@ -173,14 +173,15 @@ async def test_wave2_p2_19_outbox_recursive_protection_and_chunked_purge() -> No
                 "secret": "top-secret-1",
                 "otp": "123456",
                 "nested": {"reset_link": "https://app.example/reset?token=nested-tok", "label": "safe"},
-                "api_key": ["k1", "k2"],
+                "api_key": ["live_api_key_secret_alpha", "live_api_key_secret_beta"],
             },
         }
         protected = protect_outbox_payload(raw)
         assert "top-secret-1" not in str(protected)
         assert "123456" not in str(protected)
         assert "nested-tok" not in str(protected)
-        assert "k1" not in str(protected)
+        assert "live_api_key_secret_alpha" not in str(protected)
+        assert "live_api_key_secret_beta" not in str(protected)
         assert protected["context"]["nested"]["label"] == "safe"
 
         unprotected = unprotect_outbox_payload(protected)

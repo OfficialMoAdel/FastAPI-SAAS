@@ -181,9 +181,9 @@ async def with_fallback[T](
 async def with_fallback[T](
     primary_fn: Callable[[], Awaitable[T]],
     fallback_fn: Callable[[], Awaitable[T]],
-    error_msg: str,
-    log_level: int,
-    reraise_on_fallback_failure: Literal[False],
+    error_msg: str = "Primary operation failed",
+    log_level: int = logging.WARNING,
+    reraise_on_fallback_failure: bool = True,
 ) -> T | None: ...
 
 

@@ -16,6 +16,7 @@ from src.app.core.db.rls import bypass_rls
 from src.app.core.logger import get_logger
 from src.app.core.rbac.dependencies import get_user_permissions, invalidate_user_permissions_cache
 from src.app.core.security import create_access_token
+from src.app.core.security.multi_org_auth_cache import publish_multi_org_member_auth_invalidation
 from src.app.core.tenancy.context import get_current_tenant
 from src.app.modules.audit_logs import AuditGuarantee, audit
 from src.app.modules.rbac import Permission as PermissionModel
@@ -121,10 +122,6 @@ class TenantMembershipService:
         revoke_sessions: bool,
     ) -> None:
         try:
-            from src.app.core.security.multi_org_auth_cache import (
-                publish_multi_org_member_auth_invalidation,
-            )
-
             await publish_multi_org_member_auth_invalidation(user_id=user_id, tenant_id=tenant_id)
             await invalidate_user_permissions_cache(user_id, tenant_id)
             if revoke_sessions:

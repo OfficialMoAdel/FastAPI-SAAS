@@ -140,7 +140,7 @@ async def update_sso_settings(
 
     existing = await crud_sso_settings.exists(db=ctx.db, provider=provider)
     if not existing:
-        raise ModelNotFoundError("SSO settings", provider, message=f"SSO settings for provider {provider} not found")
+        raise ModelNotFoundError("SSOSettings", provider, message=f"Settings for provider '{provider}' not found")
 
     result = await sso_settings_service.update_settings(ctx.db, provider, values, user_id=ctx.user_id)
     return result
@@ -162,7 +162,7 @@ async def delete_sso_settings(
 
     existing = await crud_sso_settings.exists(db=ctx.db, provider=provider)
     if not existing:
-        raise ModelNotFoundError("SSO settings", provider, message=f"SSO settings for provider {provider} not found")
+        raise ModelNotFoundError("SSOSettings", provider, message=f"Settings for provider '{provider}' not found")
 
     await sso_settings_service.delete_settings(ctx.db, provider, user_id=ctx.user_id)
     return MessageResponse(message=f"SSO settings for provider {provider} deleted successfully")

@@ -94,6 +94,16 @@ _multi_org_member_auth_channel = register_l1_channel(
 )
 
 
+def get_cached_multi_org_member_auth(user_id: int, tenant_id: Any) -> dict[str, Any] | None:
+    """Read a cached external multi-org member auth payload (Wave 3 P3-3)."""
+    return _MULTI_ORG_MEMBER_AUTH_CACHE.get((int(user_id), str(tenant_id)))
+
+
+def set_cached_multi_org_member_auth(user_id: int, tenant_id: Any, payload: dict[str, Any]) -> None:
+    """Store a cached external multi-org member auth payload (Wave 3 P3-3)."""
+    _MULTI_ORG_MEMBER_AUTH_CACHE[(int(user_id), str(tenant_id))] = payload
+
+
 def invalidate_multi_org_member_auth_cache(
     user_id: int | None = None,
     tenant_id: Any = None,

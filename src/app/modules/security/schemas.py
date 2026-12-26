@@ -31,7 +31,7 @@ class IPAddressRequest(BaseModel):
     )
     expires_at: datetime | None = Field(
         default=None,
-        description="Optional expiration time for this entry",
+        description="Optional expiration time for this entry (ISO-8601; naive timestamps are interpreted as UTC)",
     )
 
     @field_validator("ip_address")

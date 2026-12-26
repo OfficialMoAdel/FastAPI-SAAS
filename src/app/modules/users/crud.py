@@ -56,8 +56,6 @@ class CRUDUser(TenantAwareCRUD[User, UserCreateInternal, UserUpdate, UserUpdateI
         username: str | None = None,
         email: str | None = None,
         require_active: bool = False,
-        bind_effective_tenant: bool = False,
-        include_password: bool = True,
     ) -> dict[str, Any] | None:
         """Fetch a Multi-Org member via active TenantMembership under audited RLS bypass (P0-B 26.1 / P1-3)."""
         if tenant_id is None or (id is None and not username and not email):
@@ -94,12 +92,7 @@ class CRUDUser(TenantAwareCRUD[User, UserCreateInternal, UserUpdate, UserUpdateI
             user = result.unique().scalar_one_or_none()
         if not user:
             return None
-        payload = self._user_to_auth_dict(user)
-        if bind_effective_tenant:
-            payload["tenant_id"] = tenant_id
-        if not include_password:
-            payload.pop("hashed_password", None)
-        return payload
+        return self._user_to_auth_dict(user)
 
     async def get_user_with_tier_eager(
         self,

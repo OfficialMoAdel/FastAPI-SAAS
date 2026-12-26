@@ -45,8 +45,8 @@ class TenantCreate(TenantBase, BaseCreate):
     @classmethod
     def validate_slug(cls, v: str) -> str:
         """Validate slug format and reserved values."""
-        # v is already normalized by normalize_slug
-        if not SLUG_PATTERN.match(v) or "--" in v:
+        # v is already normalized by normalize_slug; SLUG_PATTERN already rejects "--"
+        if not SLUG_PATTERN.fullmatch(v):
             raise ValueError(
                 "Slug must be lowercase alphanumeric with single hyphens, starting and ending with alphanumeric"
             )

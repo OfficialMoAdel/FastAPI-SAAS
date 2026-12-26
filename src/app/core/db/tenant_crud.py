@@ -155,7 +155,7 @@ class TenantAwareCRUD[
             return kwargs
         return {"tenant_id": resolved, **kwargs}
 
-    def _resolve_write_tenant(self, operation: str) -> Any:
+    def _resolve_write_tenant(self, operation: str) -> uuid.UUID:
         """Resolve the tenant for a write through the canonical scope decision.
 
         Reads may use the documented ``Unscoped`` escape hatch, but writes must

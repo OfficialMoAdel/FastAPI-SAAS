@@ -124,8 +124,6 @@ async def _start_permission_catalog_reconcile() -> None:
     lock_token: str | None = None
     try:
         if cache.client:
-            from redis.exceptions import RedisError
-
             candidate_token = secrets.token_hex(16)
             try:
                 acquired = await cache.client.set(lock_key, candidate_token, nx=True, ex=120)
@@ -148,7 +146,6 @@ async def _start_permission_catalog_reconcile() -> None:
         return
     finally:
         if lock_token is not None:
-            from redis.exceptions import RedisError
 
             async def _safe_release_perm_lock() -> None:
                 try:
@@ -192,7 +189,14 @@ async def _start_cache_warmer(done: asyncio.Event) -> None:
             if cache.client:
                 lock_key = "system:startup:cache_warmup_lock"
                 lock_token = secrets.token_hex(16)
-                acquired = await cache.client.set(lock_key, lock_token, nx=True, ex=300)
+                try:
+                    acquired = await cache.client.set(lock_key, lock_token, nx=True, ex=300)
+                except (RedisError, OSError, TimeoutError, RuntimeError) as lock_err:
+                    # Wave 3 P3-1 (R1-02): Match _start_permission_catalog_reconcile —
+                    # degrade gracefully to lock-less warmup when Redis is unreachable.
+                    bg_logger.warning("cache_warmup_lock_unavailable", error=str(lock_err))
+                    await warm_caches()
+                    return
                 if acquired:
                     from src.app.core.cache.client import cache_client
 
@@ -201,7 +205,6 @@ async def _start_cache_warmer(done: asyncio.Event) -> None:
                         await warm_caches()
                         bg_logger.info("Startup cache warmup complete.")
                     finally:
-                        from redis.exceptions import RedisError
 
                         async def _safe_release_warm_lock() -> None:
                             try:

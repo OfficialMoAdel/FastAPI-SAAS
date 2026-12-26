@@ -67,9 +67,10 @@ class RateLimiter:
         try:
             result = await gcra.check_rate_limit(key, limit, period, fail_closed=fail_closed)
             retry_after = int(math.ceil(result.retry_after)) if result.is_limited else 0
-            if result.degraded:
+            degraded = getattr(result, "degraded", False) is True
+            if degraded:
                 record_fail_open("rate_limit:gcra_degraded")
-            return result.is_limited, result.remaining, retry_after, result.degraded
+            return result.is_limited, result.remaining, retry_after, degraded
         except Exception as e:
             record_fail_open("rate_limit:gcra_degraded")
             logger.error("gcra_check_failed", key=key, error=str(e))

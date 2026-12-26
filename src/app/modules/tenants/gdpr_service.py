@@ -15,7 +15,7 @@ from typing import Any
 from uuid import UUID
 
 from redis.exceptions import RedisError
-from sqlalchemy import String, and_, case, cast, delete, func, or_, select, update
+from sqlalchemy import ColumnElement, String, and_, case, cast, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.db.rls import bypass_rls
@@ -66,6 +66,9 @@ _PII_AUDIT_DETAIL_KEYS: frozenset[str] = frozenset(
     }
 )
 _REDACTED = "[REDACTED]"
+
+
+_AUDIT_ANONYMIZE_BATCH_SIZE = 500
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -254,7 +257,7 @@ class GDPRService:
         sessions = sessions_raw[:_USER_EXPORT_COLLECTION_LIMIT]
 
         messages_by_session: dict[int, list[dict[str, Any]]] = {}
-        messages_truncated = False
+        messages_truncated = sessions_truncated
         session_ids = [s.id for s in sessions]
         if session_ids:
             # P2 (R1-66): Fetch the NEWEST messages first so active conversations
@@ -275,7 +278,7 @@ class GDPRService:
                 .scalars()
                 .all()
             )
-            messages_truncated = len(chat_messages_raw) > _USER_EXPORT_MESSAGES_LIMIT
+            messages_truncated = sessions_truncated or len(chat_messages_raw) > _USER_EXPORT_MESSAGES_LIMIT
             chat_messages = list(reversed(chat_messages_raw[:_USER_EXPORT_MESSAGES_LIMIT]))
             for msg in chat_messages:
                 messages_by_session.setdefault(msg.session_id, []).append(
@@ -459,14 +462,17 @@ class GDPRService:
         """
         if not hashed_keys:
             return
-        from src.app.core.json_utils import json_dumps
         from src.app.core.redis_provider import get_redis
-        from src.app.core.security.api_key_identity import API_KEY_CACHE_TTL, api_key_cache_key
+        from src.app.core.security.api_key_identity import (
+            API_KEY_CACHE_TTL,
+            api_key_cache_key,
+            api_key_revocation_tombstone_payload,
+        )
 
         redis_client = get_redis()
         if redis_client is None:
             return
-        tombstone = json_dumps({"is_active": False, "revoked": True}, as_str=True)
+        tombstone = api_key_revocation_tombstone_payload()
         try:
             async with redis_client.pipeline(transaction=False) as pipe:
                 for hashed_key in hashed_keys:
@@ -643,7 +649,7 @@ class GDPRService:
             for val in (email, username)
             if val
         )
-        audit_predicates: list[Any] = [
+        audit_predicates: list[ColumnElement[bool]] = [
             AuditLog.user_id.in_(user_ids),
             and_(AuditLog.entity_type == "user", AuditLog.entity_id.in_(user_id_strs)),
         ]
@@ -652,8 +658,8 @@ class GDPRService:
             audit_predicates.append(cast(AuditLog.details, String).ilike(f"%{escaped}%", escape="\\"))
 
         audit_logs_anonymized = 0
-        audit_batch_size = 500
-        last_audit_id: Any = None
+        audit_batch_size = _AUDIT_ANONYMIZE_BATCH_SIZE
+        last_audit_id: UUID | None = None
         async with bypass_rls(
             self.db,
             reason="GDPR Art. 17 cross-tenant audit log PII erasure",
@@ -1289,7 +1295,7 @@ class GDPRService:
         try:
             from src.app.modules.tenants import TenantService
 
-            await TenantService(self.db)._invalidate_tenant_cache(tenant_id, slug=tenant_slug)
+            await TenantService(self.db).invalidate_tenant_cache(tenant_id, slug=tenant_slug)
         except (RedisError, OSError, RuntimeError, TimeoutError) as exc:
             logger.warning("gdpr_offboard_tenant_cache_invalidation_failed", tenant_id=str(tenant_id), error=str(exc))
 

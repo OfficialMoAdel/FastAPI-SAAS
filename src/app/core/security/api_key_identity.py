@@ -38,7 +38,7 @@ from typing import Any, Literal, NamedTuple
 from cachetools import TTLCache
 
 from src.app.core.cache.client import cache_client
-from src.app.core.json_utils import json_loads
+from src.app.core.json_utils import json_dumps, json_loads
 from src.app.core.security.tokens import token_digest_candidates
 
 # One definition of the format; the service re-exports both names.
@@ -74,6 +74,7 @@ __all__ = [
     "CachedGrant",
     "Refusal",
     "api_key_cache_key",
+    "api_key_revocation_tombstone_payload",
     "read_cached_grant",
     "resolve_api_key_identity",
 ]
@@ -123,6 +124,11 @@ def api_key_cache_key(api_key_hash: str) -> str:
     entry.
     """
     return f"{API_KEY_CACHE_PREFIX}:{api_key_hash}"
+
+
+def api_key_revocation_tombstone_payload() -> str:
+    """Canonical serialized revocation tombstone shared by revoke and GDPR bulk-delete (Wave 3 P3-12 / R1-37)."""
+    return str(json_dumps({"is_active": False, "revoked": True}, as_str=True))
 
 
 def read_cached_grant(payload: dict[str, Any]) -> CachedGrant:

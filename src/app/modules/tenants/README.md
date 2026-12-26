@@ -35,7 +35,7 @@ Component package containing __init__.py, crud.py, models.py, router.py, schemas
 - __init__.py: raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 - router.py: raise ForbiddenException("You do not have permission to access this tenant.")
 - router.py: raise ForbiddenException("You do not have permission to update this tenant.")
-- schemas.py:SLUG_PATTERN = re.compile('^[a-z0-9][a-z0-9-]*[a-z0-9]$')
+- schemas.py:SLUG_PATTERN = re.compile('^[a-z0-9]+(?:-[a-z0-9]+)*$')
 - schemas.py:RESERVED_SLUGS = frozenset({'host', 'admin', 'api'})
 - schemas.py: raise ValueError("Slug must be lowercase alphanumeric with hyphens, starting and ending with alphanumeric")
 - schemas.py: raise ValueError(f"Slug '{v}' is reserved and cannot be used")

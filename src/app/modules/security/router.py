@@ -402,12 +402,7 @@ async def unban_ip_address(
             message=f"Invalid IP address format: {ip_address}",
         )
 
-    parsed_ip = ipaddress.ip_address(ip_address.strip())
-    normalized_ip = (
-        parsed_ip.ipv4_mapped.compressed
-        if isinstance(parsed_ip, ipaddress.IPv6Address) and parsed_ip.ipv4_mapped is not None
-        else parsed_ip.compressed
-    )
+    normalized_ip = _canonicalize_ip_or_raise(ip_address)
 
     success = await service.unban_ip(normalized_ip, actor_id=current_user.id)
 

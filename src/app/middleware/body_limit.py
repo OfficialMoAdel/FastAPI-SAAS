@@ -90,16 +90,7 @@ class RequestBodyLimitMiddleware:
                 )
                 await self._send_400(scope, receive, send, b"Bad Request - Invalid Content-Length header")
                 return
-            try:
-                length = int(raw_cl)
-            except ValueError:
-                logger.warning(
-                    "invalid_content_length_header",
-                    path=scope.get("path", ""),
-                    client=scope.get("client", ["unknown"])[0] if scope.get("client") else "unknown",
-                )
-                await self._send_400(scope, receive, send, b"Bad Request - Invalid Content-Length header")
-                return
+            length = int(raw_cl)
             if length > self.max_body_size:
                 logger.warning(
                     "request_body_too_large",

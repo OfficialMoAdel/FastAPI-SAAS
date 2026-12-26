@@ -21,8 +21,6 @@ _MONITORING_ERRORS = (
     TimeoutError,
     TypeError,
     ValueError,
-    KeyError,
-    AttributeError,
 )
 
 

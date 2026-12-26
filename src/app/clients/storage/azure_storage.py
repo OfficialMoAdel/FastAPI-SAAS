@@ -64,15 +64,13 @@ class AzureBlobStorage(StorageProvider):
 
     @staticmethod
     def _validate_blob_path(path: str) -> str:
-        """Validate and normalize Azure blob path against traversal/absolute-path escapes (P1-7 10.3 + P1 R1-03)."""
-        if not path or path.startswith("/") or path.startswith("\\") or "\\" in path or "//" in path:
+        """Validate and normalize Azure blob path against traversal/absolute-path escapes (P1-7 10.3 + Wave 3 P3-2)."""
+        if not path or path.startswith("/") or "\\" in path or "//" in path:
             raise ValueError(f"Invalid blob path: {path!r}")
         if any(seg == ".." for seg in path.split("/")):
             raise ValueError(f"Invalid blob path: {path!r}")
         normalized = posixpath.normpath(path)
-        if normalized in (".", "..") or normalized.startswith("..") or "/../" in f"/{normalized}/":
-            raise ValueError(f"Invalid blob path: {path!r}")
-        if ".." in normalized.split("/"):
+        if normalized in (".", "..") or ".." in normalized.split("/"):
             raise ValueError(f"Invalid blob path: {path!r}")
         return normalized
 

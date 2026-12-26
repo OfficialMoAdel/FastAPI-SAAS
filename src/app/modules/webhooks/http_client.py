@@ -108,6 +108,10 @@ class _PinnedIPNetworkBackend(httpcore.AsyncNetworkBackend):
         await self._wrapped.sleep(seconds)
 
 
+class SSRFPinningUnavailableError(RuntimeError):
+    """Non-retryable fault raised when SSRF IP pinning is inactive on the transport (Wave 3 P3-10 / R1-30)."""
+
+
 class SSRFSafePoolTransport(httpx.AsyncHTTPTransport):
     """Transport that pins TCP connections to a pre-resolved IP without aliasing TLS pools.
 
@@ -138,7 +142,7 @@ class SSRFSafePoolTransport(httpx.AsyncHTTPTransport):
         resolved_ip = request.extensions.get("resolved_ip") if request.extensions else None
         if resolved_ip:
             if not self._pinning_active:
-                raise RuntimeError(
+                raise SSRFPinningUnavailableError(
                     "SSRF IP pinning backend is not active on webhook HTTP transport; refusing unpinned request"
                 )
             original_host = request.url.host

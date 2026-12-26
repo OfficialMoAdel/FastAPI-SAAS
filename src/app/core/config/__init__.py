@@ -15,6 +15,7 @@ done in this increment.
 
 import ipaddress
 import os
+import socket
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -195,8 +196,6 @@ class Settings(BaseSettings):
                 except ValueError:
                     # P2-7: Also catch non-canonical IPv4 literals (e.g. 127.1, 2130706433)
                     # accepted by browsers via inet_aton.
-                    import socket
-
                     try:
                         packed = socket.inet_aton(hostname)
                         ip = ipaddress.IPv4Address(packed)

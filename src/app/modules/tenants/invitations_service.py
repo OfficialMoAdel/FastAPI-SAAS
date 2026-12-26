@@ -74,20 +74,22 @@ def _invitation_status(invitation: TenantInvitation, *, now: datetime | None = N
 
 
 def _is_duplicate_invitation_integrity_error(exc: IntegrityError) -> bool:
-    """Return True only when ``IntegrityError`` is a pending-invitation unique conflict (P2 R1-70)."""
+    """Return True only when ``IntegrityError`` is a pending-invitation unique conflict (P2 R1-70 + Wave 3 P3-7)."""
     orig = getattr(exc, "orig", exc)
     pgcode = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
-    msg = f"{orig} {exc}".lower()
+    # Match driver error (`orig`) only — `str(exc)` embeds the INSERT SQL statement
+    # containing the table name `tenant_invitations` on every integrity error.
+    orig_msg = str(orig).lower()
     if pgcode == "23505":
-        return (
-            "uq_tenant_invitations_pending_tenant_email" in msg
-            or "ix_tenant_invitations_token_hash" in msg
-            or "tenant_invitations" in msg
-        )
+        return "uq_tenant_invitations_pending_tenant_email" in orig_msg
     return (
-        "uq_tenant_invitations_pending_tenant_email" in msg
-        or "unique constraint failed: tenant_invitations" in msg
-        or ("duplicate key" in msg and "tenant_invitations" in msg)
+        "uq_tenant_invitations_pending_tenant_email" in orig_msg
+        or "unique constraint failed: tenant_invitations.tenant_id, tenant_invitations.email" in orig_msg
+        or (
+            "unique constraint failed" in orig_msg
+            and "tenant_invitations" in orig_msg
+            and "token_hash" not in orig_msg
+        )
     )
 
 

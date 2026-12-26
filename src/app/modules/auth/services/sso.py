@@ -518,10 +518,18 @@ class SSOService:
                     tenant_id=current_tenant.id,
                 )
                 found_user_data = None
-                connect_mode = extra_data.get("connect_mode", False)
-                connect_user_id = extra_data.get("user_id")
-                if connect_mode and not connect_user_id:
-                    raise ValidationError("Missing user ID for connect mode")
+                connect_mode = bool(extra_data.get("connect_mode", False))
+                connect_user_id: int | None = None
+                if connect_mode:
+                    raw_connect_user_id = extra_data.get("user_id")
+                    if raw_connect_user_id is None or isinstance(raw_connect_user_id, bool):
+                        raise ValidationError("Missing user ID for connect mode")
+                    try:
+                        connect_user_id = int(raw_connect_user_id)
+                    except (TypeError, ValueError) as exc:
+                        raise ValidationError("Missing user ID for connect mode") from exc
+                    if connect_user_id <= 0:
+                        raise ValidationError("Missing user ID for connect mode")
 
                 # A3 migration + P0-B (8.2 + R0-20 + R0-29): connections linked before
                 # the switch to OIDC still store the Graph object id, not pairwise ``sub``.
@@ -547,9 +555,7 @@ class SSOService:
                         expected_user_id=connect_user_id if connect_mode else None,
                     )
 
-                if connect_mode:
-                    if connect_user_id is None:
-                        raise ValidationError("Missing user ID for connect mode")
+                if connect_user_id is not None:
                     if connection:
                         if connection.user_id != connect_user_id:
                             raise ValidationError(

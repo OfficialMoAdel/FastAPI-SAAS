@@ -21,6 +21,12 @@ from src.app.core.principal import (
 from src.app.core.rbac.superuser_tenant import enforce_superuser_tenant_rule
 from src.app.core.security import TokenType, api_key_scheme, oauth2_scheme, verify_token
 from src.app.core.security.jwt_utils import get_cached_jwt_payload
+from src.app.core.security.multi_org_auth_cache import (
+    _MULTI_ORG_MEMBER_AUTH_CACHE,  # noqa: F401 — re-exported for test cache resets
+    get_cached_multi_org_member_auth,
+    invalidate_multi_org_member_auth_cache,  # noqa: F401 — re-exported for legacy test importers
+    set_cached_multi_org_member_auth,
+)
 from src.app.core.tenancy.context import NO_TENANT, get_current_tenant
 from src.app.modules.users import UserDirectory
 from src.app.shared.exceptions import ForbiddenError as ForbiddenException
@@ -653,12 +659,6 @@ async def get_current_user(
     return auth_context.user
 
 
-from src.app.core.security.multi_org_auth_cache import _MULTI_ORG_MEMBER_AUTH_CACHE
-from src.app.core.security.multi_org_auth_cache import (
-    invalidate_multi_org_member_auth_cache as invalidate_multi_org_member_auth_cache,
-)
-
-
 def _copy_member_payload(payload: dict[str, Any]) -> dict[str, Any]:
     copied = dict(payload)
     tier = copied.get("tier")
@@ -673,8 +673,7 @@ async def _load_multi_org_member_user_by_id(
     target_tenant_id: Any,
 ) -> dict[str, Any] | None:
     """Resolve an external multi-org member by user_id for API-key auth (P1-2 16.3 + P2 R1-44)."""
-    cache_key = (int(user_id), str(target_tenant_id))
-    cached = _MULTI_ORG_MEMBER_AUTH_CACHE.get(cache_key)
+    cached = get_cached_multi_org_member_auth(user_id, target_tenant_id)
     if cached is not None:
         return _copy_member_payload(cached)
 
@@ -728,7 +727,7 @@ async def _load_multi_org_member_user_by_id(
             else None
         ),
     }
-    _MULTI_ORG_MEMBER_AUTH_CACHE[cache_key] = _copy_member_payload(payload)
+    set_cached_multi_org_member_auth(user_id, target_tenant_id, _copy_member_payload(payload))
     return payload
 
 

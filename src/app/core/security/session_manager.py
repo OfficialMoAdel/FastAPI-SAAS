@@ -198,11 +198,14 @@ class SessionManager:
         session_id: str,
         device_info: str | None = None,
     ) -> dict[str, Any]:
-        """Atomically refresh an existing session in place (P1-3 14.1).
+        """Atomically refresh an existing session in place (P1-3 14.1 + Wave 3 P3-4).
 
         Replaces the delete-then-recreate pattern during refresh-token rotation
         so concurrent requests using the same ``session_id`` never observe a
         transient missing-session ``401 REVOKED_SESSION`` window.
+
+        Returns ``{"registered": False, "reason": "session_missing"}`` when the
+        session was evicted/revoked, or ``"lua_error"`` on any unexpected reply.
         """
         client = self.redis_client
         if not client:
@@ -239,6 +242,14 @@ class SessionManager:
             if status == "missing":
                 logger.warning("Session missing during refresh", user_id=user_id, session_id=session_id)
                 return {"registered": False, "reason": "session_missing"}
+            if status != "refreshed":
+                logger.warning(
+                    "Unexpected session refresh status",
+                    user_id=user_id,
+                    session_id=session_id,
+                    status=status,
+                )
+                return {"registered": False, "reason": "lua_error"}
             active_count = int(result[1]) if result and len(result) > 1 else 0
         except (RedisError, OSError, TimeoutError, ValueError, TypeError, RuntimeError) as e:
             logger.error("Session refresh failed", user_id=user_id, session_id=session_id, error=str(e))

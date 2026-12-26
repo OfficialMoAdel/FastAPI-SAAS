@@ -246,6 +246,11 @@ class StripeSettingsService(TenantScopedService):
         result = await crud_stripe_settings.get(db=self.db, tenant_id=tid)
         return dict(result) if result else None
 
+    @staticmethod
+    def _to_read_projection(row: dict[str, Any]) -> dict[str, Any]:
+        """Project a settings row onto ``StripeSettingsRead`` fields, never exposing secrets (Wave 3 P3-15)."""
+        return {k: row[k] for k in StripeSettingsRead.model_fields if k in row}
+
     async def update_settings(self, data: StripeSettingsUpdate) -> dict[str, Any]:
         """Update Stripe settings for the current tenant."""
         require_active_tenant()
@@ -288,7 +293,7 @@ class StripeSettingsService(TenantScopedService):
                     raise
                 await crud_stripe_settings.update(db=self.db, object=update_data, id=existing["id"])
                 existing.update(update_data)
-                create_result = {k: existing[k] for k in StripeSettingsRead.model_fields if k in existing}
+                create_result = self._to_read_projection(existing)
             # K5 / P0-C1 (23.1): new key material — drop cached miss locally + across workers.
             from src.app.clients.billing.stripe import invalidate_stripe_api_key_cache_distributed
 
@@ -301,11 +306,7 @@ class StripeSettingsService(TenantScopedService):
             from src.app.clients.billing.stripe import invalidate_stripe_api_key_cache_distributed
 
             await invalidate_stripe_api_key_cache_distributed(tid)
-            return {
-                k: stripe_settings_record[k]
-                for k in StripeSettingsRead.model_fields
-                if k in stripe_settings_record
-            }
+            return self._to_read_projection(stripe_settings_record)
 
 
 class ProductService(TenantScopedService):

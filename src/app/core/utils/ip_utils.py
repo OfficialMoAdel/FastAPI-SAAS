@@ -152,7 +152,9 @@ def get_client_ip(request: Request) -> str:
     SECURITY FIX: Prevents IP spoofing attacks by parsing X-Forwarded-For
     from right to left. We skip any IPs that belong to trusted proxy networks
     and return the first untrusted valid canonical IP. Malformed or empty XFF
-    entries fail closed to the socket peer address (P0-B 24.1).
+    entries collapse to the explicit ``"unknown"`` sentinel (never attributing
+    spoofed traffic to the trusted proxy's own peer IP); an all-trusted chain
+    falls back to the socket peer address (P0-B 24.1 / P1 R0-21).
 
     Args:
         request: FastAPI Request object

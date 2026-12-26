@@ -76,12 +76,13 @@ def _resolve_tenant_id(tenant_id: UUID | None = None) -> UUID:
     return system_tenant_id(reason="audit.resolve_tenant")
 
 
-def _coerce_user_id(user_id: Any) -> str | None:
-    """Safely coerce user_id from int, str, UUID, User model, or dict (P2 EX-4).
+def _coerce_user_id(user_id: Any, *, _depth: int = 0) -> str | None:
+    """Safely coerce user_id from int, str, UUID, User model, or dict (P2 EX-4 + Wave 3 P3-4).
 
     Never turns ``{"id": None}`` or ``obj(id=None)`` into the literal string
-    ``"None"``, rejects ``bool``, and returns ``None`` instead of leaking raw
-    object ``repr()`` strings for arbitrary non-ID objects.
+    ``"None"``, rejects ``bool``, bounds recursive unwrapping depth (preventing
+    ``RecursionError`` on cyclic dicts or ``MagicMock``), and avoids double
+    attribute evaluation on objects.
     """
     if user_id is None or isinstance(user_id, bool):
         return None
@@ -92,10 +93,13 @@ def _coerce_user_id(user_id: Any) -> str | None:
         return val if val else None
     if isinstance(user_id, UUID):
         return str(user_id)
+    if _depth >= 1:
+        return None
     if isinstance(user_id, dict):
-        return _coerce_user_id(user_id.get("id"))
-    if hasattr(user_id, "id"):
-        return _coerce_user_id(getattr(user_id, "id"))
+        return _coerce_user_id(user_id.get("id"), _depth=_depth + 1)
+    nested_id = getattr(user_id, "id", None)
+    if nested_id is not None and nested_id is not user_id:
+        return _coerce_user_id(nested_id, _depth=_depth + 1)
     return None
 
 

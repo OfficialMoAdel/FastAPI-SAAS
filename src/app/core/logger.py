@@ -75,6 +75,20 @@ def _stop_listener_safely(listener: QueueListener) -> None:
                 continue
         except (OSError, RuntimeError):
             return
+    # Wave 3 P3-14 (R2-05): Make retry exhaustion observable on logging.lastResort
+    # instead of silently abandoning a running QueueListener under disk stall.
+    if logging.lastResort is not None:
+        logging.lastResort.handle(
+            logging.LogRecord(
+                name=__name__,
+                level=logging.WARNING,
+                pathname=__file__,
+                lineno=0,
+                msg="QueueListener stop exhausted 5 retries under saturated log queue",
+                args=(),
+                exc_info=None,
+            )
+        )
 
 
 class _PassThroughQueueHandler(QueueHandler):
@@ -292,6 +306,12 @@ def shutdown_logging() -> None:
     set up or was already shut down.
     """
     global _log_listener, _owned_queue_handler
+    # Wave 3 P3-14 (R2-16): Detach the QueueHandler BEFORE stopping the listener
+    # so concurrent threads cannot enqueue new records after the sentinel lands
+    # or refill the bounded queue while _stop_listener_safely drains it.
+    if _owned_queue_handler is not None:
+        root_logger = logging.getLogger()
+        root_logger.removeHandler(_owned_queue_handler)
     if _log_listener is not None:
         old_handlers = list(_log_listener.handlers)
         _stop_listener_safely(_log_listener)
@@ -299,8 +319,6 @@ def shutdown_logging() -> None:
         for handler in old_handlers:
             handler.close()
     if _owned_queue_handler is not None:
-        root_logger = logging.getLogger()
-        root_logger.removeHandler(_owned_queue_handler)
         _owned_queue_handler.close()
         _owned_queue_handler = None
 

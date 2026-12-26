@@ -153,6 +153,12 @@ async def resolve_path_limit(
                         # so corrupt Redis payloads fall through to DB instead of 500.
                         return (int(entry["limit"]), int(entry["period"]))
                     except (KeyError, TypeError, ValueError):
+                        # Wave 3 P3-8 (R1-21): Evict corrupt cached tier policy so
+                        # subsequent requests do not keep falling through to DB.
+                        try:
+                            await cache_client.delete(f"rate_limits:tier:{tier_id}")
+                        except (RedisError, OSError, ValueError, TypeError, RuntimeError, TimeoutError):
+                            pass
                         break
             else:
                 return default

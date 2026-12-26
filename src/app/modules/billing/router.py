@@ -443,19 +443,20 @@ class PortalSessionRequest(BaseModel):
     def validate_return_url(cls, v: str) -> str:
         from src.app.core.config import settings as _settings
         from src.app.modules.billing.checkout_service import validate_portal_return_url
+        from src.app.shared.exceptions import StripeError
         from src.app.shared.exceptions import ValidationError as DomainValidationError
 
         frontend_url = (_settings.app.FRONTEND_URL or "").strip()
-        # P1-15: Validate syntax here (422), but when FRONTEND_URL is unconfigured
-        # let a syntactically valid relative path pass through to CheckoutService
-        # so the server misconfiguration surfaces as HTTP 500 StripeError there
-        # instead of escaping Pydantic validation or misblaming the client with 422.
-        if not frontend_url and v.startswith("/") and not v.startswith("//"):
-            if "\\" in v or any(ch in v for ch in ("\r", "\n", "\t")):
-                raise ValueError("Invalid return_url form: Must be relative or match allowed origins.")
-            return v
+        # P1-15 + Wave 3 P3-15 (R2-21): Delegate all syntax/security rules to
+        # validate_portal_return_url() as the single owner; only pass through a
+        # syntactically valid relative path when FRONTEND_URL is unconfigured so
+        # CheckoutService surfaces the 500 StripeError.
         try:
             return validate_portal_return_url(v, frontend_url)
+        except StripeError:
+            if not frontend_url and v.startswith("/") and not v.startswith("//"):
+                return v
+            raise ValueError("Invalid return_url form: Must be relative or match allowed origins.") from None
         except DomainValidationError as exc:
             raise ValueError(str(exc)) from exc
 

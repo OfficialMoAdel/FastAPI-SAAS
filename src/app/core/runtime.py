@@ -90,7 +90,7 @@ async def compose_phases(
                     error=str(exc),
                     exc_info=True,
                 )
-        if first_cancel is not None:
+        if first_cancel is not None and context == "shutdown":
             raise first_cancel
 
     try:

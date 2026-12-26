@@ -525,7 +525,9 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         # revoked key authenticating until its TTL expires. The tombstone gives
         # that guard something to reject on.
         if api_key_hashed:
-            tombstone = json_dumps({"is_active": False, "revoked": True}, as_str=True)
+            from src.app.core.security.api_key_identity import api_key_revocation_tombstone_payload
+
+            tombstone = api_key_revocation_tombstone_payload()
             await cache_client.set(self._get_cache_key(api_key_hashed), tombstone, ttl=API_KEY_CACHE_TTL)
 
         resolved_actor_id = actor_user_id if actor_user_id is not None else user_id

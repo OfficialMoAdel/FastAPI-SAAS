@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from typing import Any
 from uuid import UUID
 
@@ -53,6 +54,7 @@ _STORAGE_PROVIDER_L1_CHANNEL = "storage:provider_l1_invalidate"
 _BACKGROUND_CLOSE_TASKS: set[asyncio.Task[Any]] = set()
 
 
+@lru_cache(maxsize=1)
 def _provider_close_errors() -> tuple[type[Exception], ...]:
     """Return transport and storage SDK errors that may arise during provider close() (P2-4)."""
     errors: list[type[Exception]] = [OSError, RuntimeError, TimeoutError, ValueError]

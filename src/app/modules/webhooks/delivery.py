@@ -314,7 +314,7 @@ def _defer_for_open_circuit(delivery: WebhookDelivery, breaker: Any, delivery_id
         # setting and always defer 5-15s when HALF_OPEN or recovery_time <= 0.
         webhook_timeout = float(getattr(settings.webhooks, "WEBHOOK_HTTP_TIMEOUT_SECONDS", 30.0) or 30.0)
         base_wait = min(15.0, max(5.0, webhook_timeout / 2.0))
-        recovery_delay = max(5, int(jittered_delay(base_wait)))
+        recovery_delay = min(15, max(5, jittered_delay(base_wait)))
         logger.warning(
             "webhook_circuit_half_open_probe_wait",
             delivery_id=delivery_id,
@@ -557,6 +557,18 @@ async def _record_delivery_outcome(
         return (delivery.id, recovery_delay, delivery.tenant_id)
 
     if http_error is not None:
+        from src.app.modules.webhooks.http_client import SSRFPinningUnavailableError
+
+        if isinstance(http_error, SSRFPinningUnavailableError):
+            # Wave 3 P3-10 (R1-30): Transport pinning mismatch is a permanent
+            # host/runtime fault, not a transient endpoint outage — fail loudly
+            # without tripping the endpoint breaker or burning the 1h retry ladder.
+            logger.error("webhook_ssrf_pinning_permanent_failure", delivery_id=delivery_id, error=str(http_error))
+            delivery.attempt_count += 1
+            delivery.status = WebhookDeliveryStatus.FAILED
+            delivery.response_body = str(http_error)[:1000]
+            delivery.error_message = str(http_error)[:1000]
+            return None
         # Network/timeout error - record failure and retry
         logger.error("Webhook delivery failed", delivery_id=delivery_id, http_error=http_error)
         await breaker.record_failure(http_error, probe_claimed)

@@ -46,6 +46,21 @@ CRITICAL_TEMPLATE_REQUIRED_PLACEHOLDERS: dict[str, tuple[str, ...]] = {
     "password_reset": ("reset_link",),
 }
 
+_NUMERIC_TEMPLATE_SAMPLE_VARS: frozenset[str] = frozenset(
+    {
+        "expires_hours",
+        "valid_minutes",
+        "expiry_minutes",
+        "count",
+        "days",
+        "hours",
+        "minutes",
+        "amount",
+        "attempts",
+        "max_attempts",
+    }
+)
+
 # Validated at boot so missing or syntax-broken built-in templates fail fast.
 REQUIRED_EMAIL_TEMPLATES: frozenset[str] = AUTH_CRITICAL_TEMPLATES | frozenset(
     {
@@ -133,20 +148,12 @@ def validate_override_content(template_name: str, content: str) -> None:
         # arithmetic/comparisons (e.g. `expires_hours > 24`, `valid_minutes // 60`) pass,
         # and catch ArithmeticError/LookupError/RuntimeError so expressions like `{{ 1 // 0 }}`
         # return 422 ValidationError instead of escaping as 500.
-        _numeric_vars = {
-            "expires_hours",
-            "valid_minutes",
-            "expiry_minutes",
-            "count",
-            "days",
-            "hours",
-            "minutes",
-            "amount",
-            "attempts",
-            "max_attempts",
-        }
         sample_ctx: dict[str, Any] = {
-            var: (24 if (var in _numeric_vars or var.endswith(("_hours", "_minutes", "_days", "_count"))) else f"https://example.invalid/{var}")
+            var: (
+                24
+                if var in _NUMERIC_TEMPLATE_SAMPLE_VARS or var.endswith(("_hours", "_minutes", "_days", "_count"))
+                else f"https://example.invalid/{var}"
+            )
             for var in undeclared
         }
         try:
@@ -156,7 +163,6 @@ def validate_override_content(template_name: str, content: str) -> None:
             ArithmeticError,
             TypeError,
             ValueError,
-            KeyError,
             AttributeError,
             LookupError,
             RuntimeError,
