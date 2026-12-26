@@ -115,6 +115,10 @@ class CacheClient(Protocol):
         """Return True if ``key`` exists."""
         ...  # pragma: no cover - Protocol
 
+    async def expire(self, key: str, ttl: int) -> bool:
+        """Refresh a key's TTL in seconds (fail-open; never fails a request on outage)."""
+        ...  # pragma: no cover - Protocol
+
     @staticmethod
     def tenant_key(key: str, tenant_id: Any = None) -> str:
         """Build a tenant-scoped key (prefixes tenant when present)."""
@@ -345,7 +349,7 @@ class RedisCacheAdapter:
             return False
         try:
             return bool(await client.expire(key, ttl))
-        except (RedisError, OSError, TimeoutError, RuntimeError) as e:
+        except (RedisError, OSError, RuntimeError, ValueError, TypeError, AttributeError) as e:
             logger.warning("cache_expire_failed", key=key, error=str(e))
             return False
 

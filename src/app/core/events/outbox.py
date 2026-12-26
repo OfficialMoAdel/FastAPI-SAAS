@@ -60,6 +60,11 @@ _SENSITIVE_CONTEXT_EXACT_KEYS: frozenset[str] = frozenset(
         "verify_url",
         "token",
         "raw_token",
+        "secret",
+        "password",
+        "code",
+        "otp",
+        "api_key",
     }
 )
 _SENSITIVE_CONTEXT_SUFFIXES: tuple[str, ...] = ("_token", "_secret")
@@ -72,86 +77,120 @@ def _is_sensitive_context_key(key: str) -> bool:
     return lowered in _SENSITIVE_CONTEXT_EXACT_KEYS or lowered.endswith(_SENSITIVE_CONTEXT_SUFFIXES)
 
 
+def _resolve_outbox_encryptor() -> Any | None:
+    """Resolve Fernet encryptor for outbox protection; fail-closed outside local."""
+    from src.app.core.config import EnvironmentOption, settings
+    from src.app.core.security.encryption import EncryptionError, get_encryption
+    from src.app.shared.exceptions import ServiceUnavailableError
+
+    try:
+        return get_encryption()
+    except (ValueError, EncryptionError) as exc:
+        if settings.env.ENVIRONMENT == EnvironmentOption.LOCAL:
+            logger.warning("outbox_payload_encryption_skipped_local_no_key", error=str(exc))
+            return None
+        raise ServiceUnavailableError(
+            "Outbox payload encryption is unavailable; check ENCRYPTION_KEY configuration."
+        ) from exc
+
+
 def protect_outbox_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Encrypt sensitive token/link fields inside ``payload['context']`` at rest (P0-7)."""
+    """Recursively encrypt sensitive fields inside ``payload['context']`` at rest (P0-7 + Wave 2 P2-19)."""
     protected = dict(payload)
     context = protected.get("context")
     if not isinstance(context, dict):
         return protected
 
-    new_context = dict(context)
     encryption: Any = None
-    encryption_skipped_local = False
-    for key, value in context.items():
-        if not isinstance(key, str) or not _is_sensitive_context_key(key):
-            continue
-        if isinstance(value, str) and value and value != _REDACTED_PLACEHOLDER:
-            if encryption is None and not encryption_skipped_local:
-                from src.app.core.config import EnvironmentOption, settings
-                from src.app.core.security.encryption import EncryptionError, get_encryption
-                from src.app.shared.exceptions import ServiceUnavailableError
+    encryption_checked = False
 
-                try:
-                    encryption = get_encryption()
-                except (ValueError, EncryptionError) as exc:
-                    if settings.env.ENVIRONMENT == EnvironmentOption.LOCAL:
-                        logger.warning(
-                            "outbox_payload_encryption_skipped_local_no_key",
-                            error=str(exc),
-                        )
-                        encryption_skipped_local = True
-                    else:
-                        raise ServiceUnavailableError(
-                            "Outbox payload encryption is unavailable; check ENCRYPTION_KEY configuration."
-                        ) from exc
-            if encryption is not None:
-                from src.app.core.security.encryption import EncryptionError
-                from src.app.shared.exceptions import ServiceUnavailableError
+    def _encrypt_str(val: str) -> Any:
+        nonlocal encryption, encryption_checked
+        if not val or val == _REDACTED_PLACEHOLDER:
+            return val
+        if not encryption_checked:
+            encryption = _resolve_outbox_encryptor()
+            encryption_checked = True
+        if encryption is None:
+            return val
+        from src.app.core.security.encryption import EncryptionError
+        from src.app.shared.exceptions import ServiceUnavailableError
 
-                try:
-                    new_context[key] = {_ENCRYPTED_VALUE_MARKER: encryption.encrypt_column(value)}
-                except EncryptionError as exc:
-                    raise ServiceUnavailableError(
-                        "Failed to encrypt sensitive outbox payload."
-                    ) from exc
-    protected["context"] = new_context
+        try:
+            return {_ENCRYPTED_VALUE_MARKER: encryption.encrypt_column(val)}
+        except EncryptionError as exc:
+            raise ServiceUnavailableError("Failed to encrypt sensitive outbox payload.") from exc
+
+    def _walk(node: Any, *, under_sensitive: bool) -> Any:
+        if isinstance(node, dict):
+            if _ENCRYPTED_VALUE_MARKER in node:
+                return dict(node)
+            out: dict[str, Any] = {}
+            for k, v in node.items():
+                is_sens = under_sensitive or (isinstance(k, str) and _is_sensitive_context_key(k))
+                out[k] = _walk(v, under_sensitive=is_sens)
+            return out
+        if isinstance(node, list):
+            return [_walk(item, under_sensitive=under_sensitive) for item in node]
+        if under_sensitive and isinstance(node, str):
+            return _encrypt_str(node)
+        return node
+
+    protected["context"] = _walk(context, under_sensitive=False)
     return protected
 
 
 def unprotect_outbox_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Decrypt protected ``payload['context']`` entries for live event relay (P0-7)."""
+    """Recursively decrypt protected ``payload['context']`` entries for live event relay (P0-7 + Wave 2 P2-19)."""
     unprotected = dict(payload)
     context = unprotected.get("context")
     if not isinstance(context, dict):
         return unprotected
 
-    new_context = dict(context)
     encryption: Any = None
-    for key, value in context.items():
-        if isinstance(value, dict) and isinstance(value.get(_ENCRYPTED_VALUE_MARKER), str):
-            if encryption is None:
-                from src.app.core.security.encryption import get_encryption
 
-                encryption = get_encryption()
-            new_context[key] = encryption.decrypt_column(value[_ENCRYPTED_VALUE_MARKER])
-    unprotected["context"] = new_context
+    def _walk(node: Any) -> Any:
+        nonlocal encryption
+        if isinstance(node, dict):
+            enc_val = node.get(_ENCRYPTED_VALUE_MARKER)
+            if isinstance(enc_val, str) and len(node) == 1:
+                if encryption is None:
+                    from src.app.core.security.encryption import get_encryption
+
+                    encryption = get_encryption()
+                return encryption.decrypt_column(enc_val)
+            return {k: _walk(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        return node
+
+    unprotected["context"] = _walk(context)
     return unprotected
 
 
 def scrub_outbox_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Redact sensitive/encrypted ``payload['context']`` fields once terminal (P0-7)."""
+    """Recursively redact sensitive/encrypted ``payload['context']`` fields once terminal (P0-7 + Wave 2 P2-19)."""
     scrubbed = dict(payload)
     context = scrubbed.get("context")
     if not isinstance(context, dict):
         return scrubbed
 
-    new_context = dict(context)
-    for key, value in context.items():
-        if (isinstance(key, str) and _is_sensitive_context_key(key)) or (
-            isinstance(value, dict) and _ENCRYPTED_VALUE_MARKER in value
-        ):
-            new_context[key] = _REDACTED_PLACEHOLDER
-    scrubbed["context"] = new_context
+    def _walk(node: Any, *, under_sensitive: bool) -> Any:
+        if isinstance(node, dict):
+            if _ENCRYPTED_VALUE_MARKER in node:
+                return _REDACTED_PLACEHOLDER
+            out: dict[str, Any] = {}
+            for k, v in node.items():
+                is_sens = under_sensitive or (isinstance(k, str) and _is_sensitive_context_key(k))
+                out[k] = _walk(v, under_sensitive=is_sens)
+            return out
+        if isinstance(node, list):
+            return [_walk(item, under_sensitive=under_sensitive) for item in node]
+        if under_sensitive:
+            return _REDACTED_PLACEHOLDER
+        return node
+
+    scrubbed["context"] = _walk(context, under_sensitive=False)
     return scrubbed
 
 
@@ -207,6 +246,11 @@ class OutboxEvent(Base, kw_only=True):
             "next_attempt_at",
             "created_at",
             postgresql_where=text("status = 'pending'"),
+        ),
+        Index(
+            "idx_outbox_events_published_at",
+            "published_at",
+            postgresql_where=text("status = 'published'"),
         ),
         Index(
             "uq_outbox_events_idempotency_key",
@@ -438,24 +482,54 @@ async def purge_published_outbox_events(
     *,
     retention_days: int = OUTBOX_PUBLISHED_RETENTION_DAYS,
     now: datetime | None = None,
+    batch_size: int = 1000,
+    max_duration_seconds: float = OUTBOX_DEFAULT_MAX_DURATION_SECONDS,
 ) -> int:
-    """Delete published outbox rows older than ``retention_days`` (P0-7)."""
+    """Delete published outbox rows older than ``retention_days`` in bounded chunks (P0-7 + Wave 2 P2-19)."""
+    if retention_days < 1:
+        raise ValueError("retention_days must be >= 1")
+    effective_batch = max(1, int(batch_size))
     current_time = now or datetime.now(UTC)
-    cutoff = current_time - timedelta(days=max(0, retention_days))
-    stmt = (
-        delete(OutboxEvent)
-        .where(
-            OutboxEvent.status == OutboxStatus.PUBLISHED.value,
-            or_(
-                OutboxEvent.published_at < cutoff,
-                (OutboxEvent.published_at.is_(None)) & (OutboxEvent.created_at < cutoff),
-            ),
+    cutoff = current_time - timedelta(days=retention_days)
+    deadline = time.monotonic() + max_duration_seconds if max_duration_seconds > 0 else None
+
+    total_removed = 0
+    while True:
+        if total_removed > 0 and deadline is not None and time.monotonic() >= deadline:
+            logger.warning(
+                "outbox_purge_time_budget_reached",
+                removed=total_removed,
+                max_duration_seconds=max_duration_seconds,
+            )
+            break
+
+        id_stmt = (
+            select(OutboxEvent.id)
+            .where(
+                OutboxEvent.status == OutboxStatus.PUBLISHED.value,
+                or_(
+                    OutboxEvent.published_at < cutoff,
+                    (OutboxEvent.published_at.is_(None)) & (OutboxEvent.created_at < cutoff),
+                ),
+            )
+            .limit(effective_batch)
         )
-        .execution_options(synchronize_session=False)
-    )
-    result = await db.execute(stmt)
-    await db.commit()
-    return int(getattr(result, "rowcount", 0) or 0)
+        batch_ids = list((await db.execute(id_stmt)).scalars().all())
+        if not batch_ids:
+            break
+
+        del_stmt = (
+            delete(OutboxEvent)
+            .where(OutboxEvent.id.in_(batch_ids))
+            .execution_options(synchronize_session=False)
+        )
+        result = await db.execute(del_stmt)
+        await db.commit()
+        removed = int(getattr(result, "rowcount", 0) or len(batch_ids))
+        total_removed += removed
+        if len(batch_ids) < effective_batch:
+            break
+    return total_removed
 
 
 __all__ = [

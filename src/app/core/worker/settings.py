@@ -169,6 +169,11 @@ class WorkerSettings:
     keep_result = settings.arq.ARQ_KEEP_RESULT
     max_tries = settings.arq.ARQ_MAX_TRIES
 
+    # Wave 2 P2-18 (R2-35 / R2-39 / R2-40): Responsive 30s health-check TTL
+    # (instead of ARQ's 3600s default) and explicit key isolation per worker role.
+    health_check_interval = 30
+    health_check_key = "arq:health-check"
+
     job_serializer = staticmethod(serialize_job)
     job_deserializer = staticmethod(deserialize_job)
 
@@ -207,6 +212,8 @@ class LowPriorityWorkerSettings:
     job_timeout = WorkerSettings.job_timeout
     keep_result = WorkerSettings.keep_result
     max_tries = WorkerSettings.max_tries
+    health_check_interval = WorkerSettings.health_check_interval
+    health_check_key = "arq:health-check:low_priority"
     job_serializer = staticmethod(serialize_job)
     job_deserializer = staticmethod(deserialize_job)
     cron_jobs: list[Any] = []

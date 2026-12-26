@@ -10,7 +10,7 @@ import random
 import time
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
@@ -268,36 +268,21 @@ class PasswordLifecycleService:
         SECURITY FIX: Explicitly checks if user account is deleted or inactive
         before allowing password reset. Prevents reactivation of deleted accounts.
         """
-        # SECURITY FIX: Use SELECT FOR UPDATE to prevent concurrent token reuse.
-        # Without this lock, two concurrent requests with the same token could both
-        # pass the is_valid check before either marks the token as used.
-        # I2 bridge: the stored digest changed from bare SHA-256 to peppered
-        # HMAC, so reset tokens issued before that change are invisible to a
-        # single-digest lookup. Lock-matching rows under BOTH digests, then
-        # re-hash a legacy hit so the row migrates forward on first use.
+        # SECURITY FIX + Wave 2 P2-1 (R1-68): Look up the presented token first
+        # WITHOUT taking an out-of-order row lock, validate account & password
+        # complexity, and then lock ALL unused tokens for this user in a single
+        # deterministic `ORDER BY id ASC FOR UPDATE` query. Locking the caller's
+        # own row first and sibling rows second caused PostgreSQL AB-BA deadlocks
+        # (40P01) when two concurrent resets held T1 and T2 respectively.
+        # I2 bridge: match both peppered HMAC and pre-I2 bare SHA-256 digests.
         from src.app.core.security.tokens import token_digest_candidates
 
         current_digest, legacy_digest = token_digest_candidates(token)
-        stmt = (
-            select(PasswordResetToken)
-            .where(PasswordResetToken.token.in_((current_digest, legacy_digest)))
-            .with_for_update()
+        stmt = select(PasswordResetToken).where(
+            PasswordResetToken.token.in_((current_digest, legacy_digest))
         )
         result = await db.execute(stmt)
         reset_token = result.scalar_one_or_none()
-
-        if reset_token is not None and reset_token.token == legacy_digest:
-            # Run-3 finding auth.token_digest_bridge.legacy_rehash_releases_single_use_lock:
-            # this used to commit HERE, inside the SELECT ... FOR UPDATE region and
-            # while the token was still unused. That released the row lock before
-            # the single-use marker was written (below, in a later transaction), so
-            # a second concurrent request re-acquired the lock, re-read used=False
-            # and succeeded - defeating the documented single-use guarantee.
-            #
-            # The re-hash is now flushed in the SAME transaction that marks the
-            # token used, so the lock is held until the invariant is recorded.
-            reset_token.token = current_digest
-            await db.flush()
 
         if not reset_token:
             raise UnauthorizedError("Invalid password reset token.")
@@ -339,19 +324,17 @@ class PasswordLifecycleService:
         except ValueError as e:
             raise ValidationError(str(e))
 
-        # Mark token as used AFTER successful validation, and revoke all open sibling
-        # reset tokens for this user within the same transaction (P1-3 14.3 + P1 R1-26).
-        # Lock sibling rows in deterministic PK order before updating so two
-        # concurrent resets with distinct valid tokens cannot deadlock in Postgres.
-        reset_token.used = True
-        sibling_ids = list(
+        # Wave 2 P2-1 (R1-68): Acquire ONE deterministic ordered row lock over
+        # ALL open reset tokens for this user (including the presented token) so
+        # concurrent resets cannot AB-BA deadlock and single-use is enforced
+        # atomically even under concurrency.
+        locked_tokens = list(
             (
                 await db.execute(
-                    select(PasswordResetToken.id)
+                    select(PasswordResetToken)
                     .where(
                         PasswordResetToken.user_id == reset_token.user_id,
                         PasswordResetToken.used.is_(False),
-                        PasswordResetToken.id != reset_token.id,
                     )
                     .order_by(PasswordResetToken.id.asc())
                     .with_for_update()
@@ -360,12 +343,17 @@ class PasswordLifecycleService:
             .scalars()
             .all()
         )
-        if sibling_ids:
-            await db.execute(
-                update(PasswordResetToken)
-                .where(PasswordResetToken.id.in_(sibling_ids))
-                .values(used=True)
-            )
+        locked_target = next((row for row in locked_tokens if row.id == reset_token.id), None)
+        if isinstance(db, AsyncSession) and locked_target is None:
+            raise UnauthorizedError("This password reset token has already been used.")
+
+        target_row = locked_target if locked_target is not None else reset_token
+        if target_row.token == legacy_digest:
+            target_row.token = current_digest
+        target_row.used = True
+        reset_token.used = True
+        for open_row in locked_tokens:
+            open_row.used = True
         await db.flush()  # Ensure tokens are marked as used before proceeding
 
         # Update password

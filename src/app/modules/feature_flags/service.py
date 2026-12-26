@@ -117,6 +117,17 @@ async def _with_flag_lock[T](key: str, coro: Awaitable[T]) -> T:
         return await coro
 
 
+async def _with_flag_locks[T](keys: Sequence[str], coro: Awaitable[T]) -> T:
+    """Acquire multiple per-key singleflight locks in deterministic sorted order (Wave 2 P2-16)."""
+    ordered = sorted(set(keys))
+    if not ordered:
+        return await coro
+    head, *rest = ordered
+    if not rest:
+        return await _with_flag_lock(head, coro)
+    return await _with_flag_lock(head, _with_flag_locks(rest, coro))
+
+
 def reset_feature_flag_locks() -> None:
     """Drop the per-key singleflight locks (test isolation).
 
@@ -225,6 +236,11 @@ class FeatureFlagService(BaseService[FeatureFlag]):
                     "is_system": get_user_attr(flag, "is_system", False),
                 }
                 await cache_client.set(f"feature_flag:{key}", json_dumps(flag_data, as_str=True), ttl=CACHE_TTL)
+                # Wave 2 P2-16 (R1-20): Re-check invalidation epoch after yielding
+                # to cache_client.set() so a concurrent update/delete cannot be
+                # shadowed by a stale backfill.
+                if _flag_invalidation_epoch != epoch_before:
+                    await cache_client.delete(f"feature_flag:{key}")
             except (RedisError, OSError, TimeoutError, ValueError, TypeError) as e:
                 logger.warning("Feature flag cache backfill failed", key=key, error=str(e))
         return flag
@@ -247,15 +263,20 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             await self.db.rollback()
             orig = getattr(exc, "orig", exc)
             pgcode = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
-            err_text = f"{orig} {exc}".lower()
-            is_key_dup = pgcode == "23505" or (
-                (
-                    "unique" in err_text
-                    or "duplicate" in err_text
-                    or "uq_" in err_text
-                    or "ix_feature_flags_key" in err_text
+            # Wave 2 P2-16 (R1-61): Match against DB driver error (`orig`) ONLY —
+            # `str(exc)` embeds SQL & bound parameters, so a user key like
+            # "unique_flag" on a NOT NULL error could misclassify as 409.
+            err_text = str(orig).lower()
+            key_markers = ("idx_feature_flag_key", "feature_flags_key_key", "uq_feature_flags_key")
+            is_key_dup = (
+                pgcode == "23505"
+                and (
+                    any(m in err_text for m in key_markers)
+                    or "uuid" not in err_text
                 )
-                and ("feature_flags" in err_text or "key" in err_text)
+            ) or (
+                ("unique" in err_text or "duplicate" in err_text)
+                and (any(m in err_text for m in key_markers) or ("feature_flags" in err_text and "key" in err_text))
             )
             if is_key_dup:
                 raise DuplicateError("key", data.key) from exc
@@ -356,7 +377,12 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         if ff_id and t_id:
             flag = await self.db.get(FeatureFlag, ff_id)
             if flag and flag.key:
-                await _with_flag_lock(build_tenant_key("features", t_id), self._invalidate_cache(t_id, flag.key))
+                lock_keys = [
+                    build_tenant_key("features", t_id),
+                    build_tenant_key(f"feature:{flag.key}", t_id),
+                    build_tenant_key(f"feature_value:{flag.key}", t_id),
+                ]
+                await _with_flag_locks(lock_keys, self._invalidate_cache(t_id, flag.key))
 
         return override
 
@@ -386,7 +412,12 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         if ff_id and t_id:
             flag = await self.db.get(FeatureFlag, ff_id)
             if flag and flag.key:
-                await _with_flag_lock(build_tenant_key("features", t_id), self._invalidate_cache(t_id, flag.key))
+                lock_keys = [
+                    build_tenant_key("features", t_id),
+                    build_tenant_key(f"feature:{flag.key}", t_id),
+                    build_tenant_key(f"feature_value:{flag.key}", t_id),
+                ]
+                await _with_flag_locks(lock_keys, self._invalidate_cache(t_id, flag.key))
 
         return override
 
@@ -404,7 +435,12 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         if ff_id and t_id:
             flag = await self.db.get(FeatureFlag, ff_id)
             if flag and flag.key:
-                await _with_flag_lock(build_tenant_key("features", t_id), self._invalidate_cache(t_id, flag.key))
+                lock_keys = [
+                    build_tenant_key("features", t_id),
+                    build_tenant_key(f"feature:{flag.key}", t_id),
+                    build_tenant_key(f"feature_value:{flag.key}", t_id),
+                ]
+                await _with_flag_locks(lock_keys, self._invalidate_cache(t_id, flag.key))
 
     # =========================================================================
     # Tenant Feature Flags (Relational Override Store — P3.2.3)
@@ -579,6 +615,8 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             if cacheable and _flag_invalidation_epoch == epoch_before:
                 try:
                     await cache_client.set(cache_key, json_dumps(value, as_str=True), ttl=CACHE_TTL)
+                    if _flag_invalidation_epoch != epoch_before:
+                        await cache_client.delete(cache_key)
                 except Exception as e:
                     logger.warning("Feature flag value cache write failed", cache_key=cache_key, error=str(e))
             return value
@@ -635,6 +673,8 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             if cacheable and _flag_invalidation_epoch == epoch_before:
                 try:
                     await cache_client.set(cache_key, str(enabled).lower(), ttl=CACHE_TTL)
+                    if _flag_invalidation_epoch != epoch_before:
+                        await cache_client.delete(cache_key)
                 except Exception as e:
                     logger.warning("Feature flag enabled-state cache write failed", cache_key=cache_key, error=str(e))
             return enabled

@@ -86,6 +86,9 @@ async def _check_db_fallback(
     absent (e.g. tenant-less superuser tokens).
     """
     fallback_cache = _jwt_svc_attr("_db_fallback_cache", _db_fallback_cache)
+    tenantless_clean_cache = _jwt_svc_attr(
+        "_db_fallback_tenantless_clean_cache", _db_fallback_tenantless_clean_cache
+    )
     in_flight = _jwt_svc_attr("_in_flight_db_checks", _in_flight_db_checks)
     lock = _jwt_svc_attr("_db_fallback_lock", _db_fallback_lock)
     crud = _jwt_svc_attr("crud_token_blacklist", crud_token_blacklist)
@@ -97,7 +100,7 @@ async def _check_db_fallback(
             return bool(fallback_cache[cache_key])
 
         resolved_tenant_id = _resolve_blacklist_tenant_id(token, tenant_id)
-        if resolved_tenant_id is None and cache_key in _db_fallback_tenantless_clean_cache:
+        if resolved_tenant_id is None and cache_key in tenantless_clean_cache:
             return False
 
         async with lock:
@@ -148,9 +151,9 @@ async def _check_db_fallback(
             is_blacklisted = bool(await asyncio.shield(task))
             if is_blacklisted:
                 fallback_cache[cache_key] = True
-                _db_fallback_tenantless_clean_cache.pop(cache_key, None)
+                tenantless_clean_cache.pop(cache_key, None)
             elif resolved_tenant_id is None:
-                _db_fallback_tenantless_clean_cache[cache_key] = True
+                tenantless_clean_cache[cache_key] = True
             return is_blacklisted
         finally:
             async with lock:
@@ -365,6 +368,7 @@ __all__ = [
     "_check_db_fallback",
     "_db_fallback_cache",
     "_db_fallback_lock",
+    "_db_fallback_tenantless_clean_cache",
     "_in_flight_db_checks",
     "_in_flight_token_version",
     "_load_token_version",

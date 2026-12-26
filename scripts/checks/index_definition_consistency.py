@@ -91,8 +91,16 @@ def _column_expr(node: ast.expr) -> str:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     if isinstance(node, ast.Call) and node.args:
+        callee = node.func
+        callee_name = (
+            callee.id
+            if isinstance(callee, ast.Name)
+            else callee.attr
+            if isinstance(callee, ast.Attribute)
+            else ""
+        )
         first = node.args[0]
-        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+        if callee_name == "text" and isinstance(first, ast.Constant) and isinstance(first.value, str):
             return first.value
     return ast.unparse(node)
 

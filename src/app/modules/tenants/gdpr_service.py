@@ -9,6 +9,7 @@ ledgers.
 from __future__ import annotations
 
 import secrets
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -573,6 +574,11 @@ class GDPRService:
         api_key_hashes: list[str] | None = None,
     ) -> None:
         try:
+            from src.app.core.security.multi_org_auth_cache import (
+                publish_multi_org_member_auth_invalidation,
+            )
+
+            await publish_multi_org_member_auth_invalidation(user_id=user_id)
             await invalidate_user_sessions(
                 self.db,
                 {
@@ -620,6 +626,71 @@ class GDPRService:
             guarantee=AuditGuarantee.BEST_EFFORT,
         )
 
+    async def _scrub_audit_logs_for_users(
+        self,
+        *,
+        user_identities: Sequence[tuple[int, str, str]],
+        actor_ref: str | None = None,
+    ) -> int:
+        """Keyset-paginated cross-tenant audit_logs PII scrub for one or more users (Wave 2 P2-22 / R1-72)."""
+        if not user_identities:
+            return 0
+        user_ids = {uid for uid, _email, _username in user_identities}
+        user_id_strs = [str(uid) for uid in user_ids]
+        known_pii = frozenset(
+            val.lower()
+            for _uid, email, username in user_identities
+            for val in (email, username)
+            if val
+        )
+        audit_predicates: list[Any] = [
+            AuditLog.user_id.in_(user_ids),
+            and_(AuditLog.entity_type == "user", AuditLog.entity_id.in_(user_id_strs)),
+        ]
+        for token in sorted(known_pii):
+            escaped = token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            audit_predicates.append(cast(AuditLog.details, String).ilike(f"%{escaped}%", escape="\\"))
+
+        audit_logs_anonymized = 0
+        audit_batch_size = 500
+        last_audit_id: Any = None
+        async with bypass_rls(
+            self.db,
+            reason="GDPR Art. 17 cross-tenant audit log PII erasure",
+            user_id=actor_ref,
+        ):
+            while True:
+                batch_stmt = select(AuditLog).where(or_(*audit_predicates))
+                if last_audit_id is not None:
+                    batch_stmt = batch_stmt.where(AuditLog.id > last_audit_id)
+                batch_stmt = batch_stmt.order_by(AuditLog.id.asc()).limit(audit_batch_size)
+                audit_rows = list((await self.db.execute(batch_stmt)).scalars().all())
+                if not audit_rows:
+                    break
+                for audit_row in audit_rows:
+                    is_author = audit_row.user_id in user_ids
+                    row_changed = False
+                    if is_author:
+                        audit_row.ip_address = None
+                        audit_row.user_agent = None
+                        row_changed = True
+                    if audit_row.details is not None:
+                        redacted_details, changed = _redact_audit_details(
+                            audit_row.details,
+                            known_pii=known_pii,
+                            redact_all_pii_keys=is_author,
+                        )
+                        if changed:
+                            audit_row.details = redacted_details
+                            row_changed = True
+                    if row_changed:
+                        audit_logs_anonymized += 1
+                await self.db.flush()
+                last_audit_id = audit_rows[-1].id
+                if len(audit_rows) < audit_batch_size:
+                    break
+        return audit_logs_anonymized
+
     async def anonymize_user(
         self,
         *,
@@ -629,6 +700,7 @@ class GDPRService:
         reason: str = "gdpr_erasure",
         commit: bool = True,
         _deferred_side_effects: list[dict[str, Any]] | None = None,
+        _skip_audit_scrub: bool = False,
     ) -> dict[str, Any]:
         """Irreversibly scrub a user's PII & credentials while retaining financial/audit ledgers."""
         # P1-5 (12.3): Route tenant-scoped queries in anonymize_user through
@@ -790,60 +862,18 @@ class GDPRService:
         )
         notifications_scrubbed = int(getattr(notif_res, "rowcount", 0) or 0)
 
-        # 4. Scrub IP, user-agent, AND PII inside JSONB details from audit_logs (P0-C2 12.2 + P1 R0-17 + P2 R0-24).
-        # Wave 1 P1-6 (R1-77 / R1-69): Run across ALL tenants under audited bypass_rls
-        # and include both old_email and old_username predicates so cross-tenant
-        # workspace audit rows authored by or referencing the erased user are scrubbed.
-        # Process in keyset-paginated batches of 500 so high-volume accounts cannot OOM.
-        known_pii = frozenset(v.lower() for v in (old_email, old_username) if v)
-        audit_predicates: list[Any] = [
-            AuditLog.user_id == user_id,
-            and_(AuditLog.entity_type == "user", AuditLog.entity_id == str(user_id)),
-        ]
-        if old_email:
-            escaped_email = old_email.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            audit_predicates.append(cast(AuditLog.details, String).ilike(f"%{escaped_email}%", escape="\\"))
-        if old_username:
-            escaped_username = old_username.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            audit_predicates.append(cast(AuditLog.details, String).ilike(f"%{escaped_username}%", escape="\\"))
-        audit_logs_anonymized = 0
-        audit_batch_size = 500
-        last_audit_id: Any = None
-        async with bypass_rls(
-            self.db,
-            reason="GDPR Art. 17 cross-tenant audit log PII erasure",
-            user_id=actor_ref,
-        ):
-            while True:
-                batch_stmt = select(AuditLog).where(or_(*audit_predicates))
-                if last_audit_id is not None:
-                    batch_stmt = batch_stmt.where(AuditLog.id > last_audit_id)
-                batch_stmt = batch_stmt.order_by(AuditLog.id.asc()).limit(audit_batch_size)
-                audit_rows = list((await self.db.execute(batch_stmt)).scalars().all())
-                if not audit_rows:
-                    break
-                for audit_row in audit_rows:
-                    is_author = audit_row.user_id == user_id
-                    row_changed = False
-                    if is_author:
-                        audit_row.ip_address = None
-                        audit_row.user_agent = None
-                        row_changed = True
-                    if audit_row.details is not None:
-                        redacted_details, changed = _redact_audit_details(
-                            audit_row.details,
-                            known_pii=known_pii,
-                            redact_all_pii_keys=is_author,
-                        )
-                        if changed:
-                            audit_row.details = redacted_details
-                            row_changed = True
-                    if row_changed:
-                        audit_logs_anonymized += 1
-                await self.db.flush()
-                last_audit_id = audit_rows[-1].id
-                if len(audit_rows) < audit_batch_size:
-                    break
+        # 4. Scrub IP, user-agent, AND PII inside JSONB details from audit_logs
+        # (P0-C2 12.2 + P1 R0-17 + Wave 1 P1-6 + Wave 2 P2-22).
+        # offboard_tenant passes _skip_audit_scrub=True to execute a single
+        # consolidated scan across all offboarded users instead of N full scans.
+        audit_logs_anonymized = (
+            0
+            if _skip_audit_scrub
+            else await self._scrub_audit_logs_for_users(
+                user_identities=[(user_id, old_email, old_username)],
+                actor_ref=actor_ref,
+            )
+        )
 
         # 5. Count retained financial ledgers (BillingRecord & UserSubscription stay untouched).
         billing_retained = int(
@@ -1111,13 +1141,16 @@ class GDPRService:
             )
             invitations_removed = int(getattr(inv_res, "rowcount", 0) or 0)
 
-            # 3. Anonymize every user belonging to the tenant (without per-user commit).
+            # 3. Anonymize every user belonging to the tenant (without per-user commit),
+            # deferring audit_logs ILIKE scrubbing into ONE consolidated pass (Wave 2 P2-22 / R1-72).
             users = list(
                 (await self.db.execute(select(User).where(User.tenant_id == tenant_id))).scalars().all()
             )
             users_anonymized = 0
+            offboarded_user_identities: list[tuple[int, str, str]] = []
             for u in users:
                 if not u.is_deleted or not u.email.endswith("@anonymized.invalid"):
+                    offboarded_user_identities.append((u.id, u.email, u.username))
                     await self.anonymize_user(
                         user_id=u.id,
                         tenant_id=tenant_id,
@@ -1125,8 +1158,15 @@ class GDPRService:
                         reason=reason,
                         commit=False,
                         _deferred_side_effects=deferred_side_effects,
+                        _skip_audit_scrub=True,
                     )
                     users_anonymized += 1
+
+            if offboarded_user_identities:
+                await self._scrub_audit_logs_for_users(
+                    user_identities=offboarded_user_identities,
+                    actor_ref=actor_ref,
+                )
 
             # 3b. P0-C2 (12.1): Delete any remaining tenant File rows (e.g. external/deleted
             # uploaders), reset tenant storage counters, and collect paths for post-commit purge.

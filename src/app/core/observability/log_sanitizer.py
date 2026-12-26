@@ -215,6 +215,29 @@ class LogSanitizer:
         return sanitized
 
     @classmethod
+    def _redact_scalar(cls, value: Any, _depth: int = 0, _max_depth: int = 10) -> Any:
+        """Redact a scalar leaf under a sensitive key (P1 R1-58 + Wave 2 P2-5 / R1-52).
+
+        Preserves specific pattern masks (e.g. ``[JWT_TOKEN]``) only when a
+        pattern actually matched. For ``bytes``, decode strictly as UTF-8 first
+        so invalid UTF-8 binary secrets cannot bypass redaction via
+        ``errors="replace"`` changing the bytes.
+        """
+        if isinstance(value, str):
+            cleaned = cls.sanitize_message(value)
+            return cleaned if cleaned != value else "[REDACTED]"
+        if isinstance(value, bytes):
+            try:
+                decoded = value.decode("utf-8")
+            except UnicodeDecodeError:
+                return "[REDACTED]"
+            sanitized = cls.sanitize_message(decoded)
+            if sanitized != decoded:
+                return sanitized.encode("utf-8")
+            return "[REDACTED]"
+        return "[REDACTED]"
+
+    @classmethod
     def _redact_sensitive_value(cls, value: Any, _depth: int, _max_depth: int) -> Any:
         """Recursively redact scalar leaves under a sensitive dict key (P1-1 19.2).
 
@@ -238,14 +261,7 @@ class LogSanitizer:
             return tuple(cls._redact_sensitive_value(item, _depth + 1, _max_depth) for item in value)
         if isinstance(value, set | frozenset):
             return type(value)(cls._redact_sensitive_value(item, _depth + 1, _max_depth) for item in value)
-        # P1 (R1-58): Only preserve specific pattern masks for str/bytes leaves.
-        # Non-primitive objects (dataclasses, Pydantic models, custom classes)
-        # stringify to a different type so `cleaned != value` is always True and
-        # would leak raw fields/reprs instead of redacting to `[REDACTED]`.
-        cleaned = cls.sanitize_value(value, _depth, _max_depth)
-        if isinstance(value, str | bytes) and cleaned != value:
-            return cleaned
-        return "[REDACTED]"
+        return cls._redact_scalar(value, _depth, _max_depth)
 
     @classmethod
     def sanitize_dict(cls, data: dict[str, Any], _depth: int = 0, _max_depth: int = 10) -> dict[str, Any]:
@@ -268,17 +284,13 @@ class LogSanitizer:
             # P1 FIX + P1-1 (19.2): key-based masking — value-only patterns
             # miss {"password": "hunter2"}, {"tokens": ["raw"]}, and
             # {"credentials": {"k": "raw"}} since no `key=value` string exists.
-            # Scalar leaves run sanitize_value first so shaped secrets keep
-            # specific masks ([JWT_TOKEN]); unchanged leaves fall back to [REDACTED].
+            # Scalar leaves run _redact_scalar so shaped secrets keep specific
+            # masks ([JWT_TOKEN]); unchanged or binary leaves become [REDACTED].
             if isinstance(key, str) and cls._SENSITIVE_KEY_RE.search(key):
                 if isinstance(value, dict | list | tuple | set | frozenset):
                     sanitized[key] = cls._redact_sensitive_value(value, _depth + 1, _max_depth)
                 else:
-                    cleaned = cls.sanitize_value(value, _depth, _max_depth)
-                    if isinstance(value, str | bytes) and cleaned != value:
-                        sanitized[key] = cleaned
-                    else:
-                        sanitized[key] = "[REDACTED]"
+                    sanitized[key] = cls._redact_scalar(value, _depth, _max_depth)
                 continue
             sanitized[key] = cls.sanitize_value(value, _depth, _max_depth)
 

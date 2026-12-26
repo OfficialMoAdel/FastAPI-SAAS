@@ -269,6 +269,11 @@ class CircuitBreakerRegistry:
         -------
             True if reset successful, False if circuit breaker not found
         """
+        # Wave 2 P2-12 (R1-51): Reject reserved wire tokens so a path parameter
+        # matching the reset-all sentinel can never fan out reset_all_local().
+        if not name or name in ("*", _RESET_ALL_TOKEN):
+            return False
+
         spec = self._breakers.get(name)
         if not spec:
             # P2 (R1-47): Even when a dynamically-registered breaker is absent on
@@ -366,12 +371,12 @@ class CircuitBreakerRegistry:
 # Global singleton registry instance
 _registry: CircuitBreakerRegistry | None = None
 
-# P2-4 (23.4) + P0-C (R1-78/R1-41): Cross-worker Pub/Sub channel for
-# administrative circuit-breaker resets. Uses a dedicated reset-all token
-# instead of ``"*"`` (which InvalidationChannel emits on reconnect flushes)
-# and disables reconnect flushing so Redis blips never close OPEN breakers.
+# P2-4 (23.4) + P0-C (R1-78/R1-41) + Wave 2 P2-12 (R1-51): Cross-worker Pub/Sub
+# channel for administrative circuit-breaker resets. Uses a dedicated sentinel
+# outside normal breaker names (never "*" or bare "ALL") and disables reconnect
+# flushing so Redis blips or path params never close OPEN breakers fleet-wide.
 _CIRCUIT_BREAKER_RESET_CHANNEL = "circuit_breaker:reset"
-_RESET_ALL_TOKEN = "ALL"
+_RESET_ALL_TOKEN = "__circuit_breaker_reset_all__"
 
 
 def _on_circuit_breaker_reset_message(payload: str) -> None:

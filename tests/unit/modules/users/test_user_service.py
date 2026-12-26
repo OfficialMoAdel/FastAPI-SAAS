@@ -771,6 +771,7 @@ class TestGetActiveUser:
                 email=None,
                 require_active=True,
                 tenant_id=None,
+                exclude_revoked_membership=True,
             )
 
     @pytest.mark.asyncio
@@ -795,6 +796,7 @@ class TestGetActiveUser:
                 email=None,
                 require_active=True,
                 tenant_id=tenant_id,
+                exclude_revoked_membership=True,
             )
 
             mock_seam.reset_mock()
@@ -810,6 +812,7 @@ class TestGetActiveUser:
                 email="a@example.com",
                 require_active=True,
                 tenant_id=None,
+                exclude_revoked_membership=True,
             )
 
     @pytest.mark.asyncio

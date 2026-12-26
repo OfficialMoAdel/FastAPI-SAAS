@@ -65,6 +65,9 @@ class InMemoryCacheAdapter:
     async def exists(self, key: str) -> bool:
         return key in self._store
 
+    async def expire(self, key: str, ttl: int) -> bool:
+        return key in self._store and ttl > 0
+
     @staticmethod
     def tenant_key(key: str, tenant_id=None) -> str:
         from src.app.core.utils.cache.keys import build_tenant_key
@@ -148,6 +151,7 @@ class TestContractBothAdapters:
             "delete_strict",
             "release_lock_if_owned",
             "exists",
+            "expire",
             "tenant_key",
             "get_json",
             "get_json_many",
@@ -162,6 +166,7 @@ class TestContractBothAdapters:
         assert hasattr(CacheClient, "set_nx_many"), "set_nx_many must be part of the Protocol"
         assert hasattr(CacheClient, "set_strict"), "set_strict must be part of the Protocol"
         assert hasattr(CacheClient, "delete_strict"), "delete_strict must be part of the Protocol"
+        assert hasattr(CacheClient, "expire"), "expire must be part of the Protocol"
 
 
 class TestRedisAdapterDelegation:

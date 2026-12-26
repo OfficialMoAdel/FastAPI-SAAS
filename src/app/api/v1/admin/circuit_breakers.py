@@ -105,24 +105,31 @@ async def reset_circuit_breaker(
     registry = get_registry()
     success = await registry.reset(name)
 
+    # P2-4 (23.4) + Wave 2 P2-12 (R1-47): Even when absent locally, registry.reset()
+    # broadcasts the reset to sibling workers that may hold a dynamic breaker.
+    # Audit the fleet-wide broadcast BEFORE raising 404 so no destructive reset
+    # goes unaudited.
+    from src.app.core.resilience.registry import _RESET_ALL_TOKEN
+
+    is_reserved_token = not name or name in ("*", _RESET_ALL_TOKEN)
+    if success or not is_reserved_token:
+        await audit(
+            action="admin.circuit_breaker_reset",
+            entity_type="circuit_breaker",
+            entity_id=name,
+            tenant_id=SYSTEM_TENANT_ID,
+            user_id=extract_actor_user_id(current_user),
+            ip_address=get_client_ip(request),
+            details={"name": name, "broadcast": True, "local_found": success},
+            guarantee=AuditGuarantee.BEST_EFFORT,
+            use_tenant_context=False,
+        )
+
     if not success:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Circuit breaker '{name}' not found",
         )
-
-    # P2-4 (23.4): Audit destructive admin circuit-breaker reset.
-    await audit(
-        action="admin.circuit_breaker_reset",
-        entity_type="circuit_breaker",
-        entity_id=name,
-        tenant_id=SYSTEM_TENANT_ID,
-        user_id=extract_actor_user_id(current_user),
-        ip_address=get_client_ip(request),
-        details={"name": name, "broadcast": True},
-        guarantee=AuditGuarantee.BEST_EFFORT,
-        use_tenant_context=False,
-    )
 
     return CircuitBreakerResetResponse(status="reset", name=name)
 

@@ -13,6 +13,8 @@ Handles:
 
 import asyncio
 from contextlib import aclosing
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -109,6 +111,29 @@ async def _delete_object_quietly(storage: ProfileImageStore, path: str, *, user_
             error=result.error,
             path=path,
         )
+
+
+_DEFAULT_PREFS_UPDATED_AT = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _default_preferences_response() -> dict[str, Any]:
+    """Build the default response via ``_build_preferences_response`` (Wave 2 P2-17 / R2-50 / R2-27).
+
+    Uses one single owner for alias/column projection and a deterministic UTC
+    epoch sentinel instead of fabricating a changing ``datetime.now(UTC)`` on
+    every read-only GET when no DB row exists yet.
+    """
+    default_record = SimpleNamespace(
+        preferences=None,
+        email_notifications_enabled=True,
+        push_notifications_enabled=True,
+        disabled_notification_types=[],
+        quiet_hours_enabled=False,
+        quiet_hours_start=None,
+        quiet_hours_end=None,
+        updated_at=_DEFAULT_PREFS_UPDATED_AT,
+    )
+    return _build_preferences_response(default_record)
 
 
 def _build_preferences_response(prefs: Any) -> dict[str, Any]:
@@ -237,21 +262,7 @@ class PreferencesService:
         """Get user preferences without performing a DB write on read-only GET (P2-C 42.4 / P0-3)."""
         prefs = await crud_user_preferences.get_by_user(db=db, user_id=user_id)
         if prefs is None:
-            from datetime import UTC, datetime
-
-            result: dict[str, Any] = DEFAULT_PREFERENCES.copy()
-            result.update(
-                {
-                    "email_notifications_enabled": True,
-                    "push_notifications_enabled": True,
-                    "disabled_notification_types": [],
-                    "quiet_hours_enabled": False,
-                    "quiet_hours_start": None,
-                    "quiet_hours_end": None,
-                    "updated_at": datetime.now(UTC),
-                }
-            )
-            return result
+            return _default_preferences_response()
         return _build_preferences_response(prefs)
 
     async def update_preferences(

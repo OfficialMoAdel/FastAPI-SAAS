@@ -24,6 +24,7 @@ from src.app.modules.user_preferences.schemas import (
     UserPreferencesUpdate,
     UserPreferencesUpdateInternal,
 )
+from src.app.shared.exceptions import ValidationError
 
 # R2-13: the ONLY preference columns whose contract allows an explicit null.
 # ``UserPreferencesUpdate`` advertises these as ``str | None``, so a client
@@ -131,27 +132,24 @@ class CRUDUserPreferences(
         Returns:
             Updated UserPreferences
         """
-        # Get or create preferences
-        prefs = await self.get_or_create(db=db, user_id=user_id)
-
-        # P1-6 (18.3) + P2 (R1-36): Validate the merged (quiet_hours_start,
-        # quiet_hours_end) pair here against the already-loaded row so partial
-        # PATCHes do not incur a second SELECT in PreferencesService.
+        # P1-6 (18.3) + P2 (R1-36) + Wave 2 P2-17 (R1-62): Validate the merged
+        # (quiet_hours_start, quiet_hours_end) pair BEFORE calling get_or_create()
+        # so a rejected 400 PATCH never inserts/commits a defaults row.
         if "quiet_hours_start" in updates or "quiet_hours_end" in updates:
-            from src.app.shared.exceptions import ValidationError
-
-            effective_start = (
-                updates["quiet_hours_start"]
-                if "quiet_hours_start" in updates
-                else getattr(prefs, "quiet_hours_start", None)
-            )
-            effective_end = (
-                updates["quiet_hours_end"]
-                if "quiet_hours_end" in updates
-                else getattr(prefs, "quiet_hours_end", None)
-            )
+            effective_start = updates.get("quiet_hours_start")
+            effective_end = updates.get("quiet_hours_end")
+            if "quiet_hours_start" not in updates or "quiet_hours_end" not in updates:
+                existing = await self.get_by_user(db=db, user_id=user_id)
+                if existing is not None:
+                    if "quiet_hours_start" not in updates:
+                        effective_start = getattr(existing, "quiet_hours_start", None)
+                    if "quiet_hours_end" not in updates:
+                        effective_end = getattr(existing, "quiet_hours_end", None)
             if effective_start is not None and effective_end is not None and effective_start == effective_end:
                 raise ValidationError("quiet_hours_start and quiet_hours_end cannot be identical")
+
+        # Get or create preferences
+        prefs = await self.get_or_create(db=db, user_id=user_id)
 
         # Merge updates into existing preferences
         current_prefs = prefs.preferences.copy() if prefs.preferences else {}

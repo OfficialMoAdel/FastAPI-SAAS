@@ -98,20 +98,28 @@ async def get_queue_pool() -> ConnectionPool:
 
 
 async def close_queue_pool() -> None:
-    """Close the dedicated ARQ queue connection pool."""
+    """Close the dedicated ARQ queue connection pool (Wave 2 P2-20: always clears slot)."""
     global _queue_pool
-    if _queue_pool is not None:
-        await _queue_pool.disconnect()
-        _queue_pool = None
+    pool = _queue_pool
+    if pool is not None:
+        try:
+            await pool.disconnect()
+        finally:
+            _queue_pool = None
 
 
 async def close_redis_pool() -> None:
     """Close both the cache and queue connection pools (lifespan teardown path)."""
     global _shared_pool
-    if _shared_pool is not None:
-        await _shared_pool.disconnect()
-        _shared_pool = None
-    await close_queue_pool()
+    pool = _shared_pool
+    try:
+        if pool is not None:
+            try:
+                await pool.disconnect()
+            finally:
+                _shared_pool = None
+    finally:
+        await close_queue_pool()
 
 
 def get_redis() -> Redis | None:

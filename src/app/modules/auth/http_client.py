@@ -50,14 +50,32 @@ async def close_sso_http_client() -> None:
         logger.debug("Closed shared SSO HTTP client")
 
 
+class SSOProviderResponseError(ValueError):
+    """Raised when an upstream SSO/OIDC provider returns a malformed payload (P1-13 + Wave 2 P2-7).
+
+    Subclasses ``ValueError`` for backward compatibility with provider unit tests
+    while allowing the SSO callback layer to map upstream faults to HTTP 502.
+    """
+
+
 def _validate_oauth_json_payload(payload: Any, *, url: str) -> dict[str, Any]:
-    """Ensure SSO HTTP response is a JSON object and does not carry an OAuth 200 error (P2-C 42.4)."""
+    """Ensure SSO HTTP response is a JSON object and does not carry an OAuth 200 error (P2-C 42.4 + Wave 2 P2-7)."""
     if not isinstance(payload, dict):
-        raise ValueError(f"Expected JSON object from SSO provider ({url}), got {type(payload).__name__}")
+        raise SSOProviderResponseError(
+            f"Expected JSON object from SSO provider ({url}), got {type(payload).__name__}"
+        )
     if payload.get("error"):
         desc = payload.get("error_description") or payload["error"]
-        raise ValueError(f"OAuth provider error from {url}: {desc}")
+        raise SSOProviderResponseError(f"OAuth provider error from {url}: {desc}")
     return cast(dict[str, Any], payload)
+
+
+def _decode_oauth_json(response: httpx.Response, *, url: str) -> dict[str, Any]:
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise SSOProviderResponseError(f"SSO provider ({url}) returned invalid JSON") from exc
+    return _validate_oauth_json_payload(payload, url=url)
 
 
 async def sso_http_post(url: str, data: dict[str, Any], headers: dict[str, str] | None = None) -> dict[str, Any]:
@@ -65,7 +83,7 @@ async def sso_http_post(url: str, data: dict[str, Any], headers: dict[str, str] 
     client = await get_sso_http_client()
     response = await client.post(url, data=data, headers=headers)
     response.raise_for_status()
-    return _validate_oauth_json_payload(response.json(), url=url)
+    return _decode_oauth_json(response, url=url)
 
 
 async def sso_http_get(url: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
@@ -73,4 +91,4 @@ async def sso_http_get(url: str, headers: dict[str, str] | None = None) -> dict[
     client = await get_sso_http_client()
     response = await client.get(url, headers=headers)
     response.raise_for_status()
-    return _validate_oauth_json_payload(response.json(), url=url)
+    return _decode_oauth_json(response, url=url)

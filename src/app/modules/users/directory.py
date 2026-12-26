@@ -99,6 +99,11 @@ class UserDirectory:
             exclude_revoked_membership=True,
         )
         if not user_with_tier:
+            # Wave 2 P2-6 (R1-73): Evict any lingering cache entry for this
+            # identifier when DB confirms the user is absent or membership-revoked.
+            from src.app.core.cache.client import cache_client
+
+            await cache_client.delete(cache_key)
             return None
 
         await UserCacheInvalidator.cache_user_auth_info(
@@ -128,8 +133,14 @@ class UserDirectory:
         username: str | None = None,
         email: str | None = None,
         tenant_id: Any = None,
+        exclude_revoked_membership: bool = True,
     ) -> UserAuthInfo | None:
-        """Non-deleted, active, tenant-scoped user (moved from ``UserService.get_active_user``)."""
+        """Non-deleted, active, tenant-scoped user (moved from ``UserService.get_active_user``).
+
+        Wave 2 P2-6 (R1-70): Defaults ``exclude_revoked_membership=True`` so
+        passkey, MFA completion, and other login doors enforce the same
+        home-tenant revocation gate as ``auth_info_dict``.
+        """
         user = await crud_users.get_user_with_tier_eager(
             db=self.db,
             id=id,
@@ -137,6 +148,7 @@ class UserDirectory:
             email=email,
             require_active=True,
             tenant_id=tenant_id,
+            exclude_revoked_membership=exclude_revoked_membership,
         )
         return UserAuthInfo.model_validate(user) if user else None
 
@@ -147,6 +159,7 @@ class UserDirectory:
         username: str | None = None,
         email: str | None = None,
         tenant_id: Any = None,
+        exclude_revoked_membership: bool = False,
     ) -> UserAuthInfo | None:
         """Non-deleted, tenant-scoped user without the active gate (moved from
         ``UserService.get_tenant_user``) — role bookkeeping for onboarding /
@@ -164,6 +177,7 @@ class UserDirectory:
             email=email,
             require_active=False,
             tenant_id=tenant_id,
+            exclude_revoked_membership=exclude_revoked_membership,
         )
         if user is None and tenant_id is not None:
             # P0-B (26.1): Recognize Multi-Org workspace members whose home User.tenant_id

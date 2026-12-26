@@ -325,7 +325,7 @@ class MagicLinkService:
                 raise InvalidMagicLinkError("Invalid token data") from exc
             from src.app.modules.users import UserDirectory
 
-            bound = await UserDirectory(self.db).member(id=user_id)
+            bound = await UserDirectory(self.db).member(id=user_id, exclude_revoked_membership=True)
             user = bound.model_dump(mode="json") if bound else None
             if user is None:
                 raise InvalidMagicLinkError("User not found")
@@ -425,7 +425,7 @@ class MagicLinkService:
         """
         from src.app.modules.users import UserDirectory
 
-        member = await UserDirectory(self.db).member(email=email)
+        member = await UserDirectory(self.db).member(email=email, exclude_revoked_membership=True)
         return member.model_dump(mode="json") if member else None
 
     async def _queue_magic_link_email(

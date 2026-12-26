@@ -145,6 +145,19 @@ def _reject_if_reserved(context: TenantContext | None) -> TenantContext | None:
     return context
 
 
+async def _purge_reserved_tenant_caches(slug: str, cache_key: str, client: Any) -> None:
+    """Drop local and L2 cache entries when a DB row resolves to a reserved tenant (Wave 2 P2-2)."""
+    _L1_TENANT_CACHE.pop(slug, None)
+    _L1_TENANT_PARSED.pop(slug, None)
+    if client and hasattr(client, "delete"):
+        from redis.exceptions import RedisError
+
+        try:
+            await client.delete(cache_key)
+        except (RedisError, OSError, RuntimeError, TimeoutError) as e:
+            logger.warning("tenant_l2_reserved_cleanup_failed", error=str(e))
+
+
 def _parse_l1_entry(slug: str, data: dict[str, Any]) -> TenantContext | None:
     """Parse a cached tenant payload, dropping the entry when it cannot be parsed.
 
@@ -297,6 +310,18 @@ async def resolve_tenant_by_slug(
                 except Exception as e:  # noqa: BLE001 - cleanup best-effort
                     logger.warning("tenant_rls_context_clear_failed", error=str(e))
 
+                # Wave 2 P2-2 (R1-64): Reject reserved DB rows BEFORE populating
+                # _L1_TENANT_CACHE or L2 Redis so purging a reserved entry
+                # actually converges instead of immediately re-caching it.
+                resolved_ctx = (
+                    _reject_if_reserved(TenantContext.from_model(cast("TenantLike", tenant)))
+                    if tenant is not None
+                    else None
+                )
+                if tenant is not None and resolved_ctx is None:
+                    await _purge_reserved_tenant_caches(slug, cache_key, client)
+                    return None
+
                 cache_data: dict[str, Any] | None = None
                 if tenant:
                     cache_data = tenant_cache_data_from_model(tenant)
@@ -333,9 +358,7 @@ async def resolve_tenant_by_slug(
                     except Exception as e:  # noqa: BLE001 - cache write best-effort
                         logger.warning("tenant_l2_cache_write_failed", error=str(e))
 
-                if tenant is None:
-                    return None
-                return _reject_if_reserved(TenantContext.from_model(cast("TenantLike", tenant)))
+                return resolved_ctx
 
 
 __all__ = [

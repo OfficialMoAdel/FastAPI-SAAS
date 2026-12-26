@@ -225,8 +225,14 @@ class AppleProvider(BaseOAuthProvider):
             last_name = name_data.get("lastName", "")
             name = f"{first_name} {last_name}".strip() or None
 
+        from src.app.modules.auth.providers.base import SSOProviderResponseError
+
+        raw_sub = claims.get("sub")
+        if raw_sub is None or not str(raw_sub).strip():
+            raise SSOProviderResponseError("Apple id_token response missing required 'sub' claim")
+
         return AppleUserInfo(
-            provider_user_id=claims["sub"],
+            provider_user_id=str(raw_sub).strip(),
             email=claims.get("email"),
             email_verified=claims.get("email_verified"),
             is_private_email=claims.get("is_private_email", False),
@@ -264,4 +270,6 @@ class AppleProvider(BaseOAuthProvider):
             )
             return claims
         except jwt.PyJWTError as e:
-            raise ValueError(f"Invalid id_token: {e}")
+            from src.app.modules.auth.providers.base import SSOProviderResponseError
+
+            raise SSOProviderResponseError(f"Invalid id_token: {e}") from e

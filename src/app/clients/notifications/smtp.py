@@ -132,10 +132,13 @@ class _SMTPConnectionPool:
         if self._loop is not loop:
             stale = list(self._idle)
             self._idle.clear()
-            for conn, _released_at in stale:
-                await _close_quietly(conn)
+            # Wave 2 P2-10 (R1-45): Publish the new loop & semaphore BEFORE
+            # awaiting network close I/O so concurrent acquire() calls cannot
+            # observe the old loop and mint a second independent semaphore.
             self._loop = loop
             self._semaphore = asyncio.Semaphore(self._max_connections)
+            for conn, _released_at in stale:
+                await _close_quietly(conn)
         elif self._semaphore is None:
             self._semaphore = asyncio.Semaphore(self._max_connections)
         return self._semaphore
@@ -209,7 +212,14 @@ class _SMTPConnectionPool:
         if owner_sem is None:
             return
         try:
-            if not conn.is_connected or len(self._idle) >= self._max_idle:
+            # Wave 2 P2-10 (R1-12): Never return a connection bound to an old
+            # event loop / superseded semaphore into the active idle pool.
+            try:
+                current_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                current_loop = None
+            stale_loop = owner_sem is not self._semaphore or self._loop is not current_loop
+            if stale_loop or not conn.is_connected or len(self._idle) >= self._max_idle:
                 await _close_quietly(conn)
                 return
             self._idle.append((conn, time.monotonic()))

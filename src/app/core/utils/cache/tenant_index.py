@@ -103,7 +103,11 @@ async def _drain_tenant_global_pipelined(client: Any, tenant_id: int | str) -> i
         if tracked_shards:
             for member in chunk:
                 matched_shard: str | None = None
-                if member.startswith(tenant_key_prefix):
+                # Wave 2 P2-14 (R1-59): Only fast-path simple 4-segment keys
+                # (`tenant:{tid}:{prefix}:{id}`). Multi-segment keys such as
+                # `tenant:{tid}:user:{uid}:{ver}:{prefix}:{id}` live under
+                # `{prefix}`, not `user`, so route them to unmatched_members.
+                if member.startswith(tenant_key_prefix) and member.count(":") == 3:
                     rest = member[len(tenant_key_prefix) :]
                     prefix = rest.split(":", 1)[0]
                     candidate = f"{shard_key_prefix}{prefix}"
@@ -476,6 +480,7 @@ async def migrate_tenant_cache_index(tenant_id: int | str | None = None) -> dict
     keys_indexed = 0
     cursor = 0
     iterations = 0
+    default_migration_expiry = index_ttl(_DEFAULT_DATA_TTL)
 
     while True:
         iterations += 1
@@ -496,36 +501,67 @@ async def migrate_tenant_cache_index(tenant_id: int | str | None = None) -> dict
             # doubles (AsyncMock whose call returns a coroutine).
             import inspect
 
+            # Wave 2 P2-14 (R1-17 / R1-29): Deduplicate EXPIRE per touched index/shard
+            # set per batch and derive TTL from the keys' actual TTLs (never shortening
+            # an existing longer-lived index set).
+            touched_expiries: dict[str, int] = {}
+            decoded_entries: list[tuple[str, str, str, str, int]] = []
+            has_ttl_fn = callable(getattr(client, "ttl", None))
+            for key in keys:
+                key_str = key.decode("utf-8", errors="replace") if isinstance(key, bytes) else str(key)
+                # Extract tenant_id from key (format: tenant:123:prefix:...)
+                parts = key_str.split(":", 2)
+                if len(parts) >= 3:
+                    tid = parts[1]
+                    tenants_seen.add(tid)
+                    index_key = f"tenant_index:{tid}"
+
+                    rest = parts[2]
+                    rest_parts = rest.split(":", 1)
+                    prefix = rest_parts[0]
+
+                    shard_key = f"tenant_index:{tid}:{prefix}"
+                    shards_key = _tenant_shards_index_key(tid)
+
+                    key_expiry = default_migration_expiry
+                    if has_ttl_fn:
+                        try:
+                            raw_ttl = await client.ttl(key_str)
+                            if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool) and raw_ttl > 0:
+                                key_expiry = max(default_migration_expiry, index_ttl(raw_ttl))
+                        except (OSError, RuntimeError, TimeoutError, ValueError, TypeError):
+                            pass
+
+                    decoded_entries.append((key_str, index_key, shard_key, shards_key, key_expiry))
+                    for target_set in (index_key, shard_key, shards_key):
+                        prev = touched_expiries.get(target_set, 0)
+                        if key_expiry > prev:
+                            touched_expiries[target_set] = key_expiry
+
+            if has_ttl_fn and touched_expiries:
+                for target_set, needed_ttl in list(touched_expiries.items()):
+                    try:
+                        existing_ttl = await client.ttl(target_set)
+                        if (
+                            isinstance(existing_ttl, int)
+                            and not isinstance(existing_ttl, bool)
+                            and existing_ttl > needed_ttl
+                        ):
+                            touched_expiries[target_set] = existing_ttl
+                    except (OSError, RuntimeError, TimeoutError, ValueError, TypeError):
+                        pass
+
             pipe_obj = client.pipeline(transaction=False)
             if inspect.isawaitable(pipe_obj):
                 pipe_obj = await pipe_obj
             async with pipe_obj as pipe:
-                for key in keys:
-                    key_str = key.decode("utf-8", errors="replace") if isinstance(key, bytes) else str(key)
-                    # Extract tenant_id from key (format: tenant:123:prefix:...)
-                    parts = key_str.split(":", 2)
-                    if len(parts) >= 2:
-                        tid = parts[1]
-                        tenants_seen.add(tid)
-                        index_key = f"tenant_index:{tid}"
-
-                        rest = parts[2]
-                        rest_parts = rest.split(":", 1)
-                        prefix = rest_parts[0]
-
-                        shard_key = f"tenant_index:{tid}:{prefix}"
-                        shards_key = _tenant_shards_index_key(tid)
-                        # P2 (R1-07 + EX-5): Bound all migrated index sets with
-                        # index_ttl(_DEFAULT_DATA_TTL) so migration never leaves
-                        # non-expiring index/shard sets behind.
-                        migration_expiry = index_ttl(_DEFAULT_DATA_TTL)
-                        pipe.sadd(index_key, key_str)
-                        pipe.expire(index_key, migration_expiry)
-                        pipe.sadd(shard_key, key_str)
-                        pipe.expire(shard_key, migration_expiry)
-                        pipe.sadd(shards_key, shard_key)
-                        pipe.expire(shards_key, migration_expiry)
-                        keys_indexed += 1
+                for key_str, index_key, shard_key, shards_key, _exp in decoded_entries:
+                    pipe.sadd(index_key, key_str)
+                    pipe.sadd(shard_key, key_str)
+                    pipe.sadd(shards_key, shard_key)
+                    keys_indexed += 1
+                for target_set, final_ttl in touched_expiries.items():
+                    pipe.expire(target_set, final_ttl)
                 await pipe.execute()
         if cursor == 0:
             break

@@ -1,6 +1,6 @@
 from typing import Any
 
-from src.app.modules.auth.providers.base import BaseOAuthProvider
+from src.app.modules.auth.providers.base import BaseOAuthProvider, SSOProviderResponseError
 
 
 class GoogleProvider(BaseOAuthProvider):
@@ -56,10 +56,8 @@ class GoogleProvider(BaseOAuthProvider):
             headers={"Authorization": f"Bearer {access_token}"},
         )
 
-        # P1-A (25.3) / P1-13: Require a non-empty OIDC subject claim ('sub') and
-        # classify malformed provider payloads as upstream 502 faults.
-        from src.app.modules.auth.providers.base import SSOProviderResponseError
-
+        # P1-A (25.3) / P1-13 / Wave 2 P2-7: Require a non-empty OIDC subject claim ('sub')
+        # and classify malformed provider payloads as upstream 502 faults.
         raw_sub = data.get("sub")
         if raw_sub is None or not str(raw_sub).strip():
             raise SSOProviderResponseError("Google userinfo response missing required 'sub' field")

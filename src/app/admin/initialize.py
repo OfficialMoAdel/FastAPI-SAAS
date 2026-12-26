@@ -14,6 +14,7 @@ from src.app.admin.views import register_admin_views
 from src.app.core.config import EnvironmentOption, settings
 from src.app.core.db.database import get_db_context
 from src.app.core.logger import get_logger
+from src.app.shared.exceptions import AppException
 
 logger = get_logger(__name__)
 
@@ -195,6 +196,7 @@ async def _dispatch_admin_invalidations(events: list[tuple[str, dict[str, Any]]]
                         elif kind == "feature_flag":
                             await flag_service.purge_registry_caches(data["key"])
                     except (
+                        AppException,
                         SQLAlchemyError,
                         RedisError,
                         OSError,
@@ -204,7 +206,7 @@ async def _dispatch_admin_invalidations(events: list[tuple[str, dict[str, Any]]]
                         KeyError,
                     ) as exc:
                         logger.warning("crudadmin_post_commit_invalidation_failed", kind=kind, error=str(exc))
-    except (SQLAlchemyError, RedisError, OSError, RuntimeError, TimeoutError) as exc:
+    except (AppException, SQLAlchemyError, RedisError, OSError, RuntimeError, TimeoutError) as exc:
         logger.warning("crudadmin_invalidation_session_failed", error=str(exc))
 
 

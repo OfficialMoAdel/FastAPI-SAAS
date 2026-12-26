@@ -17,9 +17,22 @@ from src.app.core.security.token_blacklist_cache import (
     add_token_to_blacklist,
     add_tokens_to_blacklist,
 )
-from src.app.core.security.verification import subject_log_ref
+from src.app.core.security.verification import (
+    _db_fallback_tenantless_clean_cache,
+    subject_log_ref,
+)
 
 _jwt_logger = get_logger("src.app.core.security.jwt_service")
+
+
+def _evict_tenantless_clean_cache(jti: str | None, token: str) -> None:
+    """Drop negative DB-fallback memoization entries on revocation (Wave 2 P2-4 / R1-50)."""
+    clean_cache = _jwt_svc_attr(
+        "_db_fallback_tenantless_clean_cache", _db_fallback_tenantless_clean_cache
+    )
+    if jti:
+        clean_cache.pop(jti, None)
+    clean_cache.pop(token, None)
 
 # Postgres SQLSTATE (23505) and SQLite fallback marker for unique-index duplicate detection.
 _UNIQUE_VIOLATION_SQLSTATE = "23505"
@@ -95,6 +108,7 @@ async def blacklist_tokens(
             exp_timestamp = payload.get("exp")
             jti = payload.get("jti")
             tenant_id = payload.get("tenant_id")
+            _evict_tenantless_clean_cache(jti, token)
 
             if exp_timestamp is not None:
                 expires_at = datetime.fromtimestamp(exp_timestamp, tz=UTC)
@@ -181,6 +195,7 @@ async def blacklist_token(token: str, db: AsyncSession, payload: dict[str, Any] 
         exp_timestamp = payload.get("exp")
         jti = payload.get("jti")
         tenant_id = payload.get("tenant_id")
+        _evict_tenantless_clean_cache(jti, token)
 
         if exp_timestamp is not None:
             expires_at = datetime.fromtimestamp(exp_timestamp, tz=UTC)

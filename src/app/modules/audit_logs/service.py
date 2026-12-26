@@ -709,9 +709,9 @@ async def flush_audit_log_buffer(max_flush_per_run: int | None = None, db: Async
                 log_dict["created_at"] = datetime.fromisoformat(data["created_at"])
             log_dicts.append(log_dict)
             valid_payloads.append(raw_data)
-        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        except (ValueError, TypeError, KeyError) as exc:
             rejected_payloads.append(raw_data)
-            logger.error("audit_log_parse_failed", error_type=type(exc).__name__)
+            logger.error("audit_log_parse_failed", error_type=type(exc).__name__, error=str(exc))
 
     if rejected_payloads:
         try:
@@ -817,9 +817,18 @@ def _is_audit_data_error(exc: BaseException) -> bool:
     poison-row errors so transient driver/connection failures are repushed
     intact instead of being quarantined to the DLQ.
     """
-    from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, StatementError
+    from sqlalchemy.exc import (
+        DataError,
+        DBAPIError,
+        IntegrityError,
+        NotSupportedError,
+        ProgrammingError,
+        StatementError,
+    )
 
-    if isinstance(exc, IntegrityError | DataError):
+    # Wave 2 P2-9 (R1-54): Deterministic constraint/data/schema errors quarantine
+    # to DLQ; transient connection/operational/internal errors repush intact.
+    if isinstance(exc, IntegrityError | DataError | ProgrammingError | NotSupportedError):
         return True
     if isinstance(exc, DBAPIError):
         return False
@@ -876,9 +885,13 @@ async def _isolate_poison_audit_rows(
             await session.commit()
     except SQLAlchemyError as err:
         logger.error("audit_log_poison_isolation_aborted", error=str(err))
-        # P0-C (R0-22): Always roll back the outer transaction so already-released
-        # savepoint slices do not remain pending on caller-supplied sessions.
-        await session.rollback()
+        # P0-C (R0-22) + Wave 2 P2-9 (R1-55): Always roll back the outer transaction,
+        # guarding rollback itself so a dead connection still returns None and lets
+        # the caller repush the trimmed Redis batch intact.
+        try:
+            await session.rollback()
+        except (SQLAlchemyError, OSError, RuntimeError, TimeoutError) as rollback_err:
+            logger.error("audit_log_poison_isolation_rollback_failed", error=str(rollback_err))
         return None
 
     if poison_payloads:

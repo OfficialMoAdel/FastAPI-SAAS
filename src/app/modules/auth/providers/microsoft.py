@@ -207,11 +207,13 @@ class MicrosoftProvider(BaseOAuthProvider):
             },
         )
 
-        # A11: sub is mandatory in an OIDC UserInfo response; absence means
-        # the provider misbehaved and we must not invent an identity.
+        # A11 + Wave 2 P2-7 (R2-47): sub is mandatory in an OIDC UserInfo response;
+        # classify malformed provider payloads as upstream 502 (SSOProviderResponseError).
+        from src.app.modules.auth.providers.base import SSOProviderResponseError
+
         provider_user_id = data.get("sub")
         if not provider_user_id:
-            raise ValueError("Microsoft UserInfo response is missing the 'sub' claim")
+            raise SSOProviderResponseError("Microsoft UserInfo response is missing the 'sub' claim")
 
         # A4: tri-state verification from the claims Microsoft actually emits.
         # An EXPLICIT negative is honoured (fails closed); an ABSENT claim is
@@ -297,7 +299,9 @@ class MicrosoftProvider(BaseOAuthProvider):
         )
         issuer = str(claims.get("iss", ""))
         if not self._issuer_is_allowed(issuer):
-            raise ValueError(f"Unexpected id_token issuer: {issuer}")
+            from src.app.modules.auth.providers.base import SSOProviderResponseError
+
+            raise SSOProviderResponseError(f"Unexpected id_token issuer: {issuer}")
         return claims
 
     def _issuer_is_allowed(self, issuer: str) -> bool:

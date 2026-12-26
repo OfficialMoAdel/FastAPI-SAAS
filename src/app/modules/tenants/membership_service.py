@@ -121,9 +121,11 @@ class TenantMembershipService:
         revoke_sessions: bool,
     ) -> None:
         try:
-            from src.app.core.security.multi_org_auth_cache import invalidate_multi_org_member_auth_cache
+            from src.app.core.security.multi_org_auth_cache import (
+                publish_multi_org_member_auth_invalidation,
+            )
 
-            invalidate_multi_org_member_auth_cache(user_id=user_id, tenant_id=tenant_id)
+            await publish_multi_org_member_auth_invalidation(user_id=user_id, tenant_id=tenant_id)
             await invalidate_user_permissions_cache(user_id, tenant_id)
             if revoke_sessions:
                 async with bypass_rls(self.db, reason="Tenant membership: invalidate revoked member sessions"):

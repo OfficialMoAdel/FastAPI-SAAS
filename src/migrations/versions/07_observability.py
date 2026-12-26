@@ -320,6 +320,12 @@ def upgrade() -> None:
         postgresql_where=sa.text("status = 'pending'"),
     )
     op.create_index(
+        "idx_outbox_events_published_at",
+        "outbox_events",
+        ["published_at"],
+        postgresql_where=sa.text("status = 'published'"),
+    )
+    op.create_index(
         "uq_outbox_events_idempotency_key",
         "outbox_events",
         ["tenant_id", "idempotency_key"],

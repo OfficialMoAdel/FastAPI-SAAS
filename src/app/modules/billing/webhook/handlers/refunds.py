@@ -264,6 +264,12 @@ async def handle_refund_updated(event: StripeEvent) -> None:
     refund = event["data"]["object"]
     refund_id = refund.get("id")
     status = refund.get("status")
+    # Wave 2 P2-8 (R1-43): Fail closed when refund_id is missing/empty; NULLs
+    # never collide on a unique index, so an unkeyed insert would duplicate on
+    # every Stripe redelivery.
+    if not isinstance(refund_id, str) or not refund_id.strip():
+        _pkg.logger.warning("refund.updated missing refund id, cannot dedup, skipping")
+        return
     if status != "succeeded":
         _pkg.logger.info(
             "Skipping non-succeeded refund.updated event",
@@ -282,30 +288,70 @@ async def handle_refund_updated(event: StripeEvent) -> None:
         )
         return
 
+    raw_currency = refund.get("currency")
+    if not isinstance(raw_currency, str) or not raw_currency.strip():
+        # Wave 2 P2-8 (R1-10): Never silently default a financial record to "usd".
+        _pkg.logger.warning(
+            "refund.updated missing currency, refusing to guess currency",
+            val=refund_id,
+            payment_intent=stripe_payment_intent_id,
+        )
+        return
+    currency = raw_currency.strip().lower()
+
     subscription_ref, _tenant_hint = await find_refund_owner_by_billing_record(
         None,
         stripe_payment_intent_id,
     )
     if subscription_ref is None:
+        # Wave 2 P2-8 (R1-44): Raise instead of silently returning so the webhook
+        # is NOT marked durably processed when refund.updated arrives ahead of
+        # invoice.payment_succeeded — Stripe will retry cleanly.
         _pkg.logger.warning(
-            "Could not resolve billing owner for refund.updated",
+            "Could not resolve billing owner for refund.updated; raising for retry",
             val=refund_id,
             payment_intent=stripe_payment_intent_id,
         )
-        return
+        raise ValueError(
+            f"Could not resolve billing owner for refund {refund_id} (payment_intent={stripe_payment_intent_id})"
+        )
 
     tenant_id = subscription_ref.tenant_id
     user_id = subscription_ref.user_id
     subscription_id = subscription_ref.subscription_id
 
     async with _pkg.job_tenant_context(tenant_id) as db:
-        if refund_id and await _pkg.crud_billing_records.exists(db=db, stripe_refund_id=refund_id):
+        if await _pkg.crud_billing_records.exists(db=db, stripe_refund_id=refund_id):
             _pkg.logger.info("Refund already recorded, skipping duplicate refund.updated", val=refund_id)
             return
 
         amount = int(refund.get("amount", 0) or 0)
         if amount <= 0:
             _pkg.logger.info("refund.updated has non-positive amount, skipping", val=refund_id, amount=amount)
+            return
+
+        # Wave 2 P2-8 (R1-53): Reconcile against delta-booked refund rows
+        # (stripe_refund_id IS NULL) created by handle_charge_refunded when
+        # refunds.data was omitted, preventing double-counting the same refund.
+        delta_sum_res = await execute_scoped(
+            select(_func.coalesce(_func.sum(BillingRecord.amount_cents), 0)).where(
+                BillingRecord.stripe_payment_intent_id == stripe_payment_intent_id,
+                BillingRecord.status == "refunded",
+                BillingRecord.stripe_refund_id.is_(None),
+            ),
+            db=db,
+            model=BillingRecord,
+            scope=ExplicitTenant(tenant_id=tenant_id, reason="billing:refund_updated_delta_check"),
+        )
+        raw_delta = delta_sum_res.scalar_one() if hasattr(delta_sum_res, "scalar_one") else 0
+        delta_booked_cents = -raw_delta if isinstance(raw_delta, int) and not isinstance(raw_delta, bool) else 0
+        if delta_booked_cents >= amount:
+            _pkg.logger.info(
+                "Refund amount already covered by delta-booked row, skipping duplicate refund.updated",
+                val=refund_id,
+                amount=amount,
+                delta_booked_cents=delta_booked_cents,
+            )
             return
 
         billing_record = BillingRecordCreateInternal(
@@ -316,7 +362,7 @@ async def handle_refund_updated(event: StripeEvent) -> None:
             stripe_invoice_id=None,
             stripe_refund_id=refund_id,
             amount_cents=-amount,
-            currency=str(refund.get("currency") or "usd"),
+            currency=currency,
             status="refunded",
             description=f"Refund {refund_id} processed for charge {charge_id or stripe_payment_intent_id}",
         )

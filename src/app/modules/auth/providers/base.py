@@ -1,15 +1,9 @@
 from abc import ABC, abstractmethod
 from typing import Any
 
-from src.app.modules.auth.http_client import sso_http_get, sso_http_post
+from src.app.modules.auth.http_client import SSOProviderResponseError, sso_http_get, sso_http_post
 
-
-class SSOProviderResponseError(ValueError):
-    """Raised when an upstream SSO/OIDC provider returns a malformed payload (P1-13).
-
-    Subclasses ``ValueError`` for backward compatibility with provider unit tests
-    while allowing the SSO callback layer to map upstream faults to HTTP 502.
-    """
+__all__ = ["BaseOAuthProvider", "SSOProviderResponseError"]
 
 
 class BaseOAuthProvider(ABC):

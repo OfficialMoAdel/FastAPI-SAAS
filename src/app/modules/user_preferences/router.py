@@ -85,6 +85,8 @@ async def get_my_profile_image(
     service: PreferencesService = Depends(get_preferences_service),
 ) -> Response:
     """Stream the authenticated user's profile image inline with verified raster MIME type (P0-C 27.1)."""
+    # Wave 2 P2-17 (R2-31): Enforce the same 403 no-tenant contract as get_user_avatar.
+    ctx.require_tenant()
     data, mime_type = await service.get_profile_image(db=ctx.db, user_id=ctx.user_id)
     return Response(content=data, media_type=mime_type, headers=_AVATAR_HEADERS)
 

@@ -619,16 +619,33 @@ async def invalidate_users_permissions_cache_batch(user_ids: list[int], tenant_i
     if redis_client is None:
         return
 
+    # Wave 2 P2-13 (R1-58): Isolate generation-counter bumps in their own
+    # best-effort pipeline (matching the single-user path) so a WRONGTYPE/error
+    # on a gen key never aborts L2 deletes or L1 Pub/Sub invalidation.
+    from redis.exceptions import RedisError
+
+    try:
+        async with redis_client.pipeline(transaction=False) as gen_pipe:
+            if hasattr(gen_pipe, "incr"):
+                for user_id in user_ids:
+                    gen_key = _get_bitmask_gen_key(user_id, tenant_id)
+                    gen_pipe.incr(gen_key)
+                    if hasattr(gen_pipe, "expire"):
+                        gen_pipe.expire(gen_key, PERMISSIONS_CACHE_TTL * 2)
+                await gen_pipe.execute()
+    except (RedisError, OSError, TimeoutError, RuntimeError, ValueError, TypeError) as gen_err:
+        logger.warning(
+            "Failed to batch bump bitmask generation counters",
+            user_count=len(user_ids),
+            tenant_id=tenant_id,
+            error=str(gen_err),
+        )
+
     try:
         # Invalidate the per-user Redis bitmask keys in a single pipeline
         # round-trip (one RTT for all users).
         async with redis_client.pipeline(transaction=False) as pipe:
             for user_id in user_ids:
-                gen_key = _get_bitmask_gen_key(user_id, tenant_id)
-                if hasattr(pipe, "incr"):
-                    pipe.incr(gen_key)
-                    if hasattr(pipe, "expire"):
-                        pipe.expire(gen_key, PERMISSIONS_CACHE_TTL * 2)
                 bitmask_cache_key = _get_bitmask_cache_key(user_id, tenant_id)
                 pipe.delete(bitmask_cache_key)
             await pipe.execute()

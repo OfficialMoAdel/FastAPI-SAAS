@@ -255,29 +255,11 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         )
         self.db.add(key_record)
         try:
-            # P1-11: Flush to obtain key_record.id and stage api_key.created in the
-            # transactional outbox BEFORE commit so creation webhooks survive Redis
-            # outages and never raise post-commit 500s that lose the one-time full_key.
-            # Omit idempotency_key here (a newly minted key cannot duplicate its own
-            # creation event) to avoid an extra SELECT/SAVEPOINT on the hot create path.
+            # P1-11 + Wave 2 P2-15 (R2-29): Flush the API key row FIRST inside the
+            # duplicate-name IntegrityError guard so an IntegrityError originating
+            # from the transactional outbox row cannot be misclassified as 409
+            # DuplicateError("name").
             await self.db.flush()
-            from src.app.core.events import EventPriority, enqueue_outbox_event
-
-            await enqueue_outbox_event(
-                self.db,
-                event_name="api_key.created",
-                payload={
-                    "key_id": key_record.id,
-                    "user_id": owner_user_id,
-                    "tenant_id": str(tenant_id),
-                    "key_name": key_record.name,
-                    "key_prefix": prefix,
-                    "scopes": list(api_key_data.scopes or []),
-                },
-                tenant_id=tenant_id,
-                priority=EventPriority.NORMAL,
-            )
-            await self.db.commit()
         except IntegrityError:
             # G-1: concurrent duplicate-name race — the SELECT pre-check
             # above passed on both sides. Same domain duplicate as the
@@ -285,6 +267,31 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
             # with or without the race.
             await self.db.rollback()
             raise DuplicateError("name", api_key_data.name) from None
+
+        from src.app.core.events import EventPriority, enqueue_outbox_event
+
+        await enqueue_outbox_event(
+            self.db,
+            event_name="api_key.created",
+            payload={
+                "key_id": key_record.id,
+                "user_id": owner_user_id,
+                "tenant_id": str(tenant_id),
+                "key_name": key_record.name,
+                "key_prefix": prefix,
+                "scopes": list(api_key_data.scopes or []),
+            },
+            tenant_id=tenant_id,
+            priority=EventPriority.NORMAL,
+        )
+        try:
+            await self.db.commit()
+        except IntegrityError as exc:
+            await self.db.rollback()
+            orig_msg = str(getattr(exc, "orig", exc)).lower()
+            if "api_keys" in orig_msg and ("name" in orig_msg or "unique" in orig_msg or "duplicate" in orig_msg):
+                raise DuplicateError("name", api_key_data.name) from None
+            raise
         await self.db.refresh(key_record)
 
         # P0-B (15.2) + P1 (R0-23): Eagerly warm the newly created key into Redis so its
@@ -328,8 +335,19 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
                     as_str=True,
                 )
                 await cache_client.set(api_key_cache_key(hashed_key), str(warm_payload), ttl=API_KEY_CACHE_TTL)
+            except SQLAlchemyError as warm_err:
+                # Wave 2 P2-15 (R1-60): Roll back the failed read transaction so
+                # self.db is not left in PendingRollbackError state for later use.
+                try:
+                    await self.db.rollback()
+                except (SQLAlchemyError, OSError, RuntimeError):
+                    pass
+                logger.warning(
+                    "api_key_cache_warmup_failed",
+                    key_id=key_record.id,
+                    error=str(warm_err),
+                )
             except (
-                SQLAlchemyError,
                 RedisError,
                 OSError,
                 TimeoutError,
@@ -768,8 +786,8 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         self,
         upgrade_db: AsyncSession,
         *,
-        key_id: Any,
-        tenant_id: Any,
+        key_id: int,
+        tenant_id: UUID | str | None,
         current_digest: str,
     ) -> bool:
         """Execute and commit the legacy digest update on an isolated session with rollback on failure."""
@@ -804,16 +822,25 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
     async def _upgrade_legacy_digest_isolated(
         self,
         *,
-        key_id: Any,
-        tenant_id: Any,
+        key_id: int,
+        tenant_id: UUID | str | None,
         current_digest: str,
     ) -> bool:
-        """Persist a legacy SHA-256 -> HMAC digest upgrade in an isolated DB session (P0-4)."""
+        """Persist a legacy SHA-256 -> HMAC digest upgrade in an isolated DB session (P0-4 + Wave 2 P2-15)."""
         from sqlalchemy.ext.asyncio import AsyncEngine
 
         from src.app.core.db.database import get_db_context
 
         try:
+            custom_factory = getattr(self, "_isolated_session_factory", None)
+            if callable(custom_factory):
+                async with custom_factory() as upgrade_db:
+                    return await self._apply_legacy_digest_update(
+                        upgrade_db,
+                        key_id=key_id,
+                        tenant_id=tenant_id,
+                        current_digest=current_digest,
+                    )
             if isinstance(self.db, AsyncSession):
                 bind = self.db.bind
                 engine = bind if isinstance(bind, AsyncEngine) else getattr(bind, "engine", None)

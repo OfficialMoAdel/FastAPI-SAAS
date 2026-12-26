@@ -37,6 +37,7 @@ _EXPECTED_CHANNELS = frozenset(
         "bitmask_l1",
         "circuit_breaker_reset",
         "ip_status_l1",
+        "multi_org_member_auth_l1",
         "rate_limit_policy_l1",
         "rbac_roles_l1",
         "security_runtime_config",

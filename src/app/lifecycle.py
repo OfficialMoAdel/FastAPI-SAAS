@@ -242,24 +242,21 @@ async def _dispose_engine() -> None:
         ("main", db_module._async_engine),
         ("audit", db_module._audit_engine),
     )
-    for label, engine in engines:
-        if engine is None:
-            continue
-        try:
-            await engine.dispose()
-        except (
-            SQLAlchemyError,
-            OSError,
-            RuntimeError,
-            TimeoutError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            LookupError,
-        ) as exc:
-            logger.warning("engine_dispose_failed", engine=label, error=str(exc))
-    db_module._async_engine = None
-    db_module._audit_engine = None
+    try:
+        for label, engine in engines:
+            if engine is None:
+                continue
+            try:
+                await engine.dispose()
+            except (SQLAlchemyError, OSError, RuntimeError, TimeoutError) as exc:
+                logger.warning("engine_dispose_failed", engine=label, error=str(exc))
+            except (ValueError, TypeError, AttributeError, LookupError) as exc:
+                # Wave 2 P2-20 (R1-42): Keep isolating the sibling engine, but log
+                # unexpected programming/driver errors at ERROR with full traceback.
+                logger.error("engine_dispose_unexpected_error", engine=label, error=str(exc), exc_info=True)
+    finally:
+        db_module._async_engine = None
+        db_module._audit_engine = None
 
 
 async def _close_sso_http_client() -> None:

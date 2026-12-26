@@ -151,7 +151,7 @@ async def cleanup_published_outbox_events_task(ctx: dict) -> str:
     from src.app.core.events.outbox import purge_published_outbox_events
 
     async with job_bypass_context("Purging published outbox events") as db:
-        removed = await purge_published_outbox_events(db)
+        removed = await purge_published_outbox_events(db, batch_size=1000)
     if removed > 0:
         logger.info("outbox_published_rows_purged", removed=removed)
     return f"Purged {removed} published outbox events."

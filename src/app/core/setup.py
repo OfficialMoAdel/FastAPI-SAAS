@@ -84,23 +84,25 @@ async def close_redis_cache_pool() -> None:
 
     import src.app.core.utils.cache as _cache
 
-    if _cache.client is not None:
-        try:
-            # Use aclose() for proper async cleanup if available (redis-py 5.0+)
-            aclose = getattr(_cache.client, "aclose", None)
-            if callable(aclose):
-                await aclose()
-            else:
-                await _cache.client.close()
-        except (RedisError, OSError, RuntimeError, TimeoutError) as e:
-            logger.warning("redis_cache_client_close_failed", error=str(e))
-        finally:
-            _cache.client = None
-    _cache.pool = None
     try:
-        await redis_provider.close_redis_pool()
-    except (RedisError, OSError, RuntimeError, TimeoutError) as e:
-        logger.warning("redis_cache_pool_disconnect_failed", error=str(e))
+        if _cache.client is not None:
+            try:
+                # Use aclose() for proper async cleanup if available (redis-py 5.0+)
+                aclose = getattr(_cache.client, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+                else:
+                    await _cache.client.close()
+            except (RedisError, OSError, RuntimeError, TimeoutError, ValueError, TypeError, AttributeError) as e:
+                logger.warning("redis_cache_client_close_failed", error=str(e))
+            finally:
+                _cache.client = None
+    finally:
+        _cache.pool = None
+        try:
+            await redis_provider.close_redis_pool()
+        except (RedisError, OSError, RuntimeError, TimeoutError, ValueError, TypeError, AttributeError) as e:
+            logger.warning("redis_cache_pool_disconnect_failed", error=str(e))
 
 
 # -------------- queue --------------
@@ -121,17 +123,19 @@ async def close_redis_queue_pool() -> None:
     """Close ARQ queue client and disconnect its dedicated connection pool (P2-4)."""
     from redis.exceptions import RedisError
 
-    if queue.pool is not None:
-        try:
-            await queue.pool.close()
-        except (RedisError, OSError, RuntimeError, TimeoutError) as e:
-            logger.warning("arq_queue_client_close_failed", error=str(e))
-        finally:
-            queue.pool = None
     try:
-        await redis_provider.close_queue_pool()
-    except (RedisError, OSError, RuntimeError, TimeoutError) as e:
-        logger.warning("arq_queue_pool_disconnect_failed", error=str(e))
+        if queue.pool is not None:
+            try:
+                await queue.pool.close()
+            except (RedisError, OSError, RuntimeError, TimeoutError, ValueError, TypeError, AttributeError) as e:
+                logger.warning("arq_queue_client_close_failed", error=str(e))
+            finally:
+                queue.pool = None
+    finally:
+        try:
+            await redis_provider.close_queue_pool()
+        except (RedisError, OSError, RuntimeError, TimeoutError, ValueError, TypeError, AttributeError) as e:
+            logger.warning("arq_queue_pool_disconnect_failed", error=str(e))
 
 
 # -------------- application --------------
