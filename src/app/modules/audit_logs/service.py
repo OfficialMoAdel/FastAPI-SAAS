@@ -10,6 +10,7 @@ from uuid import UUID
 import orjson
 from redis.exceptions import RedisError
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
@@ -739,7 +740,10 @@ async def flush_audit_log_buffer(max_flush_per_run: int | None = None, db: Async
             return "ok"
         except Exception as e:
             logger.error("audit_log_flush_failed", error=str(e), count=len(log_dicts))
-            await session.rollback()
+            try:
+                await session.rollback()
+            except (SQLAlchemyError, OSError, RuntimeError) as rollback_err:
+                logger.error("audit_log_flush_rollback_failed", error=str(rollback_err))
             return "data_error" if _is_audit_data_error(e) else "transient_error"
 
     flushed_count: int | None
@@ -890,7 +894,7 @@ async def _isolate_poison_audit_rows(
         # the caller repush the trimmed Redis batch intact.
         try:
             await session.rollback()
-        except (SQLAlchemyError, OSError, RuntimeError, TimeoutError) as rollback_err:
+        except (SQLAlchemyError, OSError, RuntimeError) as rollback_err:
             logger.error("audit_log_poison_isolation_rollback_failed", error=str(rollback_err))
         return None
 

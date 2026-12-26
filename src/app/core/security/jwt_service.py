@@ -54,6 +54,8 @@ from src.app.core.security.verification import (  # noqa: F401
     _parse_prefetched_cached_version,
     _token_version_lock,
     _verify_decoded_token,
+    bump_tenantless_clean_epoch,
+    get_tenantless_clean_epoch,
     is_token_revoked,
     subject_log_ref,
     verify_refresh_token_preflighted,

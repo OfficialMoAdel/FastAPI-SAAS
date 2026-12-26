@@ -457,6 +457,44 @@ async def delete_tenant_cache(
     return True
 
 
+async def _batch_read_ttls(client: Any, keys: list[str]) -> list[int | None]:
+    """Read Redis TTLs for ``keys`` in one pipeline RTT, falling back to per-key TTL on minimal mocks."""
+    import inspect
+
+    if not keys:
+        return []
+    pipe_factory = getattr(client, "pipeline", None)
+    if callable(pipe_factory):
+        try:
+            pipe_obj = pipe_factory(transaction=False)
+            if inspect.isawaitable(pipe_obj):
+                pipe_obj = await pipe_obj
+            if callable(getattr(pipe_obj, "ttl", None)):
+                async with pipe_obj as ttl_pipe:
+                    for key in keys:
+                        ttl_pipe.ttl(key)
+                    results = await ttl_pipe.execute()
+                if isinstance(results, list | tuple) and len(results) == len(keys):
+                    return [
+                        val if isinstance(val, int) and not isinstance(val, bool) else None
+                        for val in results
+                    ]
+        except (OSError, RuntimeError, ValueError, TypeError):
+            pass
+
+    ttl_fn = getattr(client, "ttl", None)
+    if not callable(ttl_fn):
+        return [None] * len(keys)
+    out: list[int | None] = []
+    for key in keys:
+        try:
+            raw = await ttl_fn(key)
+            out.append(raw if isinstance(raw, int) and not isinstance(raw, bool) else None)
+        except (OSError, RuntimeError, ValueError, TypeError):
+            out.append(None)
+    return out
+
+
 async def migrate_tenant_cache_index(tenant_id: int | str | None = None) -> dict[str, int]:
     """Migrate existing tenant cache keys to the set-based index.
 
@@ -501,12 +539,11 @@ async def migrate_tenant_cache_index(tenant_id: int | str | None = None) -> dict
             # doubles (AsyncMock whose call returns a coroutine).
             import inspect
 
-            # Wave 2 P2-14 (R1-17 / R1-29): Deduplicate EXPIRE per touched index/shard
-            # set per batch and derive TTL from the keys' actual TTLs (never shortening
+            # Wave 2 P2-14 (R1-17 / R1-29) + P2-10: Deduplicate EXPIRE per touched index/shard
+            # set per batch and batch-read key & target-set TTLs in pipelines (never shortening
             # an existing longer-lived index set).
             touched_expiries: dict[str, int] = {}
-            decoded_entries: list[tuple[str, str, str, str, int]] = []
-            has_ttl_fn = callable(getattr(client, "ttl", None))
+            parsed_rows: list[tuple[str, str, str, str]] = []
             for key in keys:
                 key_str = key.decode("utf-8", errors="replace") if isinstance(key, bytes) else str(key)
                 # Extract tenant_id from key (format: tenant:123:prefix:...)
@@ -522,34 +559,28 @@ async def migrate_tenant_cache_index(tenant_id: int | str | None = None) -> dict
 
                     shard_key = f"tenant_index:{tid}:{prefix}"
                     shards_key = _tenant_shards_index_key(tid)
+                    parsed_rows.append((key_str, index_key, shard_key, shards_key))
 
-                    key_expiry = default_migration_expiry
-                    if has_ttl_fn:
-                        try:
-                            raw_ttl = await client.ttl(key_str)
-                            if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool) and raw_ttl > 0:
-                                key_expiry = max(default_migration_expiry, index_ttl(raw_ttl))
-                        except (OSError, RuntimeError, TimeoutError, ValueError, TypeError):
-                            pass
+            key_ttls = await _batch_read_ttls(client, [row[0] for row in parsed_rows])
+            decoded_entries: list[tuple[str, str, str, str, int]] = []
+            for (key_str, index_key, shard_key, shards_key), raw_ttl in zip(parsed_rows, key_ttls, strict=True):
+                key_expiry = (
+                    max(default_migration_expiry, index_ttl(raw_ttl))
+                    if raw_ttl is not None and raw_ttl > 0
+                    else default_migration_expiry
+                )
+                decoded_entries.append((key_str, index_key, shard_key, shards_key, key_expiry))
+                for target_set in (index_key, shard_key, shards_key):
+                    prev = touched_expiries.get(target_set, 0)
+                    if key_expiry > prev:
+                        touched_expiries[target_set] = key_expiry
 
-                    decoded_entries.append((key_str, index_key, shard_key, shards_key, key_expiry))
-                    for target_set in (index_key, shard_key, shards_key):
-                        prev = touched_expiries.get(target_set, 0)
-                        if key_expiry > prev:
-                            touched_expiries[target_set] = key_expiry
-
-            if has_ttl_fn and touched_expiries:
-                for target_set, needed_ttl in list(touched_expiries.items()):
-                    try:
-                        existing_ttl = await client.ttl(target_set)
-                        if (
-                            isinstance(existing_ttl, int)
-                            and not isinstance(existing_ttl, bool)
-                            and existing_ttl > needed_ttl
-                        ):
-                            touched_expiries[target_set] = existing_ttl
-                    except (OSError, RuntimeError, TimeoutError, ValueError, TypeError):
-                        pass
+            if touched_expiries:
+                target_keys = list(touched_expiries.keys())
+                existing_ttls = await _batch_read_ttls(client, target_keys)
+                for target_set, existing_ttl in zip(target_keys, existing_ttls, strict=True):
+                    if existing_ttl is not None and existing_ttl > touched_expiries[target_set]:
+                        touched_expiries[target_set] = existing_ttl
 
             pipe_obj = client.pipeline(transaction=False)
             if inspect.isawaitable(pipe_obj):

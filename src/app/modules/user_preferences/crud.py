@@ -132,9 +132,11 @@ class CRUDUserPreferences(
         Returns:
             Updated UserPreferences
         """
-        # P1-6 (18.3) + P2 (R1-36) + Wave 2 P2-17 (R1-62): Validate the merged
+        # P1-6 (18.3) + P2 (R1-36) + Wave 2 P2-17 (R1-62) + P2-12: Validate the merged
         # (quiet_hours_start, quiet_hours_end) pair BEFORE calling get_or_create()
-        # so a rejected 400 PATCH never inserts/commits a defaults row.
+        # so a rejected 400 PATCH never inserts/commits a defaults row, while reusing
+        # any row fetched here so partial quiet-hours PATCH issues only one SELECT.
+        existing: UserPreferences | None = None
         if "quiet_hours_start" in updates or "quiet_hours_end" in updates:
             effective_start = updates.get("quiet_hours_start")
             effective_end = updates.get("quiet_hours_end")
@@ -148,8 +150,8 @@ class CRUDUserPreferences(
             if effective_start is not None and effective_end is not None and effective_start == effective_end:
                 raise ValidationError("quiet_hours_start and quiet_hours_end cannot be identical")
 
-        # Get or create preferences
-        prefs = await self.get_or_create(db=db, user_id=user_id)
+        # Get or create preferences (reusing the row loaded for validation if present)
+        prefs = existing if existing is not None else await self.get_or_create(db=db, user_id=user_id)
 
         # Merge updates into existing preferences
         current_prefs = prefs.preferences.copy() if prefs.preferences else {}

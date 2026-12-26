@@ -88,9 +88,12 @@ async def _session_quota_lock(tenant_id: Any, user_id: int) -> AsyncIterator[Non
             if active_cache.client is not None:
                 candidate = uuid4().hex
                 redis_error = False
-                for delay in _SESSION_LOCK_RETRY_DELAYS:
+                redis_degraded = False
+                last_idx = len(_SESSION_LOCK_RETRY_DELAYS) - 1
+                for idx, delay in enumerate(_SESSION_LOCK_RETRY_DELAYS):
                     if active_cache.client is None:
                         redis_error = True
+                        redis_degraded = True
                         break
                     try:
                         acquired = await active_cache.set_nx(redis_lock_key, candidate, _SESSION_LOCK_TTL_SECONDS)
@@ -109,7 +112,14 @@ async def _session_quota_lock(tenant_id: Any, user_id: int) -> AsyncIterator[Non
                     if acquired:
                         token = candidate
                         break
-                    await asyncio.sleep(delay)
+                    if idx < last_idx:
+                        await asyncio.sleep(delay)
+                if token is None and not redis_error and active_cache.client is None:
+                    redis_degraded = True
+                if redis_degraded:
+                    from src.app.core.observability.metrics import record_fail_open
+
+                    record_fail_open("ai:session_quota_lock")
                 # P2 (R1-65) + Wave 3 P3-9 (R1-39): Re-verify client availability so
                 # a disappearing Redis client is not misclassified as contention 503.
                 if token is None and not redis_error and active_cache.client is not None:

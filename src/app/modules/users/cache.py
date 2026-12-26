@@ -191,6 +191,26 @@ class UserCacheInvalidator:
     user_auth_cache_key = staticmethod(_user_auth_cache_key)
 
     @staticmethod
+    async def evict_auth_info_key(cache_key: str) -> None:
+        """Evict a single auth-info cache key across epoch, local L1, Redis L2, and peer workers.
+
+        Advances ``_auth_info_epoch`` and drops local L1 first so concurrent in-flight
+        fills skip write-back, deletes from L2 Redis next, then publishes cross-worker
+        L1 invalidation (preserving L2-before-L1-publish ordering).
+        """
+        bump_auth_info_epoch()
+        pending_publish = (
+            _auth_info_l1_seam.drop_locally([cache_key])
+            if cache_key.startswith(f"{AUTH_INFO_CACHE_PREFIX}:")
+            else []
+        )
+        from src.app.core.cache.client import cache_client
+
+        await cache_client.delete(cache_key)
+        if pending_publish:
+            await _auth_info_l1_seam.publish_many(pending_publish)
+
+    @staticmethod
     async def get_cached_user(cache_key: str) -> dict[str, Any] | None:
         """Get cached user data if available (L1 auth-info short-circuit + Redis)."""
         # L1 covers only auth-info keys; profile/email/username stay Redis-only (same keys, no new staleness class).

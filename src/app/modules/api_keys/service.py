@@ -289,10 +289,25 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         except IntegrityError as exc:
             await self.db.rollback()
             orig_msg = str(getattr(exc, "orig", exc)).lower()
-            if "api_keys" in orig_msg and ("name" in orig_msg or "unique" in orig_msg or "duplicate" in orig_msg):
+            if "uq_api_key_name_tenant" in orig_msg or (
+                "api_keys.name" in orig_msg and "api_keys.tenant_id" in orig_msg
+            ):
                 raise DuplicateError("name", api_key_data.name) from None
             raise
         await self.db.refresh(key_record)
+
+        # Snapshot scalar attributes before the best-effort warm-up: a SQLAlchemyError
+        # during the warm-up SELECT triggers self.db.rollback(), which unconditionally
+        # expires persistent ORM instances regardless of expire_on_commit=False and
+        # would otherwise raise MissingGreenlet on subsequent attribute reads.
+        key_id = key_record.id
+        key_name = key_record.name
+        key_prefix = key_record.key_prefix
+        expires_at = key_record.expires_at
+        valid_from = key_record.valid_from
+        created_at = key_record.created_at
+        expires_at_iso = expires_at.isoformat() if expires_at else None
+        valid_from_iso = valid_from.isoformat() if valid_from else None
 
         # P0-B (15.2) + P1 (R0-23): Eagerly warm the newly created key into Redis so its
         # very first request resolves `ctx.api_key_identity` at the admission edge.
@@ -324,9 +339,9 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
                         "user_id": owner_user_id,
                         "tenant_id": str(tenant_id),
                         "scopes": list(api_key_data.scopes or []),
-                        "key_id": key_record.id,
-                        "expires_at": key_record.expires_at.isoformat() if key_record.expires_at else None,
-                        "valid_from": key_record.valid_from.isoformat() if key_record.valid_from else None,
+                        "key_id": key_id,
+                        "expires_at": expires_at_iso,
+                        "valid_from": valid_from_iso,
                         "is_active": True,
                         "tier_id": tier_id,
                         "tier_name": tier_name,
@@ -344,7 +359,7 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
                     pass
                 logger.warning(
                     "api_key_cache_warmup_failed",
-                    key_id=key_record.id,
+                    key_id=key_id,
                     error=str(warm_err),
                 )
             except (
@@ -357,7 +372,7 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
             ) as warm_err:
                 logger.warning(
                     "api_key_cache_warmup_failed",
-                    key_id=key_record.id,
+                    key_id=key_id,
                     error=str(warm_err),
                 )
 
@@ -367,13 +382,13 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         await audit(
             action="api_key.created",
             entity_type="api_key",
-            entity_id=key_record.id,
+            entity_id=key_id,
             tenant_id=tenant_id,
             user_id=owner_user_id,
             details={
-                "key_name": key_record.name,
-                "key_prefix": key_record.key_prefix,
-                "expires_at": key_record.expires_at.isoformat() if key_record.expires_at else None,
+                "key_name": key_name,
+                "key_prefix": key_prefix,
+                "expires_at": expires_at_iso,
                 "scopes": api_key_data.scopes,
                 "issued_for_user_id": owner_user_id,
                 "actor_user_id": user_id,
@@ -382,16 +397,16 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
 
         logger.info(
             f"API key created | user={owner_user_id} | tenant={tenant_id} | "
-            f"key_id={key_record.id} | key_name={key_record.name}"
+            f"key_id={key_id} | key_name={key_name}"
         )
 
         return APIKeyResponse(
-            id=key_record.id,
-            name=key_record.name,
+            id=key_id,
+            name=key_name,
             key=full_key,  # Only returned on creation!
             key_prefix=prefix,
-            expires_at=key_record.expires_at,
-            created_at=key_record.created_at,
+            expires_at=expires_at,
+            created_at=created_at,
         )
 
     async def list_api_keys(
@@ -741,6 +756,18 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
             )
             if not upgraded:
                 write_cache_key = legacy_cache_key
+                # P2-6: Isolated upgrade failed and its session is already closed
+                # (no row-lock contention remains); fall back to best-effort
+                # last_used_at tracking on self.db so usage tracking never stalls.
+                try:
+                    await self.crud.update(
+                        db=self.db,
+                        id=result["key_id"],
+                        object={"last_used_at": datetime.now(UTC)},
+                        commit=False,
+                    )
+                except (SQLAlchemyError, OSError, RuntimeError) as e:
+                    logger.warning("failed_to_update_api_key_last_used", key_id=result["key_id"], error=str(e))
 
         # Cache the result (adapter noops when Redis is down).
         #

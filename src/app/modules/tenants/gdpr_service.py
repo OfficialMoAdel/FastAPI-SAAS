@@ -8,8 +8,9 @@ ledgers.
 
 from __future__ import annotations
 
+import re
 import secrets
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -69,10 +70,69 @@ _REDACTED = "[REDACTED]"
 
 
 _AUDIT_ANONYMIZE_BATCH_SIZE = 500
+_AUDIT_SCRUB_IDENTITY_CHUNK_SIZE = 50
 
 
 def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt is not None else None
+
+
+def _escape_ilike(token: str) -> str:
+    """Escape LIKE/ILIKE metacharacters using backslash as escape char."""
+    return token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _build_audit_scrub_predicates(
+    user_ids: set[int],
+    global_email_pii: frozenset[str],
+    usernames_by_tenant: dict[UUID, set[str]],
+) -> list[ColumnElement[bool]]:
+    """Build SQL WHERE clauses for global (id/email) and tenant-scoped (username) audit scrubbing."""
+    user_id_strs = [str(uid) for uid in user_ids]
+    predicates: list[ColumnElement[bool]] = [
+        AuditLog.user_id.in_(user_ids),
+        and_(AuditLog.entity_type == "user", AuditLog.entity_id.in_(user_id_strs)),
+    ]
+    for token in sorted(global_email_pii):
+        predicates.append(cast(AuditLog.details, String).ilike(f"%{_escape_ilike(token)}%", escape="\\"))
+    for tid, tenant_usernames in sorted(usernames_by_tenant.items(), key=lambda item: str(item[0])):
+        uname_preds = [
+            cast(AuditLog.details, String).ilike(f"%{_escape_ilike(uname)}%", escape="\\")
+            for uname in sorted(tenant_usernames)
+        ]
+        if uname_preds:
+            predicates.append(and_(AuditLog.tenant_id == tid, or_(*uname_preds)))
+    return predicates
+
+
+def _resolve_row_pii_tokens(
+    audit_row: AuditLog,
+    *,
+    is_author: bool,
+    global_email_pii: frozenset[str],
+    author_usernames: dict[int, str],
+    usernames_by_tenant: dict[UUID, set[str]],
+) -> frozenset[str]:
+    """Return the exact PII token set allowed to redact ``audit_row`` without cross-tenant leakage."""
+    tenant_unames = usernames_by_tenant.get(audit_row.tenant_id)
+    author_uname = author_usernames.get(audit_row.user_id) if is_author and audit_row.user_id is not None else None
+    if not tenant_unames and not author_uname:
+        return global_email_pii
+    row_tokens = set(global_email_pii)
+    if tenant_unames:
+        row_tokens.update(tenant_unames)
+    if author_uname:
+        row_tokens.add(author_uname)
+    return frozenset(row_tokens)
+
+
+def _build_non_email_token_pattern(tokens: frozenset[str]) -> re.Pattern[str] | None:
+    """Compile a word-boundary regex for non-email PII tokens (e.g. usernames)."""
+    non_email = sorted((tok for tok in tokens if tok and "@" not in tok), key=len, reverse=True)
+    if not non_email:
+        return None
+    joined = "|".join(re.escape(tok) for tok in non_email)
+    return re.compile(rf"(?<!\w)(?:{joined})(?!\w)", re.IGNORECASE)
 
 
 def _redact_audit_details(
@@ -80,6 +140,8 @@ def _redact_audit_details(
     *,
     known_pii: frozenset[str],
     redact_all_pii_keys: bool = True,
+    _token_pattern: re.Pattern[str] | None = None,
+    _pattern_computed: bool = False,
 ) -> tuple[Any, bool]:
     """Recursively redact PII keys and known user identifiers inside ``AuditLog.details`` (P0-C2 12.2 + P1 R0-17).
 
@@ -89,6 +151,9 @@ def _redact_audit_details(
     target/subject), only leaves matching ``known_pii`` are redacted so the
     acting admin's unrelated metadata is preserved.
     """
+    if not _pattern_computed:
+        _token_pattern = _build_non_email_token_pattern(known_pii)
+        _pattern_computed = True
     if isinstance(value, dict):
         changed = False
         out: dict[str, Any] = {}
@@ -102,6 +167,8 @@ def _redact_audit_details(
                 v,
                 known_pii=known_pii,
                 redact_all_pii_keys=redact_all_pii_keys,
+                _token_pattern=_token_pattern,
+                _pattern_computed=True,
             )
             if child_changed:
                 changed = True
@@ -115,6 +182,8 @@ def _redact_audit_details(
                 item,
                 known_pii=known_pii,
                 redact_all_pii_keys=redact_all_pii_keys,
+                _token_pattern=_token_pattern,
+                _pattern_computed=True,
             )
             if child_changed:
                 changed = True
@@ -122,7 +191,11 @@ def _redact_audit_details(
         return out_list, changed
     if isinstance(value, str) and value and known_pii:
         lowered = value.lower()
-        if lowered in known_pii or any(token in lowered for token in known_pii if "@" in token):
+        if (
+            lowered in known_pii
+            or any(token in lowered for token in known_pii if "@" in token)
+            or (_token_pattern is not None and _token_pattern.search(value) is not None)
+        ):
             return _REDACTED, True
     return value, False
 
@@ -632,70 +705,157 @@ class GDPRService:
             guarantee=AuditGuarantee.BEST_EFFORT,
         )
 
-    async def _scrub_audit_logs_for_users(
+    async def _discover_participating_audit_tenants(
+        self,
+        user_ids: set[int],
+    ) -> dict[int, set[UUID]]:
+        """Find tenants where erased users authored or were subject of existing AuditLog rows.
+
+        Covers historical workspaces where a user's ``TenantMembership`` was already
+        removed prior to erasure without exposing unrelated tenants that happen to
+        hold a homonymous per-tenant ``username``.
+        """
+        user_id_strs = {str(uid): uid for uid in user_ids}
+        stmt = (
+            select(AuditLog.tenant_id, AuditLog.user_id, AuditLog.entity_type, AuditLog.entity_id)
+            .where(
+                or_(
+                    AuditLog.user_id.in_(user_ids),
+                    and_(AuditLog.entity_type == "user", AuditLog.entity_id.in_(list(user_id_strs))),
+                )
+            )
+            .distinct()
+        )
+        rows = (await self.db.execute(stmt)).all()
+        discovered: dict[int, set[UUID]] = {}
+        for row_tid, row_uid, row_etype, row_eid in rows:
+            if row_tid is None:
+                continue
+            if row_uid in user_ids:
+                discovered.setdefault(row_uid, set()).add(row_tid)
+            if row_etype == "user" and row_eid in user_id_strs:
+                discovered.setdefault(user_id_strs[row_eid], set()).add(row_tid)
+        return discovered
+
+    async def _scrub_audit_logs_chunk(
         self,
         *,
-        user_identities: Sequence[tuple[int, str, str]],
-        actor_ref: str | None = None,
+        user_identities: Sequence[tuple[int, str, str] | tuple[int, str, str, Iterable[UUID]]],
+        default_scoped_tenants: frozenset[UUID],
+        seen_audit_ids: set[UUID],
     ) -> int:
-        """Keyset-paginated cross-tenant audit_logs PII scrub for one or more users (Wave 2 P2-22 / R1-72)."""
-        if not user_identities:
-            return 0
-        user_ids = {uid for uid, _email, _username in user_identities}
-        user_id_strs = [str(uid) for uid in user_ids]
-        known_pii = frozenset(
-            val.lower()
-            for _uid, email, username in user_identities
-            for val in (email, username)
-            if val
-        )
-        audit_predicates: list[ColumnElement[bool]] = [
-            AuditLog.user_id.in_(user_ids),
-            and_(AuditLog.entity_type == "user", AuditLog.entity_id.in_(user_id_strs)),
-        ]
-        for token in sorted(known_pii):
-            escaped = token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            audit_predicates.append(cast(AuditLog.details, String).ilike(f"%{escaped}%", escape="\\"))
+        """Execute one keyset-paginated scrub pass for a bounded chunk of user identities."""
+        user_ids: set[int] = set()
+        global_emails: set[str] = set()
+        author_usernames: dict[int, str] = {}
+        usernames_by_tenant: dict[UUID, set[str]] = {}
 
+        for entry in user_identities:
+            if len(entry) == 4:
+                uid, email, username, entry_tenants = entry
+                user_tenants = frozenset(entry_tenants)
+            else:
+                uid, email, username = entry
+                user_tenants = default_scoped_tenants
+            user_ids.add(uid)
+            if email:
+                global_emails.add(email.lower())
+            if username:
+                uname_lower = username.lower()
+                author_usernames[uid] = uname_lower
+                for tid in user_tenants:
+                    usernames_by_tenant.setdefault(tid, set()).add(uname_lower)
+
+        global_email_pii = frozenset(global_emails)
+        pattern_cache: dict[frozenset[str], re.Pattern[str] | None] = {}
         audit_logs_anonymized = 0
         audit_batch_size = _AUDIT_ANONYMIZE_BATCH_SIZE
         last_audit_id: UUID | None = None
+
+        if author_usernames:
+            participating = await self._discover_participating_audit_tenants(user_ids)
+            for uid, tids in participating.items():
+                uname = author_usernames.get(uid)
+                if uname:
+                    for tid in tids:
+                        usernames_by_tenant.setdefault(tid, set()).add(uname)
+
+        audit_predicates = _build_audit_scrub_predicates(
+            user_ids=user_ids,
+            global_email_pii=global_email_pii,
+            usernames_by_tenant=usernames_by_tenant,
+        )
+
+        while True:
+            batch_stmt = select(AuditLog).where(or_(*audit_predicates))
+            if last_audit_id is not None:
+                batch_stmt = batch_stmt.where(AuditLog.id > last_audit_id)
+            batch_stmt = batch_stmt.order_by(AuditLog.id.asc()).limit(audit_batch_size)
+            audit_rows = list((await self.db.execute(batch_stmt)).scalars().all())
+            if not audit_rows:
+                break
+            for audit_row in audit_rows:
+                is_author = audit_row.user_id in user_ids
+                row_changed = False
+                if is_author and (audit_row.ip_address is not None or audit_row.user_agent is not None):
+                    audit_row.ip_address = None
+                    audit_row.user_agent = None
+                    row_changed = True
+                if audit_row.details is not None:
+                    row_known_pii = _resolve_row_pii_tokens(
+                        audit_row,
+                        is_author=is_author,
+                        global_email_pii=global_email_pii,
+                        author_usernames=author_usernames,
+                        usernames_by_tenant=usernames_by_tenant,
+                    )
+                    if row_known_pii not in pattern_cache:
+                        pattern_cache[row_known_pii] = _build_non_email_token_pattern(row_known_pii)
+                    redacted_details, changed = _redact_audit_details(
+                        audit_row.details,
+                        known_pii=row_known_pii,
+                        redact_all_pii_keys=is_author,
+                        _token_pattern=pattern_cache[row_known_pii],
+                        _pattern_computed=True,
+                    )
+                    if changed:
+                        audit_row.details = redacted_details
+                        row_changed = True
+                if row_changed and audit_row.id not in seen_audit_ids:
+                    seen_audit_ids.add(audit_row.id)
+                    audit_logs_anonymized += 1
+            await self.db.flush()
+            last_audit_id = audit_rows[-1].id
+            if len(audit_rows) < audit_batch_size:
+                break
+        return audit_logs_anonymized
+
+    async def _scrub_audit_logs_for_users(
+        self,
+        *,
+        user_identities: Sequence[tuple[int, str, str] | tuple[int, str, str, Iterable[UUID]]],
+        scoped_tenant_ids: Iterable[UUID] | None = None,
+        actor_ref: str | None = None,
+    ) -> int:
+        """Keyset-paginated cross-tenant audit_logs PII scrub chunked by identity count (P0-5 + P1-10)."""
+        if not user_identities:
+            return 0
+        default_scoped_tenants = frozenset(scoped_tenant_ids or ())
+        seen_audit_ids: set[UUID] = set()
+        total_anonymized = 0
         async with bypass_rls(
             self.db,
             reason="GDPR Art. 17 cross-tenant audit log PII erasure",
             user_id=actor_ref,
         ):
-            while True:
-                batch_stmt = select(AuditLog).where(or_(*audit_predicates))
-                if last_audit_id is not None:
-                    batch_stmt = batch_stmt.where(AuditLog.id > last_audit_id)
-                batch_stmt = batch_stmt.order_by(AuditLog.id.asc()).limit(audit_batch_size)
-                audit_rows = list((await self.db.execute(batch_stmt)).scalars().all())
-                if not audit_rows:
-                    break
-                for audit_row in audit_rows:
-                    is_author = audit_row.user_id in user_ids
-                    row_changed = False
-                    if is_author:
-                        audit_row.ip_address = None
-                        audit_row.user_agent = None
-                        row_changed = True
-                    if audit_row.details is not None:
-                        redacted_details, changed = _redact_audit_details(
-                            audit_row.details,
-                            known_pii=known_pii,
-                            redact_all_pii_keys=is_author,
-                        )
-                        if changed:
-                            audit_row.details = redacted_details
-                            row_changed = True
-                    if row_changed:
-                        audit_logs_anonymized += 1
-                await self.db.flush()
-                last_audit_id = audit_rows[-1].id
-                if len(audit_rows) < audit_batch_size:
-                    break
-        return audit_logs_anonymized
+            for start in range(0, len(user_identities), _AUDIT_SCRUB_IDENTITY_CHUNK_SIZE):
+                chunk = user_identities[start : start + _AUDIT_SCRUB_IDENTITY_CHUNK_SIZE]
+                total_anonymized += await self._scrub_audit_logs_chunk(
+                    user_identities=chunk,
+                    default_scoped_tenants=default_scoped_tenants,
+                    seen_audit_ids=seen_audit_ids,
+                )
+        return total_anonymized
 
     async def anonymize_user(
         self,
@@ -877,6 +1037,7 @@ class GDPRService:
             if _skip_audit_scrub
             else await self._scrub_audit_logs_for_users(
                 user_identities=[(user_id, old_email, old_username)],
+                scoped_tenant_ids={tenant_id, *extra_tenant_ids},
                 actor_ref=actor_ref,
             )
         )
@@ -1153,10 +1314,12 @@ class GDPRService:
                 (await self.db.execute(select(User).where(User.tenant_id == tenant_id))).scalars().all()
             )
             users_anonymized = 0
-            offboarded_user_identities: list[tuple[int, str, str]] = []
+            offboarded_user_identities: list[tuple[int, str, str, frozenset[UUID]]] = []
             for u in users:
                 if not u.is_deleted or not u.email.endswith("@anonymized.invalid"):
-                    offboarded_user_identities.append((u.id, u.email, u.username))
+                    old_email = u.email
+                    old_username = u.username
+                    before_len = len(deferred_side_effects)
                     await self.anonymize_user(
                         user_id=u.id,
                         tenant_id=tenant_id,
@@ -1166,10 +1329,19 @@ class GDPRService:
                         _deferred_side_effects=deferred_side_effects,
                         _skip_audit_scrub=True,
                     )
+                    user_extra_tids: list[UUID] = (
+                        deferred_side_effects[-1].get("extra_tenant_ids", [])
+                        if len(deferred_side_effects) > before_len
+                        else []
+                    )
+                    offboarded_user_identities.append(
+                        (u.id, old_email, old_username, frozenset({tenant_id, *user_extra_tids}))
+                    )
                     users_anonymized += 1
 
+            audit_logs_anonymized = 0
             if offboarded_user_identities:
-                await self._scrub_audit_logs_for_users(
+                audit_logs_anonymized = await self._scrub_audit_logs_for_users(
                     user_identities=offboarded_user_identities,
                     actor_ref=actor_ref,
                 )
@@ -1311,6 +1483,7 @@ class GDPRService:
                 "invitations_removed": invitations_removed,
                 "billing_records_retained": billing_retained,
                 "audit_logs_retained": audit_retained,
+                "audit_logs_anonymized": audit_logs_anonymized,
             },
             guarantee=AuditGuarantee.BEST_EFFORT,
         )
@@ -1324,6 +1497,7 @@ class GDPRService:
             "invitations_removed": invitations_removed,
             "billing_records_retained": billing_retained,
             "audit_logs_retained": audit_retained,
+            "audit_logs_anonymized": audit_logs_anonymized,
         }
 
 

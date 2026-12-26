@@ -104,11 +104,11 @@ _ip_status_l1_seam = L1Cache(
 )
 
 
-def _canonical_ip(ip_address: str) -> str:
-    """Normalize IPv4/IPv6/IPv4-mapped addresses to one canonical key form (Wave 1 P1-7 / R2-41)."""
-    from src.app.core.utils.ip_utils import sanitize_ip_for_db
+def _canonical_ip(ip_address: object) -> str:
+    """Normalize IPv4/IPv6/IPv4-mapped addresses to one canonical key form (Wave 1 P1-7 / P2-1)."""
+    from src.app.core.utils.ip_utils import canonicalize_ip_key
 
-    return sanitize_ip_for_db(ip_address) or ip_address.strip()
+    return canonicalize_ip_key(ip_address)
 
 
 def invalidate_ip_status_cache(ip_address: str | None = None) -> None:

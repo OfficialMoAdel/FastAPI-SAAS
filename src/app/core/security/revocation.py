@@ -19,6 +19,7 @@ from src.app.core.security.token_blacklist_cache import (
 )
 from src.app.core.security.verification import (
     _db_fallback_tenantless_clean_cache,
+    bump_tenantless_clean_epoch,
     subject_log_ref,
 )
 
@@ -26,13 +27,15 @@ _jwt_logger = get_logger("src.app.core.security.jwt_service")
 
 
 def _evict_tenantless_clean_cache(jti: str | None, token: str) -> None:
-    """Drop negative DB-fallback memoization entries on revocation (Wave 2 P2-4 / R1-50)."""
+    """Bump epoch and drop negative DB-fallback memoization entries on revocation (Wave 2 P2-4 / P0-4)."""
+    bump_tenantless_clean_epoch()
     clean_cache = _jwt_svc_attr(
         "_db_fallback_tenantless_clean_cache", _db_fallback_tenantless_clean_cache
     )
     if jti:
         clean_cache.pop(jti, None)
     clean_cache.pop(token, None)
+
 
 # Postgres SQLSTATE (23505) and SQLite fallback marker for unique-index duplicate detection.
 _UNIQUE_VIOLATION_SQLSTATE = "23505"
@@ -90,6 +93,7 @@ async def blacklist_tokens(
 
     tokens_for_cache: list[tuple[str, datetime]] = []
     staged_rows: list[Any] = []
+    evict_targets: list[tuple[str | None, str]] = []
     tokens_and_payloads = [
         (access_token, access_payload),
         (refresh_token, refresh_payload),
@@ -108,6 +112,7 @@ async def blacklist_tokens(
             exp_timestamp = payload.get("exp")
             jti = payload.get("jti")
             tenant_id = payload.get("tenant_id")
+            evict_targets.append((jti, token))
             _evict_tenantless_clean_cache(jti, token)
 
             if exp_timestamp is not None:
@@ -174,8 +179,16 @@ async def blacklist_tokens(
         finally:
             if tokens_for_cache:
                 await add_many_fn(tokens_for_cache)
+            # Re-evict and bump epoch AFTER DB commit + Redis write so any read
+            # that completed between the pre-commit eviction and commit is purged.
+            for target_jti, target_token in evict_targets:
+                _evict_tenantless_clean_cache(target_jti, target_token)
     elif tokens_for_cache:
-        await add_many_fn(tokens_for_cache)
+        try:
+            await add_many_fn(tokens_for_cache)
+        finally:
+            for target_jti, target_token in evict_targets:
+                _evict_tenantless_clean_cache(target_jti, target_token)
 
 
 async def blacklist_token(token: str, db: AsyncSession, payload: dict[str, Any] | None = None) -> None:
@@ -201,33 +214,38 @@ async def blacklist_token(token: str, db: AsyncSession, payload: dict[str, Any] 
             expires_at = datetime.fromtimestamp(exp_timestamp, tz=UTC)
             cache_key = f"jti:{jti}" if jti else token
             try:
-                if not tenant_id:
-                    tenant_id = await resolve_tenant_fn(payload, db)
-                if tenant_id:
-                    if isinstance(tenant_id, str):
-                        tenant_id = UUID(tenant_id)
-                    db.add(blacklist_model(token=cache_key, expires_at=expires_at, tenant_id=tenant_id))
-                    await db.commit()
-                else:
-                    log.warning("Could not determine tenant_id for token blacklisting, using Redis fallback")
-            except IntegrityError as exc:
-                if _is_duplicate_blacklist_violation(exc):
-                    await db.rollback()
-                    log.info("Token already blacklisted in DB (IntegrityError)")
-                else:
+                try:
+                    if not tenant_id:
+                        tenant_id = await resolve_tenant_fn(payload, db)
+                    if tenant_id:
+                        if isinstance(tenant_id, str):
+                            tenant_id = UUID(tenant_id)
+                        db.add(blacklist_model(token=cache_key, expires_at=expires_at, tenant_id=tenant_id))
+                        await db.commit()
+                    else:
+                        log.warning("Could not determine tenant_id for token blacklisting, using Redis fallback")
+                except IntegrityError as exc:
+                    if _is_duplicate_blacklist_violation(exc):
+                        await db.rollback()
+                        log.info("Token already blacklisted in DB (IntegrityError)")
+                    else:
+                        await db.rollback()
+                        log.error(
+                            "DB blacklist insert hit a constraint that is not the duplicate-token index",
+                            error=str(exc),
+                        )
+                        raise
+                except Exception as e:
                     await db.rollback()
                     log.error(
-                        "DB blacklist insert hit a constraint that is not the duplicate-token index",
-                        error=str(exc),
+                        "DB blacklist insert failed; still writing the Redis revocation",
+                        error=str(e),
                     )
-                    raise
-            except Exception as e:
-                await db.rollback()
-                log.error(
-                    "DB blacklist insert failed; still writing the Redis revocation",
-                    error=str(e),
-                )
-            await add_one_fn(cache_key, expires_at)
+                await add_one_fn(cache_key, expires_at)
+            finally:
+                # Re-evict and bump epoch AFTER DB commit + Redis write so no
+                # concurrent fallback read can leave a stale clean entry behind.
+                _evict_tenantless_clean_cache(jti, token)
     except JWTError as e:
         log.warning("Skipping blacklist for invalid token", error=str(e))
 

@@ -215,13 +215,14 @@ class LogSanitizer:
         return sanitized
 
     @classmethod
-    def _redact_scalar(cls, value: Any, _depth: int = 0, _max_depth: int = 10) -> Any:
-        """Redact a scalar leaf under a sensitive key (P1 R1-58 + Wave 2 P2-5 / R1-52).
+    def _redact_scalar(cls, value: Any) -> Any:
+        """Redact a scalar leaf under a sensitive key (P1 R1-58 + Wave 2 P2-5 + P2-14).
 
         Preserves specific pattern masks (e.g. ``[JWT_TOKEN]``) only when a
         pattern actually matched. For ``bytes``, decode strictly as UTF-8 first
         so invalid UTF-8 binary secrets cannot bypass redaction via
-        ``errors="replace"`` changing the bytes.
+        ``errors="replace"`` changing the bytes (returns ``bytes`` on pattern
+        match and ``"[REDACTED]"`` str otherwise).
         """
         if isinstance(value, str):
             cleaned = cls.sanitize_message(value)
@@ -261,7 +262,7 @@ class LogSanitizer:
             return tuple(cls._redact_sensitive_value(item, _depth + 1, _max_depth) for item in value)
         if isinstance(value, set | frozenset):
             return type(value)(cls._redact_sensitive_value(item, _depth + 1, _max_depth) for item in value)
-        return cls._redact_scalar(value, _depth, _max_depth)
+        return cls._redact_scalar(value)
 
     @classmethod
     def sanitize_dict(cls, data: dict[str, Any], _depth: int = 0, _max_depth: int = 10) -> dict[str, Any]:
@@ -290,7 +291,7 @@ class LogSanitizer:
                 if isinstance(value, dict | list | tuple | set | frozenset):
                     sanitized[key] = cls._redact_sensitive_value(value, _depth + 1, _max_depth)
                 else:
-                    sanitized[key] = cls._redact_scalar(value, _depth, _max_depth)
+                    sanitized[key] = cls._redact_scalar(value)
                 continue
             sanitized[key] = cls.sanitize_value(value, _depth, _max_depth)
 

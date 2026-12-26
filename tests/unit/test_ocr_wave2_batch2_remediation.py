@@ -90,8 +90,22 @@ async def test_wave2_p2_8_refund_updated_validates_id_currency_owner_and_delta_d
     async def _fake_ctx(_t: Any):
         yield fake_db
 
+    from src.app.modules.billing.models import BillingRecord
+
+    delta_row = BillingRecord(
+        tenant_id=tid,
+        user_id=5,
+        user_subscription_id=9,
+        stripe_payment_intent_id="pi_unseen",
+        stripe_invoice_id=None,
+        stripe_refund_id=None,
+        amount_cents=-500,
+        currency="eur",
+        status="refunded",
+        description="Refund processed for charge ch_1",
+    )
     delta_res = MagicMock()
-    delta_res.scalar_one.return_value = -500
+    delta_res.scalars.return_value.all.return_value = [delta_row]
     create_spy = AsyncMock()
     with (
         patch(
@@ -108,6 +122,8 @@ async def test_wave2_p2_8_refund_updated_validates_id_currency_owner_and_delta_d
     ):
         await handle_refund_updated(ev_missing_owner)
     create_spy.assert_not_awaited()
+    assert delta_row.stripe_refund_id == "re_3"
+    assert delta_row.amount_cents == -500
 
 
 # ---------------------------------------------------------------------------
@@ -287,7 +303,8 @@ async def test_wave2_p2_13_batch_rbac_invalidation_isolates_gen_counter_error() 
     with patch("src.app.core.redis_provider.get_redis", return_value=fake_redis):
         await rbac_deps.invalidate_users_permissions_cache_batch([1, 2], tid)
 
-    assert len(deleted_keys) == 2
+    assert len(deleted_keys) == 4
+    assert any(":gen" in k for k in deleted_keys)
     assert len(published) == 2
 
 

@@ -81,6 +81,7 @@ class GDPRTenantOffboardResponse(BaseModel):
     invitations_removed: int
     billing_records_retained: int
     audit_logs_retained: int
+    audit_logs_anonymized: int = 0
 
 
 __all__ = [

@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
+from urllib.parse import urlparse
 
 from src.app.core.logger import get_logger
 
@@ -177,23 +178,36 @@ class EnvironmentValidator:
                     )
                 )
 
-            # Wave 1 P1-3 (R2-37): Validate FRONTEND_URL at boot in staging/production
+            # Wave 1 P1-3 (R2-37) + P1-2: Validate FRONTEND_URL at boot in staging/production
             # so token-link flows (password reset, magic link, verification, invites)
-            # fail fast at startup instead of turning into request-time 500s / oracles.
+            # fail fast at startup instead of turning into localhost links or request-time 500s.
             raw_frontend_url = os.getenv("FRONTEND_URL")
             frontend_url = (
                 raw_frontend_url.strip()
                 if raw_frontend_url is not None
                 else (_settings.app.FRONTEND_URL or "").strip()
             )
-            if not frontend_url or not frontend_url.startswith(("http://", "https://")):
+            default_frontend = str(_settings.app.model_fields["FRONTEND_URL"].default or "").strip().rstrip("/")
+            is_builtin_default = raw_frontend_url is None and frontend_url.rstrip("/") == default_frontend
+            parsed_frontend = urlparse(frontend_url) if frontend_url else None
+            frontend_host = (parsed_frontend.hostname or "").lower() if parsed_frontend is not None else ""
+            is_local_host = frontend_host in ("localhost", "127.0.0.1", "::1")
+            if (
+                not frontend_url
+                or is_builtin_default
+                or parsed_frontend is None
+                or parsed_frontend.scheme not in ("http", "https")
+                or not parsed_frontend.netloc
+                or not frontend_host
+                or is_local_host
+            ):
                 results.append(
                     ValidationResult(
                         key="FRONTEND_URL",
                         severity=ValidationSeverity.ERROR,
                         message=(
-                            f"FRONTEND_URL must be configured as an http(s) URL in {env_name} "
-                            "deployments for auth and notification token links"
+                            f"FRONTEND_URL must be configured as a non-local http(s) URL with a valid host "
+                            f"in {env_name} deployments for auth and notification token links"
                         ),
                     )
                 )

@@ -28,8 +28,21 @@ _db_fallback_cache: TTLCache[str, bool] = TTLCache(maxsize=10000, ttl=300)
 # (e.g. superuser tokens without tenant_id) during Redis outages so bursts do
 # not insert an rls_audit_log row on every single request.
 _db_fallback_tenantless_clean_cache: TTLCache[str, bool] = TTLCache(maxsize=4096, ttl=5.0)
+_tenantless_clean_epoch: int = 0
 _in_flight_db_checks: dict[str, asyncio.Task[bool]] = {}
 _db_fallback_lock = asyncio.Lock()
+
+
+def get_tenantless_clean_epoch() -> int:
+    """Return the process-local invalidation epoch for tenant-less DB fallback memoization."""
+    return _tenantless_clean_epoch
+
+
+def bump_tenantless_clean_epoch() -> int:
+    """Advance the tenant-less clean-cache epoch so in-flight DB reads skip stale negative memoization."""
+    global _tenantless_clean_epoch
+    _tenantless_clean_epoch += 1
+    return _tenantless_clean_epoch
 
 # Singleflight deduplication for token_version DB lookups on Redis miss.
 _in_flight_token_version: dict[str, asyncio.Task[int | None]] = {}
@@ -114,6 +127,10 @@ async def _check_db_fallback(
                     from src.app.core.db.database import local_session
                     from src.app.core.db.rls import bypass_rls, rls_context
 
+                    # Snapshot the invalidation epoch BEFORE reading DB so any
+                    # revocation that lands while this singleflight query is in
+                    # flight prevents stale negative memoization for all waiters.
+                    epoch_before = _tenantless_clean_epoch
                     async with local_session() as session:
                         scope_cm = (
                             rls_context(session, resolved_tenant_id)
@@ -126,7 +143,9 @@ async def _check_db_fallback(
                                 _is_bl = await crud.exists(session, token=f"jti:{jti}")
                             if not _is_bl:
                                 _is_bl = await crud.exists(session, token=token)
-                            return _is_bl
+                    if not _is_bl and resolved_tenant_id is None and _tenantless_clean_epoch == epoch_before:
+                        tenantless_clean_cache[cache_key] = True
+                    return _is_bl
 
                 task = asyncio.create_task(_check_db())
                 in_flight[cache_key] = task
@@ -152,8 +171,6 @@ async def _check_db_fallback(
             if is_blacklisted:
                 fallback_cache[cache_key] = True
                 tenantless_clean_cache.pop(cache_key, None)
-            elif resolved_tenant_id is None:
-                tenantless_clean_cache[cache_key] = True
             return is_blacklisted
         finally:
             async with lock:
@@ -376,6 +393,8 @@ __all__ = [
     "_parse_prefetched_cached_version",
     "_token_version_lock",
     "_verify_decoded_token",
+    "bump_tenantless_clean_epoch",
+    "get_tenantless_clean_epoch",
     "is_token_revoked",
     "subject_log_ref",
     "verify_refresh_token_preflighted",

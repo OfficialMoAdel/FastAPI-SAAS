@@ -267,11 +267,11 @@ class CircuitBreakerRegistry:
 
         Returns
         -------
-            True if reset successful, False if circuit breaker not found
+            True if reset successful, False if circuit breaker not found or ``name`` is a reserved token
         """
-        # Wave 2 P2-12 (R1-51): Reject reserved wire tokens so a path parameter
+        # Wave 2 P2-12 (R1-51) + P2-2: Reject reserved wire tokens so a path parameter
         # matching the reset-all sentinel can never fan out reset_all_local().
-        if not name or name in ("*", _RESET_ALL_TOKEN):
+        if is_reserved_reset_token(name):
             return False
 
         spec = self._breakers.get(name)
@@ -377,6 +377,11 @@ _registry: CircuitBreakerRegistry | None = None
 # flushing so Redis blips or path params never close OPEN breakers fleet-wide.
 _CIRCUIT_BREAKER_RESET_CHANNEL = "circuit_breaker:reset"
 _RESET_ALL_TOKEN = "__circuit_breaker_reset_all__"
+
+
+def is_reserved_reset_token(name: str) -> bool:
+    """Return True when ``name`` is empty or matches a reserved Pub/Sub reset control token."""
+    return not name or name in ("*", _RESET_ALL_TOKEN)
 
 
 def _on_circuit_breaker_reset_message(payload: str) -> None:

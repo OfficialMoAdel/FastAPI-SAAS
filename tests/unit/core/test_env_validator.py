@@ -62,7 +62,10 @@ class TestEnvironmentValidator:
     def test_check_production_settings(self, mock_env):
         """Test production settings validation."""
         # Test DEBUG enabled in production
-        with mock.patch.dict(os.environ, {"ENVIRONMENT": "production", "DEBUG": "true"}):
+        with mock.patch.dict(
+            os.environ,
+            {"ENVIRONMENT": "production", "DEBUG": "true", "FRONTEND_URL": "https://app.example.com"},
+        ):
             results = EnvironmentValidator._check_production_settings()
             assert len(results) == 1
             assert results[0].key == "DEBUG"
@@ -70,7 +73,10 @@ class TestEnvironmentValidator:
             assert results[0].severity == ValidationSeverity.ERROR
 
         # Test DEBUG disabled in production
-        with mock.patch.dict(os.environ, {"ENVIRONMENT": "production", "DEBUG": "false"}):
+        with mock.patch.dict(
+            os.environ,
+            {"ENVIRONMENT": "production", "DEBUG": "false", "FRONTEND_URL": "https://app.example.com"},
+        ):
             results = EnvironmentValidator._check_production_settings()
             assert len(results) == 0
 
@@ -129,6 +135,7 @@ class TestEnvironmentValidator:
             "POSTGRES_PASSWORD": "StrongDBPassword123!",
             "ENVIRONMENT": "production",
             "DEBUG": "false",
+            "FRONTEND_URL": "https://app.example.com",
             "AI_ENABLED": "false",  # Disable AI to avoid Ollama connectivity check
         }
 

@@ -66,9 +66,26 @@ def sanitize_ip_for_db(ip: object) -> str | None:
     proxy headers) and non-string payloads return ``None`` instead of triggering
     ``AttributeError`` or ``asyncpg.DataError`` on ``INET`` columns.
     """
+    if isinstance(ip, ipaddress.IPv4Address | ipaddress.IPv6Address):
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped.compressed
+        return ip.compressed
     if not isinstance(ip, str) or not ip:
         return None
     return _normalize_ip(ip)
+
+
+def canonicalize_ip(ip: object) -> str | None:
+    """Return canonical IPv4/IPv6 representation (unwrapping IPv4-mapped IPv6), or ``None`` if invalid."""
+    return sanitize_ip_for_db(ip)
+
+
+def canonicalize_ip_key(ip: object) -> str:
+    """Return canonical IP string for cache/Redis keys, falling back safely for non-IP/non-str inputs."""
+    canonical = sanitize_ip_for_db(ip)
+    if canonical is not None:
+        return canonical
+    return ip.strip() if isinstance(ip, str) else str(ip)
 
 
 @lru_cache(maxsize=2048)

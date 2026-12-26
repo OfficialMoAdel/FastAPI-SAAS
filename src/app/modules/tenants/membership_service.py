@@ -30,7 +30,7 @@ from src.app.modules.tenants.models import Tenant, TenantMembership
 from src.app.modules.tiers.models import Tier
 from src.app.modules.users import InvalidationReason, User
 from src.app.modules.users.session_invalidation import invalidate_user_sessions
-from src.app.shared.exceptions import DuplicateError, ForbiddenError, ModelNotFoundError
+from src.app.shared.exceptions import DuplicateError, ForbiddenError, ModelNotFoundError, UnauthorizedError
 
 logger = get_logger(__name__)
 
@@ -596,8 +596,12 @@ class TenantMembershipService:
         target_tenant_id: UUID,
         auth_time: float | None = None,
         session_id: str | None = None,
+        absolute_exp: float | None = None,
     ) -> dict[str, Any]:
         """Verify active membership in ``target_tenant_id`` and mint a scoped access token."""
+        now_ts = datetime.now(UTC).timestamp()
+        if absolute_exp is not None and absolute_exp <= now_ts:
+            raise UnauthorizedError("Session has reached its maximum duration; please sign in again.")
         async with bypass_rls(self.db, reason="Multi-org workspace switch verification"):
             user = (
                 await self.db.execute(
@@ -649,6 +653,7 @@ class TenantMembershipService:
                 ).scalar_one_or_none()
 
         expires_minutes = settings.crypt.ACCESS_TOKEN_EXPIRE_MINUTES
+        expires_seconds = int(expires_minutes) * 60
         token_claims: dict[str, Any] = {
             "sub": user.username,
             "tenant_id": str(target_tenant.id),
@@ -657,16 +662,23 @@ class TenantMembershipService:
         }
         if tier_name is not None:
             token_claims["tier_name"] = tier_name
-        # Wave 1 P1-8 (R1-65): Carry original interactive-login auth_time and
-        # session id across workspace switches so passwordless users retain
-        # step-up freshness and session continuity in the switched workspace.
+        # Wave 1 P1-8 (R1-65) + P0-6: Carry original interactive-login auth_time,
+        # session id, and absolute_exp across workspace switches so passwordless
+        # users retain step-up freshness while repeated switches cannot outlive
+        # MAX_SESSION_DURATION_DAYS.
         if auth_time is not None:
             token_claims["auth_time"] = auth_time
         if session_id:
             token_claims["sid"] = session_id
+        if absolute_exp is not None:
+            remaining_seconds = int(absolute_exp - datetime.now(UTC).timestamp())
+            if remaining_seconds <= 0:
+                raise UnauthorizedError("Session has reached its maximum duration; please sign in again.")
+            expires_seconds = min(expires_seconds, remaining_seconds)
+            token_claims["absolute_exp"] = absolute_exp
         access_token = await create_access_token(
             data=token_claims,
-            expires_delta=timedelta(minutes=expires_minutes),
+            expires_delta=timedelta(seconds=expires_seconds),
         )
 
         await audit(
@@ -682,7 +694,7 @@ class TenantMembershipService:
         return {
             "access_token": access_token,
             "token_type": "bearer",
-            "expires_in": int(expires_minutes) * 60,
+            "expires_in": expires_seconds,
             "tenant_id": target_tenant.id,
             "tenant_slug": target_tenant.slug,
             "tenant_name": target_tenant.name,

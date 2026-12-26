@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, delete, or_, select, text
@@ -29,9 +29,14 @@ from uuid6 import uuid7
 
 from src.app.core.db.database import Base
 from src.app.core.events.priority import EventPriority
+from src.app.core.json_utils import json_dumps, json_loads
 from src.app.core.logger import get_logger
+from src.app.core.security.encryption import DecryptionError
 from src.app.core.tenancy.context import get_current_tenant
 from src.app.core.tenancy.lifecycle import bind_tenant, fabricate_job_tenant, preserved_tenant
+
+if TYPE_CHECKING:
+    from src.app.core.security.encryption import CredentialEncryption
 
 logger = get_logger(__name__)
 
@@ -69,6 +74,7 @@ _SENSITIVE_CONTEXT_EXACT_KEYS: frozenset[str] = frozenset(
 )
 _SENSITIVE_CONTEXT_SUFFIXES: tuple[str, ...] = ("_token", "_secret")
 _ENCRYPTED_VALUE_MARKER = "__outbox_enc__"
+_ENCRYPTED_JSON_MARKER = "__outbox_enc_json__"
 _REDACTED_PLACEHOLDER = "[REDACTED]"
 
 
@@ -77,7 +83,7 @@ def _is_sensitive_context_key(key: str) -> bool:
     return lowered in _SENSITIVE_CONTEXT_EXACT_KEYS or lowered.endswith(_SENSITIVE_CONTEXT_SUFFIXES)
 
 
-def _resolve_outbox_encryptor() -> Any | None:
+def _resolve_outbox_encryptor() -> CredentialEncryption | None:
     """Resolve Fernet encryptor for outbox protection; fail-closed outside local."""
     from src.app.core.config import EnvironmentOption, settings
     from src.app.core.security.encryption import EncryptionError, get_encryption
@@ -101,7 +107,7 @@ def protect_outbox_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(context, dict):
         return protected
 
-    encryption: Any = None
+    encryption: CredentialEncryption | None = None
     encryption_checked = False
 
     def _encrypt_str(val: str) -> Any:
@@ -121,6 +127,25 @@ def protect_outbox_payload(payload: dict[str, Any]) -> dict[str, Any]:
         except EncryptionError as exc:
             raise ServiceUnavailableError("Failed to encrypt sensitive outbox payload.") from exc
 
+    def _encrypt_scalar_json(val: int | float) -> Any:
+        nonlocal encryption, encryption_checked
+        if not encryption_checked:
+            encryption = _resolve_outbox_encryptor()
+            encryption_checked = True
+        if encryption is None:
+            return val
+        from src.app.core.security.encryption import EncryptionError
+        from src.app.shared.exceptions import ServiceUnavailableError
+
+        try:
+            encoded = str(json_dumps(val, as_str=True))
+            return {
+                _ENCRYPTED_VALUE_MARKER: encryption.encrypt_column(encoded),
+                _ENCRYPTED_JSON_MARKER: True,
+            }
+        except EncryptionError as exc:
+            raise ServiceUnavailableError("Failed to encrypt sensitive outbox payload.") from exc
+
     def _walk(node: Any, *, under_sensitive: bool) -> Any:
         if isinstance(node, dict):
             if _ENCRYPTED_VALUE_MARKER in node:
@@ -134,6 +159,8 @@ def protect_outbox_payload(payload: dict[str, Any]) -> dict[str, Any]:
             return [_walk(item, under_sensitive=under_sensitive) for item in node]
         if under_sensitive and isinstance(node, str):
             return _encrypt_str(node)
+        if under_sensitive and isinstance(node, int | float) and not isinstance(node, bool):
+            return _encrypt_scalar_json(node)
         return node
 
     protected["context"] = _walk(context, under_sensitive=False)
@@ -147,18 +174,20 @@ def unprotect_outbox_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(context, dict):
         return unprotected
 
-    encryption: Any = None
+    encryption: CredentialEncryption | None = None
 
     def _walk(node: Any) -> Any:
         nonlocal encryption
         if isinstance(node, dict):
             enc_val = node.get(_ENCRYPTED_VALUE_MARKER)
-            if isinstance(enc_val, str) and len(node) == 1:
+            is_typed_json = node.get(_ENCRYPTED_JSON_MARKER) is True
+            if isinstance(enc_val, str) and (len(node) == 1 or (len(node) == 2 and is_typed_json)):
                 if encryption is None:
                     from src.app.core.security.encryption import get_encryption
 
                     encryption = get_encryption()
-                return encryption.decrypt_column(enc_val)
+                decrypted = encryption.decrypt_column(enc_val)
+                return json_loads(decrypted) if is_typed_json else decrypted
             return {k: _walk(v) for k, v in node.items()}
         if isinstance(node, list):
             return [_walk(item) for item in node]
@@ -440,8 +469,6 @@ async def drain_outbox_batch(
             row.payload = scrub_outbox_payload(row.payload or {})
             published += 1
         except Exception as exc:
-            from src.app.core.security.encryption import DecryptionError
-
             err_prefix = "payload_decrypt_failed: " if isinstance(exc, DecryptionError) else ""
             row.last_error = f"{err_prefix}{exc}"[:1000]
             if row.attempts >= row.max_attempts:
@@ -525,7 +552,12 @@ async def purge_published_outbox_events(
         )
         result = await db.execute(del_stmt)
         await db.commit()
-        removed = int(getattr(result, "rowcount", 0) or len(batch_ids))
+        rowcount = getattr(result, "rowcount", None)
+        removed = (
+            int(rowcount)
+            if isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount >= 0
+            else len(batch_ids)
+        )
         total_removed += removed
         if len(batch_ids) < effective_batch:
             break

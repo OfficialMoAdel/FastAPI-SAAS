@@ -22,7 +22,6 @@ context, delegates, and shapes the response. The core singletons
 service, not from here.
 """
 
-import ipaddress
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, status
@@ -56,13 +55,12 @@ SecurityServiceDep = Annotated[SecurityService, Depends(get_security_service)]
 
 def _canonicalize_ip_or_raise(ip_address: IPvAnyAddress | str) -> str:
     """Validate and canonicalize an IPv4/IPv6 input for both FastAPI and direct calls."""
-    try:
-        parsed = ipaddress.ip_address(str(ip_address).strip())
-    except ValueError as exc:
-        raise ValidationError(f"Invalid IP address format: {ip_address}") from exc
-    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
-        return parsed.ipv4_mapped.compressed
-    return parsed.compressed
+    from src.app.core.utils.ip_utils import canonicalize_ip
+
+    canonical = canonicalize_ip(ip_address)
+    if canonical is None:
+        raise ValidationError(f"Invalid IP address format: {ip_address}")
+    return canonical
 
 
 # ============================================================================

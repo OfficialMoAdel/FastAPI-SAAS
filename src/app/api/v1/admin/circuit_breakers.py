@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from src.app.api.deps import get_current_superuser
 from src.app.api.v1.admin._helpers import extract_actor_user_id
-from src.app.core.resilience.registry import get_registry
+from src.app.core.resilience.registry import get_registry, is_reserved_reset_token
 from src.app.core.utils.ip_utils import get_client_ip
 from src.app.modules.audit_logs.trail import SYSTEM_TENANT_ID, AuditGuarantee, audit
 from src.app.schemas.responses import (
@@ -109,9 +109,7 @@ async def reset_circuit_breaker(
     # broadcasts the reset to sibling workers that may hold a dynamic breaker.
     # Audit the fleet-wide broadcast BEFORE raising 404 so no destructive reset
     # goes unaudited.
-    from src.app.core.resilience.registry import _RESET_ALL_TOKEN
-
-    is_reserved_token = not name or name in ("*", _RESET_ALL_TOKEN)
+    is_reserved_token = is_reserved_reset_token(name)
     if success or not is_reserved_token:
         await audit(
             action="admin.circuit_breaker_reset",

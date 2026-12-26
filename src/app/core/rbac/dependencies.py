@@ -647,8 +647,14 @@ async def invalidate_users_permissions_cache_batch(user_ids: list[int], tenant_i
             )
             async with redis_client.pipeline(transaction=False) as del_pipe:
                 for user_id in user_ids:
+                    gen_key = _get_bitmask_gen_key(user_id, tenant_id)
                     bitmask_cache_key = _get_bitmask_cache_key(user_id, tenant_id)
                     del_pipe.delete(bitmask_cache_key)
+                    del_pipe.delete(gen_key)
+                    if hasattr(del_pipe, "incr"):
+                        del_pipe.incr(gen_key)
+                        if hasattr(del_pipe, "expire"):
+                            del_pipe.expire(gen_key, PERMISSIONS_CACHE_TTL * 2)
                 await del_pipe.execute()
     except Exception as e:
         # P2-1 (17.3): Re-raise Redis delete failures to match the documented

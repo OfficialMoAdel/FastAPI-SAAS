@@ -13,8 +13,8 @@ Handles:
 
 import asyncio
 from contextlib import aclosing
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -116,24 +116,28 @@ async def _delete_object_quietly(storage: ProfileImageStore, path: str, *, user_
 _DEFAULT_PREFS_UPDATED_AT = datetime(1970, 1, 1, tzinfo=UTC)
 
 
+@dataclass(frozen=True, slots=True)
+class _DefaultPreferencesRecord:
+    """Typed default projection mirroring ``UserPreferences`` columns for no-row GETs (P2-12)."""
+
+    preferences: dict[str, Any] | None = None
+    email_notifications_enabled: bool = True
+    push_notifications_enabled: bool = True
+    disabled_notification_types: list[str] = field(default_factory=list)
+    quiet_hours_enabled: bool = False
+    quiet_hours_start: str | None = None
+    quiet_hours_end: str | None = None
+    updated_at: datetime = _DEFAULT_PREFS_UPDATED_AT
+
+
 def _default_preferences_response() -> dict[str, Any]:
-    """Build the default response via ``_build_preferences_response`` (Wave 2 P2-17 / R2-50 / R2-27).
+    """Build the default response via ``_build_preferences_response`` (Wave 2 P2-17 / P2-12).
 
     Uses one single owner for alias/column projection and a deterministic UTC
     epoch sentinel instead of fabricating a changing ``datetime.now(UTC)`` on
     every read-only GET when no DB row exists yet.
     """
-    default_record = SimpleNamespace(
-        preferences=None,
-        email_notifications_enabled=True,
-        push_notifications_enabled=True,
-        disabled_notification_types=[],
-        quiet_hours_enabled=False,
-        quiet_hours_start=None,
-        quiet_hours_end=None,
-        updated_at=_DEFAULT_PREFS_UPDATED_AT,
-    )
-    return _build_preferences_response(default_record)
+    return _build_preferences_response(_DefaultPreferencesRecord())
 
 
 def _build_preferences_response(prefs: Any) -> dict[str, Any]:

@@ -105,11 +105,11 @@ async def _nonce_was_claimed(redis_client: Any, nonce: str) -> bool:
     return type(result) is int and result == 1
 
 
-def _canonical_ip(client_ip: str) -> str:
-    """Normalize IPv4/IPv6/IPv4-mapped addresses across all auto-ban paths (Wave 1 P1-7 / R2-42)."""
-    from src.app.core.utils.ip_utils import sanitize_ip_for_db
+def _canonical_ip(client_ip: object) -> str:
+    """Normalize IPv4/IPv6/IPv4-mapped addresses across all auto-ban paths (Wave 1 P1-7 / P2-1)."""
+    from src.app.core.utils.ip_utils import canonicalize_ip_key
 
-    return sanitize_ip_for_db(client_ip) or client_ip.strip()
+    return canonicalize_ip_key(client_ip)
 
 
 def _ban_cache_key(client_ip: str) -> str:
@@ -1117,11 +1117,12 @@ async def get_violation_stats(client_ip: str | None = None) -> ViolationTotals |
 
     try:
         if client_ip:
-            # Get specific IP stats
-            key = VIOLATIONS_KEY_PREFIX.format(ip=client_ip)
+            # Get specific IP stats using the same canonical form written by increment_violations.
+            canonical_ip = _canonical_ip(client_ip)
+            key = VIOLATIONS_KEY_PREFIX.format(ip=canonical_ip)
             count = await redis_client.get(key)
             return {
-                "ip": client_ip,
+                "ip": canonical_ip,
                 "violations": int(count) if count else 0,
             }
 

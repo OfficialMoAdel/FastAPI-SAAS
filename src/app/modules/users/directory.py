@@ -99,11 +99,9 @@ class UserDirectory:
             exclude_revoked_membership=True,
         )
         if not user_with_tier:
-            # Wave 2 P2-6 (R1-73): Evict any lingering cache entry for this
-            # identifier when DB confirms the user is absent or membership-revoked.
-            from src.app.core.cache.client import cache_client
-
-            await cache_client.delete(cache_key)
+            # Wave 2 P2-6 (R1-73) + P1-5: Evict across epoch, L1, L2, and peers
+            # when DB confirms the user is absent or membership-revoked.
+            await UserCacheInvalidator.evict_auth_info_key(cache_key)
             return None
 
         await UserCacheInvalidator.cache_user_auth_info(
@@ -159,11 +157,16 @@ class UserDirectory:
         username: str | None = None,
         email: str | None = None,
         tenant_id: Any = None,
-        exclude_revoked_membership: bool = False,
+        exclude_revoked_membership: bool = True,
     ) -> UserAuthInfo | None:
         """Non-deleted, tenant-scoped user without the active gate (moved from
-        ``UserService.get_tenant_user``) — role bookkeeping for onboarding /
-        cleanup flows.
+        ``UserService.get_tenant_user``) — used by MFA/passkey/step-up doors and
+        role bookkeeping.
+
+        Defaults ``exclude_revoked_membership=True`` so auth doors (MFA completion,
+        passkey login, step-up verification) enforce the same home-tenant revocation
+        gate as ``active()`` and ``auth_info_dict()``. Bookkeeping callers that must
+        inspect revoked home-tenant members can opt out explicitly.
 
         Note (P1-3): When resolved via the Multi-Org ``TenantMembership`` fallback,
         the returned ``UserAuthInfo.tenant_id`` holds the user's HOME ``User.tenant_id``

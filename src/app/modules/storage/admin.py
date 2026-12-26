@@ -33,7 +33,12 @@ from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.modules.storage.errors import InvalidCredentialsError, StorageNotConfiguredError
 from src.app.modules.storage.models import StorageSettings
 from src.app.modules.storage.schemas import StorageProviderType as SchemaProviderType
-from src.app.modules.storage.schemas import StorageSettingsCreate, StorageSettingsRead, StorageSettingsUpdate
+from src.app.modules.storage.schemas import (
+    StorageSettingsCreate,
+    StorageSettingsRead,
+    StorageSettingsUpdate,
+    default_local_credentials,
+)
 from src.app.shared.exceptions import DuplicateError
 
 logger = get_logger(__name__)
@@ -268,20 +273,22 @@ class StorageAdminService:
                 settings.bucket_name = new_bucket if switching_provider else (new_bucket or settings.bucket_name)
                 new_region = new_credentials.get("region")
                 settings.region = new_region if switching_provider else (new_region or settings.region)
-        elif target_provider == StorageProviderType.LOCAL and switching_provider:
-            # P2-5 + Wave1 P1-1 (R2-54): Credential-less switch back to LOCAL clears
-            # cloud metadata and seeds a valid, encrypted tenant-scoped base_path under
-            # STORAGE_LOCAL_ROOT so subsequent get_provider_for_settings() calls work
-            # immediately instead of failing with missing 'base_path'.
-            from src.app.modules.storage.schemas import _storage_root
-
-            default_base_path = str((_storage_root() / str(tenant_id)).resolve())
-            default_local_creds = {"base_path": default_base_path, "base_url": "/files"}
+        elif target_provider == StorageProviderType.LOCAL and (
+            switching_provider or settings.credentials_encrypted is None
+        ):
+            # P2-5 + Wave1 P1-1 (R2-54) + P1-8 + P2-14: Credential-less switch back to LOCAL
+            # (or self-healing an existing LOCAL row missing credentials) probes
+            # writability before persisting an encrypted tenant-scoped base_path.
+            default_local_creds = default_local_credentials(tenant_id)
+            await self.db.rollback()
+            await self._validate_credentials(StorageProviderType.LOCAL, default_local_creds, tenant_id)
+            settings = await self.get_settings_or_raise(tenant_id)
             credentials_json = str(json_dumps(default_local_creds, as_str=True))
             encryption = get_encryption()
             settings.credentials_encrypted = encryption.encrypt_credential(credentials_json.encode())
-            settings.bucket_name = None
-            settings.region = None
+            if switching_provider:
+                settings.bucket_name = None
+                settings.region = None
 
         if data.provider is not None:
             settings.provider = StorageProviderType(data.provider.value).value

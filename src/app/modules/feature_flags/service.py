@@ -117,6 +117,15 @@ async def _with_flag_lock[T](key: str, coro: Awaitable[T]) -> T:
         return await coro
 
 
+def _decision_lock_keys(tenant_id: UUID, feature_names: Sequence[str]) -> list[str]:
+    """Return every singleflight lock key a tenant flag/override mutation can invalidate (P2-7)."""
+    keys = [build_tenant_key("features", tenant_id)]
+    for name in feature_names:
+        keys.append(build_tenant_key(f"feature:{name}", tenant_id))
+        keys.append(build_tenant_key(f"feature_value:{name}", tenant_id))
+    return keys
+
+
 async def _with_flag_locks[T](keys: Sequence[str], coro: Awaitable[T]) -> T:
     """Acquire multiple per-key singleflight locks in deterministic sorted order (Wave 2 P2-16)."""
     ordered = sorted(set(keys))
@@ -275,6 +284,7 @@ class FeatureFlagService(BaseService[FeatureFlag]):
                     ("unique" in err_text or "duplicate" in err_text)
                     and "feature_flags" in err_text
                     and "key" in err_text
+                    and "uuid" not in err_text
                 )
             )
             if is_key_dup:
@@ -376,12 +386,10 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         if ff_id and t_id:
             flag = await self.db.get(FeatureFlag, ff_id)
             if flag and flag.key:
-                lock_keys = [
-                    build_tenant_key("features", t_id),
-                    build_tenant_key(f"feature:{flag.key}", t_id),
-                    build_tenant_key(f"feature_value:{flag.key}", t_id),
-                ]
-                await _with_flag_locks(lock_keys, self._invalidate_cache(t_id, flag.key))
+                await _with_flag_locks(
+                    _decision_lock_keys(t_id, [flag.key]),
+                    self._invalidate_cache(t_id, flag.key),
+                )
 
         return override
 
@@ -411,12 +419,10 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         if ff_id and t_id:
             flag = await self.db.get(FeatureFlag, ff_id)
             if flag and flag.key:
-                lock_keys = [
-                    build_tenant_key("features", t_id),
-                    build_tenant_key(f"feature:{flag.key}", t_id),
-                    build_tenant_key(f"feature_value:{flag.key}", t_id),
-                ]
-                await _with_flag_locks(lock_keys, self._invalidate_cache(t_id, flag.key))
+                await _with_flag_locks(
+                    _decision_lock_keys(t_id, [flag.key]),
+                    self._invalidate_cache(t_id, flag.key),
+                )
 
         return override
 
@@ -434,12 +440,10 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         if ff_id and t_id:
             flag = await self.db.get(FeatureFlag, ff_id)
             if flag and flag.key:
-                lock_keys = [
-                    build_tenant_key("features", t_id),
-                    build_tenant_key(f"feature:{flag.key}", t_id),
-                    build_tenant_key(f"feature_value:{flag.key}", t_id),
-                ]
-                await _with_flag_locks(lock_keys, self._invalidate_cache(t_id, flag.key))
+                await _with_flag_locks(
+                    _decision_lock_keys(t_id, [flag.key]),
+                    self._invalidate_cache(t_id, flag.key),
+                )
 
     # =========================================================================
     # Tenant Feature Flags (Relational Override Store — P3.2.3)
@@ -579,6 +583,8 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             if _flag_invalidation_epoch == epoch_before:
                 try:
                     await cache_client.set(cache_key, json_dumps(flags, as_str=True), ttl=CACHE_TTL)
+                    if _flag_invalidation_epoch != epoch_before:
+                        await cache_client.delete(cache_key)
                 except Exception as e:
                     logger.warning("Tenant feature flags cache write failed", cache_key=cache_key, error=str(e))
             return flags
@@ -688,7 +694,7 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             await self.db.commit()
             await self._invalidate_decision_keys(tenant_id, [feature_name])
 
-        await _with_flag_lock(build_tenant_key("features", tenant_id), _run())
+        await _with_flag_locks(_decision_lock_keys(tenant_id, [feature_name]), _run())
         return {feature_name: value}
 
     async def delete_tenant_flag(self, tenant_id: UUID, flag_name: str) -> None:
@@ -723,7 +729,7 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             await self.db.commit()
             await self._invalidate_decision_keys(tenant_id, [flag_name])
 
-        await _with_flag_lock(build_tenant_key("features", tenant_id), _run())
+        await _with_flag_locks(_decision_lock_keys(tenant_id, [flag_name]), _run())
 
     async def bulk_update_tenant_flags(self, tenant_id: UUID, flags: dict[str, Any]) -> dict[str, Any]:
         """Bulk upsert multiple tenant feature flag overrides in one transaction (P3.2.3)."""
@@ -734,7 +740,7 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             await self.db.commit()
             await self._invalidate_decision_keys(tenant_id, list(flags))
 
-        await _with_flag_lock(build_tenant_key("features", tenant_id), _run())
+        await _with_flag_locks(_decision_lock_keys(tenant_id, list(flags)), _run())
         return dict(flags)
 
     # =========================================================================

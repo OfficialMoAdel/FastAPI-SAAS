@@ -587,22 +587,23 @@ async def invalidate_user_sessions(
                 explicit_token_versions=ws_explicit_versions,
             )
 
-    # P2 (R1-44) + Wave 2 P2-3 (R1-48): Drop external multi-org member auth cache
-    # entries locally and broadcast via Pub/Sub whenever a user's sessions or
-    # profile/credentials are invalidated.
+    # P2 (R1-44) + Wave 2 P2-3 (R1-48) + P1-13: Drop external multi-org member auth
+    # cache entries locally and broadcast in a single pipelined Pub/Sub RTT.
     if affected_ids:
         from src.app.core.security.multi_org_auth_cache import (
-            publish_multi_org_member_auth_invalidation,
+            publish_multi_org_member_auth_invalidation_batch,
         )
 
+        valid_multi_org_uids: list[int] = []
         for uid in affected_ids:
             if isinstance(uid, bool):
                 continue
             try:
-                uid_int = int(uid)
+                valid_multi_org_uids.append(int(uid))
             except (TypeError, ValueError):
                 continue
-            await publish_multi_org_member_auth_invalidation(user_id=uid_int)
+        if valid_multi_org_uids:
+            await publish_multi_org_member_auth_invalidation_batch(valid_multi_org_uids)
 
     # 5. P1-6 (22.3) + P2 (R1-31) + Wave 2 P2-22 (R1-71): Clear active device
     # session records in SessionManager with bounded concurrency so large role

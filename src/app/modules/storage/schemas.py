@@ -106,6 +106,12 @@ def _storage_root() -> Path:
     return Path(configured).expanduser().resolve()
 
 
+def default_local_credentials(tenant_id: UUID) -> dict[str, str]:
+    """Build default tenant-scoped LOCAL storage credentials inside ``STORAGE_LOCAL_ROOT`` (P2-14)."""
+    default_base_path = str((_storage_root() / str(tenant_id)).resolve())
+    return {"base_path": default_base_path, "base_url": "/files"}
+
+
 class StorageSettingsBase(BaseModel):
     """Base schema with common fields."""
 

@@ -37,7 +37,10 @@ def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
     except (TypeError, ValueError):
         return False
     for param in sig.parameters.values():
-        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg:
+        if param.kind is inspect.Parameter.VAR_KEYWORD or (
+            param.name == kwarg
+            and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        ):
             return True
     return False
 
@@ -122,9 +125,10 @@ async def _notifications_jobs_live(
     except Exception as exc:  # noqa: BLE001 - an outage degrades to the per-key check, never aborts the sweep
         log.warning("notification_job_liveness_batch_failed", keys=len(probe_pairs), error=str(exc))
         out: dict[UUID, bool] = {}
+        accepts_retry_count = _accepts_kwarg(single_check, "retry_count")
         for notification_id in notification_ids:
             rc = retry_counts.get(notification_id, 0) if retry_counts else 0
-            if rc > 0 and _accepts_kwarg(single_check, "retry_count"):
+            if rc > 0 and accepts_retry_count:
                 out[notification_id] = await single_check(notification_id, retry_count=rc)
             else:
                 out[notification_id] = await single_check(notification_id)

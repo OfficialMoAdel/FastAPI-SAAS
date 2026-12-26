@@ -173,6 +173,23 @@ class LevelAwareBoundLogger(structlog.stdlib.BoundLogger):
         return self._logger.isEnabledFor(level)
 
 
+def _detach_and_stop_log_listener() -> None:
+    """Detach owned QueueHandler first, then stop the background listener and close handlers (P2-4)."""
+    global _log_listener, _owned_queue_handler
+    if _owned_queue_handler is not None:
+        root_logger = logging.getLogger()
+        root_logger.removeHandler(_owned_queue_handler)
+    if _log_listener is not None:
+        old_handlers = list(_log_listener.handlers)
+        _stop_listener_safely(_log_listener)
+        _log_listener = None
+        for handler in old_handlers:
+            handler.close()
+    if _owned_queue_handler is not None:
+        _owned_queue_handler.close()
+        _owned_queue_handler = None
+
+
 def setup_logging() -> None:
     """Configure structlog with appropriate processors for the environment."""
     # Shared processors for both stdlib and structlog
@@ -270,12 +287,7 @@ def setup_logging() -> None:
     # K1: request threads only enqueue records; the listener handlers run on a
     # dedicated QueueListener thread, so disk/console I/O never blocks requests.
     global _log_listener, _owned_queue_handler
-    if _log_listener is not None:
-        old_handlers = list(_log_listener.handlers)
-        _stop_listener_safely(_log_listener)
-        _log_listener = None
-        for handler in old_handlers:
-            handler.close()
+    _detach_and_stop_log_listener()
 
     log_queue: queue.Queue[logging.LogRecord] = queue.Queue(maxsize=LOG_QUEUE_MAXSIZE)
     queue_handler = _PassThroughQueueHandler(log_queue)
@@ -305,22 +317,7 @@ def shutdown_logging() -> None:
     Called from the lifespan teardown. Safe to call when logging was never
     set up or was already shut down.
     """
-    global _log_listener, _owned_queue_handler
-    # Wave 3 P3-14 (R2-16): Detach the QueueHandler BEFORE stopping the listener
-    # so concurrent threads cannot enqueue new records after the sentinel lands
-    # or refill the bounded queue while _stop_listener_safely drains it.
-    if _owned_queue_handler is not None:
-        root_logger = logging.getLogger()
-        root_logger.removeHandler(_owned_queue_handler)
-    if _log_listener is not None:
-        old_handlers = list(_log_listener.handlers)
-        _stop_listener_safely(_log_listener)
-        _log_listener = None
-        for handler in old_handlers:
-            handler.close()
-    if _owned_queue_handler is not None:
-        _owned_queue_handler.close()
-        _owned_queue_handler = None
+    _detach_and_stop_log_listener()
 
 
 def get_logger(name: str | None = None) -> structlog.typing.FilteringBoundLogger:

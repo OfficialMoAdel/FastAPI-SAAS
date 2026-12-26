@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
+import time
+from collections.abc import Mapping
 from typing import Any, cast
 
 from sqlalchemy import func as _func
@@ -253,6 +256,54 @@ async def handle_charge_refunded(event: StripeEvent) -> None:
     _pkg.logger.info("Created refunded billing record(s) for charge", val=charge["id"])
 
 
+_REFUND_OWNER_RETRY_MAX_AGE_SECONDS = 1800
+
+
+def _get_event_created(event: StripeEvent) -> Any:
+    """Read ``created`` timestamp from either a dict-like StripeEvent or stripe.Event object."""
+    if isinstance(event, Mapping):
+        return event.get("created")
+    return getattr(event, "created", None)
+
+
+def _is_refund_owner_retry_expired(event: StripeEvent, refund: dict[str, Any]) -> bool:
+    """Return True when a Stripe refund event is older than the transient out-of-order retry window."""
+    raw_created = _get_event_created(event)
+    if raw_created is None:
+        raw_created = refund.get("created")
+    if not isinstance(raw_created, int | float) or isinstance(raw_created, bool):
+        return False
+    return (time.time() - float(raw_created)) > _REFUND_OWNER_RETRY_MAX_AGE_SECONDS
+
+
+def _extract_delta_refund_rows(result: Any) -> list[BillingRecord]:
+    """Safely extract negative-amount unattributed delta BillingRecord rows."""
+    scalars_fn = getattr(result, "scalars", None)
+    if not callable(scalars_fn):
+        return []
+    scalars_obj = scalars_fn()
+    if inspect.iscoroutine(scalars_obj):
+        scalars_obj.close()
+        return []
+    all_fn = getattr(scalars_obj, "all", None)
+    if not callable(all_fn):
+        return []
+    raw_rows = all_fn()
+    if inspect.iscoroutine(raw_rows):
+        raw_rows.close()
+        return []
+    if not isinstance(raw_rows, list | tuple):
+        return []
+    return [
+        row
+        for row in raw_rows
+        if isinstance(row, BillingRecord)
+        and isinstance(row.amount_cents, int)
+        and not isinstance(row.amount_cents, bool)
+        and row.amount_cents < 0
+    ]
+
+
 async def handle_refund_updated(event: StripeEvent) -> None:
     """Handle ``refund.updated`` events for async/off-card refund rails (P1 R1-46).
 
@@ -304,9 +355,18 @@ async def handle_refund_updated(event: StripeEvent) -> None:
         stripe_payment_intent_id,
     )
     if subscription_ref is None:
-        # Wave 2 P2-8 (R1-44): Raise instead of silently returning so the webhook
-        # is NOT marked durably processed when refund.updated arrives ahead of
-        # invoice.payment_succeeded — Stripe will retry cleanly.
+        # Wave 2 P2-8 (R1-44) + P1-9: Raise for Stripe retry only while the event is
+        # within the transient out-of-order window; once aged past the window, stop
+        # retrying permanently unresolvable charges so Stripe never disables the endpoint.
+        if _is_refund_owner_retry_expired(event, refund):
+            _pkg.logger.error(
+                "refund.updated owner permanently unresolvable after retry window; dropping",
+                val=refund_id,
+                payment_intent=stripe_payment_intent_id,
+                event_created=_get_event_created(event),
+                refund_created=refund.get("created"),
+            )
+            return
         _pkg.logger.warning(
             "Could not resolve billing owner for refund.updated; raising for retry",
             val=refund_id,
@@ -330,29 +390,70 @@ async def handle_refund_updated(event: StripeEvent) -> None:
             _pkg.logger.info("refund.updated has non-positive amount, skipping", val=refund_id, amount=amount)
             return
 
-        # Wave 2 P2-8 (R1-53): Reconcile against delta-booked refund rows
-        # (stripe_refund_id IS NULL) created by handle_charge_refunded when
-        # refunds.data was omitted, preventing double-counting the same refund.
-        delta_sum_res = await execute_scoped(
-            select(_func.coalesce(_func.sum(BillingRecord.amount_cents), 0)).where(
+        # Reconcile against unattributed delta-booked refund rows (stripe_refund_id IS NULL)
+        # created by handle_charge_refunded when refunds.data was omitted. Consuming or
+        # attributing delta rows under FOR UPDATE guarantees exact ledger totals across
+        # partial coverage (0 < delta < amount), exact matches, and multi-refund charges
+        # where delta > amount without letting a second refund reuse the same delta row.
+        delta_rows_res = await execute_scoped(
+            select(BillingRecord)
+            .where(
                 BillingRecord.stripe_payment_intent_id == stripe_payment_intent_id,
                 BillingRecord.status == "refunded",
                 BillingRecord.stripe_refund_id.is_(None),
-            ),
+            )
+            .order_by(BillingRecord.id.asc())
+            .with_for_update(),
             db=db,
             model=BillingRecord,
             scope=ExplicitTenant(tenant_id=tenant_id, reason="billing:refund_updated_delta_check"),
         )
-        raw_delta = delta_sum_res.scalar_one() if hasattr(delta_sum_res, "scalar_one") else 0
-        delta_booked_cents = -raw_delta if isinstance(raw_delta, int) and not isinstance(raw_delta, bool) else 0
-        if delta_booked_cents >= amount:
+        delta_rows = _extract_delta_refund_rows(delta_rows_res)
+        delta_booked_cents = sum(-row.amount_cents for row in delta_rows)
+        refund_description = f"Refund {refund_id} processed for charge {charge_id or stripe_payment_intent_id}"
+
+        if delta_rows and delta_booked_cents <= amount:
+            # Consume all unattributed delta rows by attributing the primary row to
+            # refund_id with the full -amount (booking only the uncovered remainder
+            # amount - delta_booked_cents, or 0 when delta_booked_cents == amount).
+            remaining_cents = amount - delta_booked_cents
+            primary_row = delta_rows[0]
+            primary_row.stripe_refund_id = refund_id
+            primary_row.amount_cents = -amount
+            primary_row.currency = currency
+            primary_row.description = refund_description
+            for extra_row in delta_rows[1:]:
+                await db.delete(extra_row)
+            try:
+                await db.commit()
+            except IntegrityError:
+                await db.rollback()
+                _pkg.logger.info("Refund row already exists (race), skipping duplicate refund.updated", val=refund_id)
+                return
             _pkg.logger.info(
-                "Refund amount already covered by delta-booked row, skipping duplicate refund.updated",
+                "Reconciled refund.updated against delta-booked refund row(s)",
                 val=refund_id,
                 amount=amount,
                 delta_booked_cents=delta_booked_cents,
+                remaining_cents=remaining_cents,
             )
             return
+
+        if delta_rows and delta_booked_cents > amount:
+            # Cumulative unattributed delta covers this refund plus additional refund(s)
+            # on the same charge. Reduce unattributed delta rows by `amount` and insert
+            # this attributed row so net credit change is 0 and leftover delta stays accurate.
+            to_consume = amount
+            for row in delta_rows:
+                if to_consume <= 0:
+                    break
+                row_credit = -row.amount_cents
+                if row_credit <= to_consume:
+                    to_consume -= row_credit
+                    await db.delete(row)
+                else:
+                    row.amount_cents = -(row_credit - to_consume)
+                    to_consume = 0
 
         billing_record = BillingRecordCreateInternal(
             tenant_id=tenant_id,
@@ -364,7 +465,7 @@ async def handle_refund_updated(event: StripeEvent) -> None:
             amount_cents=-amount,
             currency=currency,
             status="refunded",
-            description=f"Refund {refund_id} processed for charge {charge_id or stripe_payment_intent_id}",
+            description=refund_description,
         )
         try:
             await _pkg.crud_billing_records.create(db=db, object=billing_record)

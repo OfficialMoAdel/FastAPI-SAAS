@@ -37,16 +37,13 @@ class IPAddressRequest(BaseModel):
     @field_validator("ip_address")
     @classmethod
     def validate_ip_address(cls, v: str) -> str:
-        """Validate and canonicalize IPv4/IPv6 address format (P1-8)."""
-        import ipaddress
+        """Validate and canonicalize IPv4/IPv6 address format (P1-8 / P2-1)."""
+        from src.app.core.utils.ip_utils import canonicalize_ip
 
-        try:
-            addr = ipaddress.ip_address(v.strip())
-        except ValueError:
+        canonical = canonicalize_ip(v)
+        if canonical is None:
             raise ValueError(f"Invalid IP address format: {v}")
-        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-            addr = addr.ipv4_mapped
-        return addr.compressed
+        return canonical
 
     @field_validator("expires_at")
     @classmethod
@@ -78,16 +75,13 @@ class IPAddressRemoveRequest(BaseModel):
     @field_validator("ip_address")
     @classmethod
     def validate_ip_address(cls, v: str) -> str:
-        """Validate and canonicalize IPv4/IPv6 address format (P1-8)."""
-        import ipaddress
+        """Validate and canonicalize IPv4/IPv6 address format (P1-8 / P2-1)."""
+        from src.app.core.utils.ip_utils import canonicalize_ip
 
-        try:
-            addr = ipaddress.ip_address(v.strip())
-        except ValueError:
+        canonical = canonicalize_ip(v)
+        if canonical is None:
             raise ValueError(f"Invalid IP address format: {v}")
-        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-            addr = addr.ipv4_mapped
-        return addr.compressed
+        return canonical
 
 
 class IPListEntry(BaseModel):

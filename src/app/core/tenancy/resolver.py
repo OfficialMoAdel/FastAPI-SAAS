@@ -154,7 +154,7 @@ async def _purge_reserved_tenant_caches(slug: str, cache_key: str, client: Any) 
 
         try:
             await client.delete(cache_key)
-        except (RedisError, OSError, RuntimeError, TimeoutError) as e:
+        except (RedisError, OSError, RuntimeError, TypeError, ValueError) as e:
             logger.warning("tenant_l2_reserved_cleanup_failed", error=str(e))
 
 

@@ -97,9 +97,16 @@ class TokenIssuer:
         # P0-B (R1-80) + Wave 1 P1-8 (R1-67): Always stamp an authoritative
         # interactive-login ``auth_time`` (never setdefault) so extra_claims
         # cannot forge step-up freshness. Rotation uses rotate_token_pair().
+        now_dt = datetime.now(UTC)
         data_copy = dict(token_data)
         data_copy.setdefault("sid", str(uuid4()))
-        data_copy["auth_time"] = datetime.now(UTC).timestamp()
+        data_copy["auth_time"] = now_dt.timestamp()
+        # Stamp the same absolute session ceiling on both access and refresh tokens
+        # at interactive login so workspace switches (/tenants/me/switch) can carry
+        # and enforce MAX_SESSION_DURATION_DAYS across the full session lifetime.
+        data_copy["absolute_exp"] = (
+            now_dt + timedelta(days=settings.crypt.MAX_SESSION_DURATION_DAYS)
+        ).timestamp()
         access_token_expires = timedelta(minutes=settings.crypt.ACCESS_TOKEN_EXPIRE_MINUTES)
         return await asyncio.gather(
             create_access_token(data=data_copy, expires_delta=access_token_expires),

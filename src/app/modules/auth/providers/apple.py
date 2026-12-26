@@ -18,7 +18,7 @@ from typing import Any
 import jwt
 
 from src.app.core.logger import get_logger
-from src.app.modules.auth.providers.base import BaseOAuthProvider
+from src.app.modules.auth.providers.base import BaseOAuthProvider, SSOProviderResponseError
 
 logger = get_logger(__name__)
 
@@ -225,8 +225,6 @@ class AppleProvider(BaseOAuthProvider):
             last_name = name_data.get("lastName", "")
             name = f"{first_name} {last_name}".strip() or None
 
-        from src.app.modules.auth.providers.base import SSOProviderResponseError
-
         raw_sub = claims.get("sub")
         if raw_sub is None or not str(raw_sub).strip():
             raise SSOProviderResponseError("Apple id_token response missing required 'sub' claim")
@@ -270,6 +268,4 @@ class AppleProvider(BaseOAuthProvider):
             )
             return claims
         except jwt.PyJWTError as e:
-            from src.app.modules.auth.providers.base import SSOProviderResponseError
-
             raise SSOProviderResponseError(f"Invalid id_token: {e}") from e

@@ -7,7 +7,7 @@ from uuid import UUID
 import jwt
 
 from src.app.core.logger import get_logger
-from src.app.modules.auth.providers.base import BaseOAuthProvider
+from src.app.modules.auth.providers.base import BaseOAuthProvider, SSOProviderResponseError
 
 logger = get_logger(__name__)
 
@@ -209,11 +209,10 @@ class MicrosoftProvider(BaseOAuthProvider):
 
         # A11 + Wave 2 P2-7 (R2-47): sub is mandatory in an OIDC UserInfo response;
         # classify malformed provider payloads as upstream 502 (SSOProviderResponseError).
-        from src.app.modules.auth.providers.base import SSOProviderResponseError
-
-        provider_user_id = data.get("sub")
-        if not provider_user_id:
+        raw_sub = data.get("sub")
+        if raw_sub is None or not str(raw_sub).strip():
             raise SSOProviderResponseError("Microsoft UserInfo response is missing the 'sub' claim")
+        provider_user_id = str(raw_sub).strip()
 
         # A4: tri-state verification from the claims Microsoft actually emits.
         # An EXPLICIT negative is honoured (fails closed); an ABSENT claim is
@@ -299,8 +298,6 @@ class MicrosoftProvider(BaseOAuthProvider):
         )
         issuer = str(claims.get("iss", ""))
         if not self._issuer_is_allowed(issuer):
-            from src.app.modules.auth.providers.base import SSOProviderResponseError
-
             raise SSOProviderResponseError(f"Unexpected id_token issuer: {issuer}")
         return claims
 

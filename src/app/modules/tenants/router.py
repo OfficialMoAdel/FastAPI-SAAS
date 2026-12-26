@@ -145,9 +145,11 @@ async def switch_my_workspace(
     memberships: TenantMembershipService = Depends(get_membership_service_dep),
 ) -> dict[str, Any]:
     """Switch active workspace and mint a freshly scoped access token (P4.4.4)."""
-    from src.app.core.security.jwt_utils import get_cached_jwt_payload
+    from src.app.core.security.jwt_utils import extract_jwt_claims_to_state, get_cached_jwt_payload
 
     jwt_payload = get_cached_jwt_payload(request)
+    if jwt_payload is None:
+        jwt_payload = await extract_jwt_claims_to_state(request)
     raw_auth_time = jwt_payload.get("auth_time") if isinstance(jwt_payload, dict) else None
     auth_time = (
         float(raw_auth_time)
@@ -156,11 +158,18 @@ async def switch_my_workspace(
     )
     raw_sid = jwt_payload.get("sid") if isinstance(jwt_payload, dict) else None
     session_id = raw_sid if isinstance(raw_sid, str) and raw_sid else None
+    raw_absolute_exp = jwt_payload.get("absolute_exp") if isinstance(jwt_payload, dict) else None
+    absolute_exp = (
+        float(raw_absolute_exp)
+        if isinstance(raw_absolute_exp, int | float) and not isinstance(raw_absolute_exp, bool)
+        else None
+    )
     return await memberships.switch_workspace(
         user_id=ctx.user_id,
         target_tenant_id=body.tenant_id,
         auth_time=auth_time,
         session_id=session_id,
+        absolute_exp=absolute_exp,
     )
 
 
