@@ -44,6 +44,7 @@ def bump_tenantless_clean_epoch() -> int:
     _tenantless_clean_epoch += 1
     return _tenantless_clean_epoch
 
+
 # Singleflight deduplication for token_version DB lookups on Redis miss.
 _in_flight_token_version: dict[str, asyncio.Task[int | None]] = {}
 _token_version_lock = asyncio.Lock()

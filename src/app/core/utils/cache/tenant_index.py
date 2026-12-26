@@ -1,6 +1,9 @@
 """Tenant cache index — set-based O(|S|) invalidation with prefix sharding."""
 
+import inspect
 from typing import Any
+
+from redis.exceptions import RedisError
 
 from src.app.core.utils import cache as _state
 from src.app.core.utils.cache.index_policy import index_ttl
@@ -459,8 +462,6 @@ async def delete_tenant_cache(
 
 async def _batch_read_ttls(client: Any, keys: list[str]) -> list[int | None]:
     """Read Redis TTLs for ``keys`` in one pipeline RTT, falling back to per-key TTL on minimal mocks."""
-    import inspect
-
     if not keys:
         return []
     pipe_factory = getattr(client, "pipeline", None)
@@ -479,7 +480,7 @@ async def _batch_read_ttls(client: Any, keys: list[str]) -> list[int | None]:
                         val if isinstance(val, int) and not isinstance(val, bool) else None
                         for val in results
                     ]
-        except (OSError, RuntimeError, ValueError, TypeError):
+        except (RedisError, OSError, RuntimeError, ValueError, TypeError):
             pass
 
     ttl_fn = getattr(client, "ttl", None)
@@ -490,7 +491,7 @@ async def _batch_read_ttls(client: Any, keys: list[str]) -> list[int | None]:
         try:
             raw = await ttl_fn(key)
             out.append(raw if isinstance(raw, int) and not isinstance(raw, bool) else None)
-        except (OSError, RuntimeError, ValueError, TypeError):
+        except (RedisError, OSError, RuntimeError, ValueError, TypeError):
             out.append(None)
     return out
 
@@ -537,8 +538,6 @@ async def migrate_tenant_cache_index(tenant_id: int | str | None = None) -> dict
             # the index. Decode first. Pipeline acquisition handles both the
             # real client (sync factory returning an async-CM) and test
             # doubles (AsyncMock whose call returns a coroutine).
-            import inspect
-
             # Wave 2 P2-14 (R1-17 / R1-29) + P2-10: Deduplicate EXPIRE per touched index/shard
             # set per batch and batch-read key & target-set TTLs in pipelines (never shortening
             # an existing longer-lived index set).

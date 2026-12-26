@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from cachetools import TTLCache
+from redis.exceptions import RedisError
 from structlog import get_logger
 
 from src.app.core.cache.invalidation_exhaustion import (
@@ -192,22 +193,43 @@ class UserCacheInvalidator:
 
     @staticmethod
     async def evict_auth_info_key(cache_key: str) -> None:
-        """Evict a single auth-info cache key across epoch, local L1, Redis L2, and peer workers.
+        """Evict a single auth-info cache key when present in local L1 or Redis L2.
 
-        Advances ``_auth_info_epoch`` and drops local L1 first so concurrent in-flight
-        fills skip write-back, deletes from L2 Redis next, then publishes cross-worker
-        L1 invalidation (preserving L2-before-L1-publish ordering).
+        Only advances ``_auth_info_epoch`` and fans out cross-worker L1 invalidation
+        when an entry actually existed locally or was deleted from Redis L2,
+        preventing unauthenticated unknown-username login bursts from starving the
+        process-wide auth-info cache while preserving L2-before-L1-publish ordering.
         """
-        bump_auth_info_epoch()
-        pending_publish = (
-            _auth_info_l1_seam.drop_locally([cache_key])
-            if cache_key.startswith(f"{AUTH_INFO_CACHE_PREFIX}:")
-            else []
-        )
-        from src.app.core.cache.client import cache_client
+        is_auth_key = cache_key.startswith(f"{AUTH_INFO_CACHE_PREFIX}:")
+        was_in_l1 = is_auth_key and cache_key in _auth_info_l1
+        pending_publish: list[str] = []
+        if was_in_l1:
+            pending_publish = _auth_info_l1_seam.drop_locally([cache_key])
 
-        await cache_client.delete(cache_key)
-        if pending_publish:
+        client = get_redis()
+        delete_landed = False
+        deleted_count = 0
+        if client is not None:
+            try:
+                raw_deleted = await client.delete(cache_key)
+                deleted_count = (
+                    int(raw_deleted)
+                    if isinstance(raw_deleted, int) and not isinstance(raw_deleted, bool)
+                    else 0
+                )
+                delete_landed = True
+            except (RedisError, OSError, RuntimeError, TimeoutError, ValueError, TypeError) as e:
+                logger.warning("auth_info_evict_failed", cache_key=cache_key, error=str(e))
+
+        if delete_landed and deleted_count > 0:
+            if not was_in_l1:
+                if is_auth_key:
+                    pending_publish = _auth_info_l1_seam.drop_locally([cache_key])
+                else:
+                    bump_auth_info_epoch()
+            if pending_publish:
+                await _auth_info_l1_seam.publish_many(pending_publish)
+        elif was_in_l1 and delete_landed and pending_publish:
             await _auth_info_l1_seam.publish_many(pending_publish)
 
     @staticmethod

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import time
 from collections.abc import Mapping
 from typing import Any, cast
@@ -12,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from src.app.clients.billing import StripeEvent
-from src.app.core.db.scoped import execute_scoped
+from src.app.core.db.scoped import ScopedResult, execute_scoped
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.modules.billing import webhook as _pkg
 from src.app.modules.billing.lifecycle import extract_invoice_subscription_id
@@ -259,41 +258,30 @@ async def handle_charge_refunded(event: StripeEvent) -> None:
 _REFUND_OWNER_RETRY_MAX_AGE_SECONDS = 1800
 
 
-def _get_event_created(event: StripeEvent) -> Any:
-    """Read ``created`` timestamp from either a dict-like StripeEvent or stripe.Event object."""
-    if isinstance(event, Mapping):
-        return event.get("created")
-    return getattr(event, "created", None)
+def _get_event_created(event: StripeEvent) -> float | None:
+    """Read numeric ``created`` timestamp from a dict-like StripeEvent or stripe.Event object."""
+    raw: Any = event.get("created") if isinstance(event, Mapping) else getattr(event, "created", None)
+    if isinstance(raw, int | float) and not isinstance(raw, bool):
+        return float(raw)
+    return None
 
 
-def _is_refund_owner_retry_expired(event: StripeEvent, refund: dict[str, Any]) -> bool:
-    """Return True when a Stripe refund event is older than the transient out-of-order retry window."""
-    raw_created = _get_event_created(event)
-    if raw_created is None:
-        raw_created = refund.get("created")
-    if not isinstance(raw_created, int | float) or isinstance(raw_created, bool):
+def _is_refund_owner_retry_expired(event: StripeEvent) -> bool:
+    """Return True when a Stripe refund event is older than the transient out-of-order retry window.
+
+    Uses only the Stripe event's own ``created`` timestamp — never ``refund.created`` —
+    because slow async refund rails (SEPA/ACH) routinely settle hours or days after
+    the refund object was originally created.
+    """
+    created_ts = _get_event_created(event)
+    if created_ts is None:
         return False
-    return (time.time() - float(raw_created)) > _REFUND_OWNER_RETRY_MAX_AGE_SECONDS
+    return (time.time() - created_ts) > _REFUND_OWNER_RETRY_MAX_AGE_SECONDS
 
 
-def _extract_delta_refund_rows(result: Any) -> list[BillingRecord]:
-    """Safely extract negative-amount unattributed delta BillingRecord rows."""
-    scalars_fn = getattr(result, "scalars", None)
-    if not callable(scalars_fn):
-        return []
-    scalars_obj = scalars_fn()
-    if inspect.iscoroutine(scalars_obj):
-        scalars_obj.close()
-        return []
-    all_fn = getattr(scalars_obj, "all", None)
-    if not callable(all_fn):
-        return []
-    raw_rows = all_fn()
-    if inspect.iscoroutine(raw_rows):
-        raw_rows.close()
-        return []
-    if not isinstance(raw_rows, list | tuple):
-        return []
+def _extract_delta_refund_rows(result: ScopedResult) -> list[BillingRecord]:
+    """Extract negative-amount unattributed delta BillingRecord rows from a ScopedResult."""
+    raw_rows = result.scalars().all()
     return [
         row
         for row in raw_rows
@@ -358,7 +346,7 @@ async def handle_refund_updated(event: StripeEvent) -> None:
         # Wave 2 P2-8 (R1-44) + P1-9: Raise for Stripe retry only while the event is
         # within the transient out-of-order window; once aged past the window, stop
         # retrying permanently unresolvable charges so Stripe never disables the endpoint.
-        if _is_refund_owner_retry_expired(event, refund):
+        if _is_refund_owner_retry_expired(event):
             _pkg.logger.error(
                 "refund.updated owner permanently unresolvable after retry window; dropping",
                 val=refund_id,
@@ -393,8 +381,11 @@ async def handle_refund_updated(event: StripeEvent) -> None:
         # Reconcile against unattributed delta-booked refund rows (stripe_refund_id IS NULL)
         # created by handle_charge_refunded when refunds.data was omitted. Consuming or
         # attributing delta rows under FOR UPDATE guarantees exact ledger totals across
-        # partial coverage (0 < delta < amount), exact matches, and multi-refund charges
-        # where delta > amount without letting a second refund reuse the same delta row.
+        # exact matches (delta == amount) and multi-refund charges (delta > amount)
+        # without letting a second refund reuse the same delta row.
+        # Because a single Stripe refund settles atomically (never partially),
+        # 0 < delta < amount indicates the delta row belongs to an earlier distinct
+        # refund on the same payment_intent — leave it untouched and insert a new row.
         delta_rows_res = await execute_scoped(
             select(BillingRecord)
             .where(
@@ -412,11 +403,9 @@ async def handle_refund_updated(event: StripeEvent) -> None:
         delta_booked_cents = sum(-row.amount_cents for row in delta_rows)
         refund_description = f"Refund {refund_id} processed for charge {charge_id or stripe_payment_intent_id}"
 
-        if delta_rows and delta_booked_cents <= amount:
-            # Consume all unattributed delta rows by attributing the primary row to
-            # refund_id with the full -amount (booking only the uncovered remainder
-            # amount - delta_booked_cents, or 0 when delta_booked_cents == amount).
-            remaining_cents = amount - delta_booked_cents
+        if delta_rows and delta_booked_cents == amount:
+            # Exact match: attribute the primary unattributed delta row to refund_id
+            # and consolidate any extra unattributed delta rows into it (net delta = 0).
             primary_row = delta_rows[0]
             primary_row.stripe_refund_id = refund_id
             primary_row.amount_cents = -amount
@@ -431,11 +420,10 @@ async def handle_refund_updated(event: StripeEvent) -> None:
                 _pkg.logger.info("Refund row already exists (race), skipping duplicate refund.updated", val=refund_id)
                 return
             _pkg.logger.info(
-                "Reconciled refund.updated against delta-booked refund row(s)",
+                "Reconciled refund.updated against exact-match delta-booked refund row(s)",
                 val=refund_id,
                 amount=amount,
                 delta_booked_cents=delta_booked_cents,
-                remaining_cents=remaining_cents,
             )
             return
 

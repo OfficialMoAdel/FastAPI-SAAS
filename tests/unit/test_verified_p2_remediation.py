@@ -386,7 +386,7 @@ async def test_p2_11_ai_session_lock_skips_final_sleep_and_records_fail_open() -
     _SESSION_CREATE_LOCKS.clear()
     tid = uuid4()
 
-    # 1. Contention path sleeps len(delays) - 1 times (not after the final attempt)
+    # 1. Contention path runs len(delays)+1 attempts and sleeps len(delays) times (not after final attempt)
     sleep_calls: list[float] = []
 
     async def _record_sleep(d: float) -> None:
@@ -404,7 +404,9 @@ async def test_p2_11_ai_session_lock_skips_final_sleep_and_records_fail_open() -
         async with _session_quota_lock(tid, 101):
             pass
 
-    assert len(sleep_calls) == len(_SESSION_LOCK_RETRY_DELAYS) - 1
+    assert fake_cache.set_nx.await_count == len(_SESSION_LOCK_RETRY_DELAYS) + 1
+    assert len(sleep_calls) == len(_SESSION_LOCK_RETRY_DELAYS)
+    assert sum(sleep_calls) == pytest.approx(2.0)
 
     # 2. Client disappearing mid-wait emits record_fail_open("ai:session_quota_lock")
     fail_open_spy = MagicMock()

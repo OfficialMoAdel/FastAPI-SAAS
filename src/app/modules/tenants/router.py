@@ -145,25 +145,33 @@ async def switch_my_workspace(
     memberships: TenantMembershipService = Depends(get_membership_service_dep),
 ) -> dict[str, Any]:
     """Switch active workspace and mint a freshly scoped access token (P4.4.4)."""
+    from src.app.core.config import settings
     from src.app.core.security.jwt_utils import extract_jwt_claims_to_state, get_cached_jwt_payload
 
     jwt_payload = get_cached_jwt_payload(request)
     if jwt_payload is None:
         jwt_payload = await extract_jwt_claims_to_state(request)
-    raw_auth_time = jwt_payload.get("auth_time") if isinstance(jwt_payload, dict) else None
-    auth_time = (
-        float(raw_auth_time)
-        if isinstance(raw_auth_time, int | float) and not isinstance(raw_auth_time, bool)
-        else None
-    )
+
+    def _numeric_claim(claim: str) -> float | None:
+        raw = jwt_payload.get(claim) if isinstance(jwt_payload, dict) else None
+        return float(raw) if isinstance(raw, int | float) and not isinstance(raw, bool) else None
+
+    auth_time = _numeric_claim("auth_time")
     raw_sid = jwt_payload.get("sid") if isinstance(jwt_payload, dict) else None
     session_id = raw_sid if isinstance(raw_sid, str) and raw_sid else None
-    raw_absolute_exp = jwt_payload.get("absolute_exp") if isinstance(jwt_payload, dict) else None
-    absolute_exp = (
-        float(raw_absolute_exp)
-        if isinstance(raw_absolute_exp, int | float) and not isinstance(raw_absolute_exp, bool)
-        else None
-    )
+    absolute_exp = _numeric_claim("absolute_exp")
+    if absolute_exp is None:
+        max_session_seconds = settings.crypt.MAX_SESSION_DURATION_DAYS * 86400
+        if auth_time is not None:
+            absolute_exp = auth_time + max_session_seconds
+        else:
+            iat = _numeric_claim("iat")
+            if iat is not None:
+                absolute_exp = iat + max_session_seconds
+            else:
+                exp = _numeric_claim("exp")
+                if exp is not None:
+                    absolute_exp = exp
     return await memberships.switch_workspace(
         user_id=ctx.user_id,
         target_tenant_id=body.tenant_id,

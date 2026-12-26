@@ -57,9 +57,17 @@ class _SessionLockEntry:
 # to prevent concurrent create_session requests from racing past the tier quota.
 _SESSION_CREATE_LOCKS: dict[tuple[str, int], _SessionLockEntry] = {}
 _SESSION_LOCK_TTL_SECONDS = 10
+# 9 inter-attempt sleep delays for 10 total lock-acquisition attempts (~2.0s total wait budget).
 _SESSION_LOCK_RETRY_DELAYS: tuple[float, ...] = (
-    0.05, 0.05, 0.1, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.4,
-)  # ~2.0s total budget
+    0.05, 0.05, 0.1, 0.1, 0.15, 0.25, 0.35, 0.45, 0.5,
+)  # 2.0s total wait budget across 10 attempts
+
+
+def _record_quota_lock_fail_open() -> None:
+    """Emit fail-open telemetry whenever the AI session quota lock degrades off Redis."""
+    from src.app.core.observability.metrics import record_fail_open
+
+    record_fail_open("ai:session_quota_lock")
 
 
 @asynccontextmanager
@@ -89,8 +97,8 @@ async def _session_quota_lock(tenant_id: Any, user_id: int) -> AsyncIterator[Non
                 candidate = uuid4().hex
                 redis_error = False
                 redis_degraded = False
-                last_idx = len(_SESSION_LOCK_RETRY_DELAYS) - 1
-                for idx, delay in enumerate(_SESSION_LOCK_RETRY_DELAYS):
+                delays = _SESSION_LOCK_RETRY_DELAYS
+                for idx in range(len(delays) + 1):
                     if active_cache.client is None:
                         redis_error = True
                         redis_degraded = True
@@ -98,9 +106,7 @@ async def _session_quota_lock(tenant_id: Any, user_id: int) -> AsyncIterator[Non
                     try:
                         acquired = await active_cache.set_nx(redis_lock_key, candidate, _SESSION_LOCK_TTL_SECONDS)
                     except (RedisError, OSError, RuntimeError, TimeoutError) as exc:
-                        from src.app.core.observability.metrics import record_fail_open
-
-                        record_fail_open("ai:session_quota_lock")
+                        _record_quota_lock_fail_open()
                         logger.warning(
                             "ai_session_quota_lock_redis_unavailable",
                             tenant_id=str(tenant_id),
@@ -112,14 +118,12 @@ async def _session_quota_lock(tenant_id: Any, user_id: int) -> AsyncIterator[Non
                     if acquired:
                         token = candidate
                         break
-                    if idx < last_idx:
-                        await asyncio.sleep(delay)
+                    if idx < len(delays):
+                        await asyncio.sleep(delays[idx])
                 if token is None and not redis_error and active_cache.client is None:
                     redis_degraded = True
                 if redis_degraded:
-                    from src.app.core.observability.metrics import record_fail_open
-
-                    record_fail_open("ai:session_quota_lock")
+                    _record_quota_lock_fail_open()
                 # P2 (R1-65) + Wave 3 P3-9 (R1-39): Re-verify client availability so
                 # a disappearing Redis client is not misclassified as contention 503.
                 if token is None and not redis_error and active_cache.client is not None:
@@ -129,6 +133,8 @@ async def _session_quota_lock(tenant_id: Any, user_id: int) -> AsyncIterator[Non
                         user_id=user_id,
                     )
                     raise ServiceUnavailableError("Session creation is temporarily busy; please retry.")
+            else:
+                _record_quota_lock_fail_open()
 
             async def _safe_release() -> None:
                 if token is None:

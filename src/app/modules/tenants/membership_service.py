@@ -600,6 +600,8 @@ class TenantMembershipService:
     ) -> dict[str, Any]:
         """Verify active membership in ``target_tenant_id`` and mint a scoped access token."""
         now_ts = datetime.now(UTC).timestamp()
+        if absolute_exp is None and auth_time is not None:
+            absolute_exp = auth_time + settings.crypt.MAX_SESSION_DURATION_DAYS * 86400
         if absolute_exp is not None and absolute_exp <= now_ts:
             raise UnauthorizedError("Session has reached its maximum duration; please sign in again.")
         async with bypass_rls(self.db, reason="Multi-org workspace switch verification"):

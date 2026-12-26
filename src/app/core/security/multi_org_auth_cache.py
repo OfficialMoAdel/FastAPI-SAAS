@@ -134,7 +134,8 @@ async def publish_multi_org_member_auth_invalidation_batch(
     unique_ids: list[int] = list(dict.fromkeys(int(uid) for uid in user_ids))
     if not unique_ids:
         return
-    for uid in unique_ids:
-        _drop_local_entries(user_id=uid)
+    uid_set = set(unique_ids)
+    for key in [k for k in list(_MULTI_ORG_MEMBER_AUTH_CACHE.keys()) if k[0] in uid_set]:
+        _MULTI_ORG_MEMBER_AUTH_CACHE.pop(key, None)
     payloads = [_encode_invalidation_payload(user_id=uid) for uid in unique_ids]
     await _multi_org_member_auth_channel.publish_many(payloads)

@@ -23,6 +23,7 @@ from src.app.core.config import settings
 from src.app.core.logger import get_logger
 from src.app.core.redis_provider import get_redis
 from src.app.core.security.logging import SecurityEventType, create_security_event, log_security_event
+from src.app.core.utils.ip_utils import canonicalize_ip_key
 
 logger = get_logger(__name__)
 
@@ -105,11 +106,7 @@ async def _nonce_was_claimed(redis_client: Any, nonce: str) -> bool:
     return type(result) is int and result == 1
 
 
-def _canonical_ip(client_ip: object) -> str:
-    """Normalize IPv4/IPv6/IPv4-mapped addresses across all auto-ban paths (Wave 1 P1-7 / P2-1)."""
-    from src.app.core.utils.ip_utils import canonicalize_ip_key
-
-    return canonicalize_ip_key(client_ip)
+_canonical_ip = canonicalize_ip_key
 
 
 def _ban_cache_key(client_ip: str) -> str:

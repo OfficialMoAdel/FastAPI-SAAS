@@ -570,11 +570,16 @@ class RoleService:
         )
 
         # Verify user belongs to the same tenant (P1 fix: tenant isolation).
-        # Same membership seam as the assign path — non-deleted,
-        # tenant-scoped (home tenant or active TenantMembership), no active gate.
+        # Role cleanup must also work for suspended/revoked home-tenant members
+        # so admins can strip lingering roles without hitting 404 (while
+        # assign_role_to_user keeps exclude_revoked_membership=True).
         from src.app.modules.users import UserDirectory
 
-        user_record = await UserDirectory(self.db).member(id=user_id, tenant_id=self.tenant_id)
+        user_record = await UserDirectory(self.db).member(
+            id=user_id,
+            tenant_id=self.tenant_id,
+            exclude_revoked_membership=False,
+        )
         if user_record is None:
             raise ModelNotFoundError("User", user_id)
 

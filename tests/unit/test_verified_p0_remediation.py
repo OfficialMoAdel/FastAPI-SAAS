@@ -134,7 +134,8 @@ async def test_p0_2_refund_updated_reconciles_partial_and_multi_refund_deltas_ac
             await session.commit()
             await session.refresh(tenant)
 
-            # Scenario A: Partial delta (-500) then refund.updated for 1000 -> net -1000 (never -1500).
+            # Scenario A: Earlier distinct unattributed delta (-500) + later refund.updated for 1000
+            # -> preserve earlier -500 delta untouched and insert attributed -1000 row (net -1500).
             partial_delta = BillingRecord(
                 tenant_id=tenant.id,
                 user_id=None,
@@ -194,20 +195,25 @@ async def test_p0_2_refund_updated_reconciles_partial_and_multi_refund_deltas_ac
                 ),
                 patch("src.app.modules.billing.webhook.job_tenant_context", _tenant_ctx),
             ):
-                # Scenario A
+                # Scenario A: 0 < delta < amount preserves earlier unattributed delta and inserts -1000 row
                 await handle_refund_updated(_refund_event("re_partial_1", "pi_partial", 1000))
                 rows_a = list(
                     (
                         await session.execute(
-                            select(BillingRecord).where(BillingRecord.stripe_payment_intent_id == "pi_partial")
+                            select(BillingRecord)
+                            .where(BillingRecord.stripe_payment_intent_id == "pi_partial")
+                            .order_by(BillingRecord.id.asc())
                         )
                     )
                     .scalars()
                     .all()
                 )
-                assert len(rows_a) == 1
-                assert rows_a[0].stripe_refund_id == "re_partial_1"
-                assert rows_a[0].amount_cents == -1000
+                assert len(rows_a) == 2
+                assert sum(r.amount_cents for r in rows_a) == -1500
+                assert rows_a[0].stripe_refund_id is None
+                assert rows_a[0].amount_cents == -500
+                assert rows_a[1].stripe_refund_id == "re_partial_1"
+                assert rows_a[1].amount_cents == -1000
 
                 # Scenario B
                 await handle_refund_updated(_refund_event("re_multi_a", "pi_multi", 600))
@@ -366,7 +372,7 @@ async def test_p0_5_gdpr_scrub_protects_unrelated_tenant_username_and_redacts_em
         redact_all_pii_keys=False,
     )
     assert changed is True
-    assert redacted["note"] == "[REDACTED]"
+    assert redacted["note"] == "invited [REDACTED] to workspace"
     assert redacted["exact"] == "[REDACTED]"
     assert redacted["food"] == "kabob"
 
@@ -472,12 +478,12 @@ async def test_p0_5_gdpr_scrub_protects_unrelated_tenant_username_and_redacts_em
                 await session.execute(select(AuditLog).where(AuditLog.id == log_unrelated_email.id))
             ).scalar_one()
 
-            assert ref_member.details == {"message": "[REDACTED]", "safe": "kabob"}
+            assert ref_member.details == {"message": "invited [REDACTED] to workspace", "safe": "kabob"}
             assert ref_unrelated.details == {
                 "target_username": "bob",
                 "message": "invited bob to unrelated org",
             }
-            assert ref_email.details == {"note": "[REDACTED]"}
+            assert ref_email.details == {"note": "contacted [REDACTED]"}
     finally:
         await engine.dispose()
 

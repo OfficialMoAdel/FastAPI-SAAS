@@ -274,10 +274,10 @@ class StorageAdminService:
                 new_region = new_credentials.get("region")
                 settings.region = new_region if switching_provider else (new_region or settings.region)
         elif target_provider == StorageProviderType.LOCAL and (
-            switching_provider or settings.credentials_encrypted is None
+            switching_provider or not settings.credentials_encrypted
         ):
             # P2-5 + Wave1 P1-1 (R2-54) + P1-8 + P2-14: Credential-less switch back to LOCAL
-            # (or self-healing an existing LOCAL row missing credentials) probes
+            # (or self-healing an existing LOCAL row missing/empty credentials) probes
             # writability before persisting an encrypted tenant-scoped base_path.
             default_local_creds = default_local_credentials(tenant_id)
             await self.db.rollback()
@@ -286,9 +286,8 @@ class StorageAdminService:
             credentials_json = str(json_dumps(default_local_creds, as_str=True))
             encryption = get_encryption()
             settings.credentials_encrypted = encryption.encrypt_credential(credentials_json.encode())
-            if switching_provider:
-                settings.bucket_name = None
-                settings.region = None
+            settings.bucket_name = None
+            settings.region = None
 
         if data.provider is not None:
             settings.provider = StorageProviderType(data.provider.value).value

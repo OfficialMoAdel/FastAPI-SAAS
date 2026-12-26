@@ -298,7 +298,7 @@ def setup_logging() -> None:
     # streams owned by external frameworks; only close our own prior QueueHandler.
     for old_handler in list(root_logger.handlers):
         root_logger.removeHandler(old_handler)
-        if old_handler is _owned_queue_handler or isinstance(old_handler, _PassThroughQueueHandler):
+        if isinstance(old_handler, _PassThroughQueueHandler):
             old_handler.close()
     _owned_queue_handler = queue_handler
     root_logger.addHandler(queue_handler)

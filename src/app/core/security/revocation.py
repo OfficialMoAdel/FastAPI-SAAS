@@ -177,12 +177,15 @@ async def blacklist_tokens(
                     error=str(e),
                 )
         finally:
-            if tokens_for_cache:
-                await add_many_fn(tokens_for_cache)
-            # Re-evict and bump epoch AFTER DB commit + Redis write so any read
-            # that completed between the pre-commit eviction and commit is purged.
-            for target_jti, target_token in evict_targets:
-                _evict_tenantless_clean_cache(target_jti, target_token)
+            try:
+                if tokens_for_cache:
+                    await add_many_fn(tokens_for_cache)
+            finally:
+                # Re-evict and bump epoch AFTER DB commit + Redis write (even if
+                # Redis write raises during an outage) so any read that completed
+                # between the pre-commit eviction and commit is purged.
+                for target_jti, target_token in evict_targets:
+                    _evict_tenantless_clean_cache(target_jti, target_token)
     elif tokens_for_cache:
         try:
             await add_many_fn(tokens_for_cache)

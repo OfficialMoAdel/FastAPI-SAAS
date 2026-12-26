@@ -153,13 +153,17 @@ class TestCheckoutCancelOwnership:
     @staticmethod
     def _service(sub_user_id: int, sub_tenant_id: UUID) -> Any:
         from src.app.modules.billing.subscription_service import UserSubscriptionService
+        from src.app.shared.exceptions import ForbiddenError
+
+        def _deny(_sid: Any) -> Any:
+            raise ForbiddenError("Not authorized to cancel")
 
         svc = UserSubscriptionService(db=MagicMock(), tenant_id=OWNER_TENANT)
         svc.get_subscription = AsyncMock(  # type: ignore[method-assign]
             side_effect=(
                 (lambda _sid: {"id": 9, "user_id": sub_user_id, "tenant_id": sub_tenant_id})
                 if sub_tenant_id == OWNER_TENANT
-                else (lambda _sid: (_ for _ in ()).throw(__import__("src.app.shared.exceptions", fromlist=["ForbiddenError"]).ForbiddenError("Not authorized to cancel")))
+                else _deny
             )
         )
         svc.cancel_subscription = AsyncMock(return_value={"id": 9, "status": "canceled"})  # type: ignore[method-assign]

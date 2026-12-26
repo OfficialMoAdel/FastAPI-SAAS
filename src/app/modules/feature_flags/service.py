@@ -12,6 +12,7 @@ Precedence, highest wins: tenant override
 
 import asyncio
 from collections.abc import Awaitable, Sequence
+from contextlib import AsyncExitStack
 from typing import Any, TypeVar, cast
 
 T = TypeVar("T")
@@ -102,10 +103,8 @@ _flag_cache_locks: dict[str, asyncio.Lock] = {}
 _FLAG_LOCK_CAP = 4096
 
 
-async def _with_flag_lock[T](key: str, coro: Awaitable[T]) -> T:
-    """Run `coro` under a per-key lock (singleflight)."""
-    import asyncio
-
+def _get_or_create_flag_lock(key: str) -> asyncio.Lock:
+    """Return (or create with bounded FIFO eviction) the per-key singleflight lock."""
     lock = _flag_cache_locks.get(key)
     if lock is None:
         lock = asyncio.Lock()
@@ -113,7 +112,12 @@ async def _with_flag_lock[T](key: str, coro: Awaitable[T]) -> T:
             for old in list(_flag_cache_locks)[: _FLAG_LOCK_CAP // 10]:
                 _flag_cache_locks.pop(old, None)
         _flag_cache_locks[key] = lock
-    async with lock:
+    return lock
+
+
+async def _with_flag_lock[T](key: str, coro: Awaitable[T]) -> T:
+    """Run `coro` under a per-key lock (singleflight)."""
+    async with _get_or_create_flag_lock(key):
         return await coro
 
 
@@ -127,14 +131,14 @@ def _decision_lock_keys(tenant_id: UUID, feature_names: Sequence[str]) -> list[s
 
 
 async def _with_flag_locks[T](keys: Sequence[str], coro: Awaitable[T]) -> T:
-    """Acquire multiple per-key singleflight locks in deterministic sorted order (Wave 2 P2-16)."""
+    """Acquire multiple per-key singleflight locks iteratively in deterministic sorted order (Wave 2 P2-16)."""
     ordered = sorted(set(keys))
     if not ordered:
         return await coro
-    head, *rest = ordered
-    if not rest:
-        return await _with_flag_lock(head, coro)
-    return await _with_flag_lock(head, _with_flag_locks(rest, coro))
+    async with AsyncExitStack() as stack:
+        for key in ordered:
+            await stack.enter_async_context(_get_or_create_flag_lock(key))
+        return await coro
 
 
 def reset_feature_flag_locks() -> None:
@@ -275,16 +279,33 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             # Wave 2 P2-16 (R1-61): Match against DB driver error (`orig`) ONLY —
             # `str(exc)` embeds SQL & bound parameters, so a user key like
             # "unique_flag" on a NOT NULL error could misclassify as 409.
+            # Inspect constraint_name / column markers (`(key)=` vs `(uuid)=`)
+            # so a legitimate flag key containing "uuid" (e.g. "uuid_support")
+            # is not misclassified as a 500 on fallback branches.
+            constraint_name = str(getattr(orig, "constraint_name", "") or "").lower()
             err_text = str(orig).lower()
             key_markers = ("idx_feature_flag_key", "feature_flags_key_key", "uq_feature_flags_key")
+            uuid_markers = (
+                "uq_feature_flags_uuid",
+                "feature_flags_uuid_key",
+                "idx_feature_flag_uuid",
+                "idx_feature_flags_uuid",
+                "(uuid)=",
+                "feature_flags.uuid",
+            )
+            is_uuid_dup = any(m in constraint_name for m in uuid_markers) or any(
+                m in err_text for m in uuid_markers
+            )
+            is_key_detail = "(key)=" in err_text or "feature_flags.key" in err_text
             is_key_dup = (
-                any(m in err_text for m in key_markers)
-                or (pgcode == "23505" and "uuid" not in err_text)
+                constraint_name in key_markers
+                or any(m in err_text for m in key_markers)
+                or (pgcode == "23505" and (is_key_detail or not is_uuid_dup))
                 or (
                     ("unique" in err_text or "duplicate" in err_text)
                     and "feature_flags" in err_text
                     and "key" in err_text
-                    and "uuid" not in err_text
+                    and (is_key_detail or not is_uuid_dup)
                 )
             )
             if is_key_dup:
@@ -752,10 +773,7 @@ class FeatureFlagService(BaseService[FeatureFlag]):
         global _flag_invalidation_epoch
         _flag_invalidation_epoch += 1
         try:
-            keys = [build_tenant_key("features", tenant_id)]
-            for name in feature_names:
-                keys.append(build_tenant_key(f"feature:{name}", tenant_id))
-                keys.append(build_tenant_key(f"feature_value:{name}", tenant_id))
+            keys = _decision_lock_keys(tenant_id, feature_names)
             await cache_client.delete(*keys)
         except Exception as e:
             # Q-M3: failed invalidation leaves stale tenant flags until TTL —

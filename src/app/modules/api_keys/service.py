@@ -759,15 +759,10 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
                 # P2-6: Isolated upgrade failed and its session is already closed
                 # (no row-lock contention remains); fall back to best-effort
                 # last_used_at tracking on self.db so usage tracking never stalls.
-                try:
-                    await self.crud.update(
-                        db=self.db,
-                        id=result["key_id"],
-                        object={"last_used_at": datetime.now(UTC)},
-                        commit=False,
-                    )
-                except (SQLAlchemyError, OSError, RuntimeError) as e:
-                    logger.warning("failed_to_update_api_key_last_used", key_id=result["key_id"], error=str(e))
+                await self._touch_last_used_best_effort(
+                    key_id=result["key_id"],
+                    tenant_id=result.get("tenant_id"),
+                )
 
         # Cache the result (adapter noops when Redis is down).
         #
@@ -965,15 +960,7 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
         # row (avoiding a PostgreSQL self-deadlock). Both hashed_key and last_used_at
         # are updated atomically inside the isolated session instead.
         if not is_legacy:
-            try:
-                await self.crud.update(
-                    db=self.db,
-                    id=key.id,
-                    object={"last_used_at": datetime.now(UTC)},
-                    commit=False,
-                )
-            except Exception as e:
-                logger.warning("failed_to_update_api_key_last_used", key_id=key.id, error=str(e))
+            await self._touch_last_used_best_effort(key_id=key.id, tenant_id=key.tenant_id)
 
         return {
             "user_id": key.user_id,
@@ -992,6 +979,37 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
             # I2 bridge: tells the caller to re-hash this row forward.
             "_legacy_digest": is_legacy,
         }
+
+    async def _touch_last_used_best_effort(self, *, key_id: int, tenant_id: Any = None) -> None:
+        """Best-effort update of ``last_used_at`` without committing; never breaks API key auth."""
+        from src.app.core.tenancy.context import TenantContextError
+
+        now_ts = datetime.now(UTC)
+        try:
+            try:
+                await self.crud.update(
+                    db=self.db,
+                    id=key_id,
+                    object={"last_used_at": now_ts},
+                    commit=False,
+                )
+            except TenantContextError:
+                if tenant_id is None:
+                    raise
+                from sqlalchemy import update as sa_update
+
+                await execute_scoped(
+                    sa_update(APIKey).where(APIKey.id == key_id).values(last_used_at=now_ts),
+                    db=self.db,
+                    model=APIKey,
+                    scope=ExplicitTenant(
+                        tenant_id=tenant_id,
+                        reason="api_keys:touch_last_used",
+                    ),
+                )
+        except Exception as e:
+            # Best-effort usage tracking must never break API key auth.
+            logger.warning("failed_to_update_api_key_last_used", key_id=key_id, error=str(e))
 
     async def rotate_api_key(
         self,

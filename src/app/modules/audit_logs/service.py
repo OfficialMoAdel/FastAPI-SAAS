@@ -851,7 +851,6 @@ async def _isolate_poison_audit_rows(
     outage prevented isolation (signalling the caller to repush the batch intact).
     """
     from sqlalchemy import insert
-    from sqlalchemy.exc import SQLAlchemyError
 
     poison_payloads: list[Any] = []
     inserted_rows = 0

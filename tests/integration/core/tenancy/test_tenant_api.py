@@ -36,7 +36,11 @@ async def db_session():
     if _use_sqlite:
         pytest.skip("This fixture requires PostgreSQL")
 
-    _pw = settings.POSTGRES_PASSWORD.get_secret_value() if hasattr(settings.POSTGRES_PASSWORD, "get_secret_value") else settings.POSTGRES_PASSWORD
+    _pw = (
+        settings.POSTGRES_PASSWORD.get_secret_value()
+        if hasattr(settings.POSTGRES_PASSWORD, "get_secret_value")
+        else settings.POSTGRES_PASSWORD
+    )
     engine = create_async_engine(
         f"{settings.POSTGRES_ASYNC_PREFIX}{settings.POSTGRES_USER}:{_pw}"
         f"@{settings.POSTGRES_SERVER}:{settings.POSTGRES_PORT}/{settings.POSTGRES_DB}",

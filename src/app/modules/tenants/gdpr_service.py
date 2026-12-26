@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import secrets
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -71,6 +72,25 @@ _REDACTED = "[REDACTED]"
 
 _AUDIT_ANONYMIZE_BATCH_SIZE = 500
 _AUDIT_SCRUB_IDENTITY_CHUNK_SIZE = 50
+_AUDIT_DISCOVERY_BATCH_SIZE = 500
+_AUDIT_SCRUB_SEEN_IDS_CAP = 50_000
+
+
+@dataclass(slots=True)
+class _DeferredAnonymizeSideEffect:
+    """Typed container for post-commit GDPR anonymization side effects."""
+
+    user_id: int
+    tenant_id: UUID
+    old_username: str
+    old_email: str
+    token_version: int
+    actor_user_id: int | None
+    reason: str
+    summary: dict[str, Any]
+    extra_tenant_ids: list[UUID]
+    storage_paths: list[str]
+    api_key_hashes: list[str]
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -126,6 +146,15 @@ def _resolve_row_pii_tokens(
     return frozenset(row_tokens)
 
 
+def _build_email_token_pattern(tokens: frozenset[str]) -> re.Pattern[str] | None:
+    """Compile a case-insensitive regex matching email PII tokens (longest-first)."""
+    emails = sorted((tok for tok in tokens if tok and "@" in tok), key=len, reverse=True)
+    if not emails:
+        return None
+    joined = "|".join(re.escape(tok) for tok in emails)
+    return re.compile(joined, re.IGNORECASE)
+
+
 def _build_non_email_token_pattern(tokens: frozenset[str]) -> re.Pattern[str] | None:
     """Compile a word-boundary regex for non-email PII tokens (e.g. usernames)."""
     non_email = sorted((tok for tok in tokens if tok and "@" not in tok), key=len, reverse=True)
@@ -140,6 +169,7 @@ def _redact_audit_details(
     *,
     known_pii: frozenset[str],
     redact_all_pii_keys: bool = True,
+    _email_pattern: re.Pattern[str] | None = None,
     _token_pattern: re.Pattern[str] | None = None,
     _pattern_computed: bool = False,
 ) -> tuple[Any, bool]:
@@ -148,10 +178,12 @@ def _redact_audit_details(
     When ``redact_all_pii_keys`` is True (rows authored by the erased user),
     every key in ``_PII_AUDIT_DETAIL_KEYS`` is redacted unconditionally.
     When False (rows authored by another actor where the erased user is the
-    target/subject), only leaves matching ``known_pii`` are redacted so the
-    acting admin's unrelated metadata is preserved.
+    target/subject), only PII tokens matching ``known_pii`` are redacted
+    (using token-level substitution on free-text strings so surrounding
+    compliance evidence is preserved while PII is completely scrubbed).
     """
     if not _pattern_computed:
+        _email_pattern = _build_email_token_pattern(known_pii)
         _token_pattern = _build_non_email_token_pattern(known_pii)
         _pattern_computed = True
     if isinstance(value, dict):
@@ -167,6 +199,7 @@ def _redact_audit_details(
                 v,
                 known_pii=known_pii,
                 redact_all_pii_keys=redact_all_pii_keys,
+                _email_pattern=_email_pattern,
                 _token_pattern=_token_pattern,
                 _pattern_computed=True,
             )
@@ -182,6 +215,7 @@ def _redact_audit_details(
                 item,
                 known_pii=known_pii,
                 redact_all_pii_keys=redact_all_pii_keys,
+                _email_pattern=_email_pattern,
                 _token_pattern=_token_pattern,
                 _pattern_computed=True,
             )
@@ -189,14 +223,24 @@ def _redact_audit_details(
                 changed = True
             out_list.append(new_item)
         return out_list, changed
-    if isinstance(value, str) and value and known_pii:
+    if isinstance(value, str) and value and value != _REDACTED and known_pii:
         lowered = value.lower()
-        if (
-            lowered in known_pii
-            or any(token in lowered for token in known_pii if "@" in token)
-            or (_token_pattern is not None and _token_pattern.search(value) is not None)
-        ):
+        if lowered in known_pii:
             return _REDACTED, True
+        updated = value
+        # Scrub full email addresses BEFORE username tokens so "alice@acme.local"
+        # never degrades to "[REDACTED]@acme.local".
+        if _email_pattern is not None:
+            updated = _email_pattern.sub(_REDACTED, updated)
+        if _token_pattern is not None:
+            # Skip already-inserted "[REDACTED]" placeholders so common usernames
+            # like "redacted" remain idempotent across passes.
+            if _REDACTED in updated:
+                updated = _REDACTED.join(_token_pattern.sub(_REDACTED, part) for part in updated.split(_REDACTED))
+            else:
+                updated = _token_pattern.sub(_REDACTED, updated)
+        if updated != value:
+            return updated, True
     return value, False
 
 
@@ -742,7 +786,8 @@ class GDPRService:
         *,
         user_identities: Sequence[tuple[int, str, str] | tuple[int, str, str, Iterable[UUID]]],
         default_scoped_tenants: frozenset[UUID],
-        seen_audit_ids: set[UUID],
+        seen_audit_ids: set[UUID] | None,
+        participating_tenants: dict[int, set[UUID]] | None = None,
     ) -> int:
         """Execute one keyset-paginated scrub pass for a bounded chunk of user identities."""
         user_ids: set[int] = set()
@@ -767,18 +812,23 @@ class GDPRService:
                     usernames_by_tenant.setdefault(tid, set()).add(uname_lower)
 
         global_email_pii = frozenset(global_emails)
-        pattern_cache: dict[frozenset[str], re.Pattern[str] | None] = {}
+        pattern_cache: dict[frozenset[str], tuple[re.Pattern[str] | None, re.Pattern[str] | None]] = {}
         audit_logs_anonymized = 0
         audit_batch_size = _AUDIT_ANONYMIZE_BATCH_SIZE
         last_audit_id: UUID | None = None
 
         if author_usernames:
-            participating = await self._discover_participating_audit_tenants(user_ids)
-            for uid, tids in participating.items():
+            participating = (
+                participating_tenants
+                if participating_tenants is not None
+                else await self._discover_participating_audit_tenants(user_ids)
+            )
+            for uid in user_ids:
                 uname = author_usernames.get(uid)
-                if uname:
-                    for tid in tids:
-                        usernames_by_tenant.setdefault(tid, set()).add(uname)
+                if not uname:
+                    continue
+                for tid in participating.get(uid, ()):
+                    usernames_by_tenant.setdefault(tid, set()).add(uname)
 
         audit_predicates = _build_audit_scrub_predicates(
             user_ids=user_ids,
@@ -810,20 +860,29 @@ class GDPRService:
                         usernames_by_tenant=usernames_by_tenant,
                     )
                     if row_known_pii not in pattern_cache:
-                        pattern_cache[row_known_pii] = _build_non_email_token_pattern(row_known_pii)
+                        pattern_cache[row_known_pii] = (
+                            _build_email_token_pattern(row_known_pii),
+                            _build_non_email_token_pattern(row_known_pii),
+                        )
+                    email_pattern, token_pattern = pattern_cache[row_known_pii]
                     redacted_details, changed = _redact_audit_details(
                         audit_row.details,
                         known_pii=row_known_pii,
                         redact_all_pii_keys=is_author,
-                        _token_pattern=pattern_cache[row_known_pii],
+                        _email_pattern=email_pattern,
+                        _token_pattern=token_pattern,
                         _pattern_computed=True,
                     )
                     if changed:
                         audit_row.details = redacted_details
                         row_changed = True
-                if row_changed and audit_row.id not in seen_audit_ids:
-                    seen_audit_ids.add(audit_row.id)
-                    audit_logs_anonymized += 1
+                if row_changed:
+                    if seen_audit_ids is None:
+                        audit_logs_anonymized += 1
+                    elif audit_row.id not in seen_audit_ids:
+                        if len(seen_audit_ids) < _AUDIT_SCRUB_SEEN_IDS_CAP:
+                            seen_audit_ids.add(audit_row.id)
+                        audit_logs_anonymized += 1
             await self.db.flush()
             last_audit_id = audit_rows[-1].id
             if len(audit_rows) < audit_batch_size:
@@ -841,19 +900,33 @@ class GDPRService:
         if not user_identities:
             return 0
         default_scoped_tenants = frozenset(scoped_tenant_ids or ())
-        seen_audit_ids: set[UUID] = set()
+        multi_chunk = len(user_identities) > _AUDIT_SCRUB_IDENTITY_CHUNK_SIZE
+        # Within a single chunk, keyset pagination visits every AuditLog.id at most once;
+        # only multi-chunk offboards need bounded cross-chunk deduplication.
+        seen_audit_ids: set[UUID] | None = set() if multi_chunk else None
         total_anonymized = 0
         async with bypass_rls(
             self.db,
             reason="GDPR Art. 17 cross-tenant audit log PII erasure",
             user_id=actor_ref,
         ):
+            # Discover participating tenants once up front (in bounded IN batches)
+            # instead of repeating the discovery scan for every 50-user chunk.
+            all_username_uids = [entry[0] for entry in user_identities if entry[2]]
+            participating_tenants: dict[int, set[UUID]] = {}
+            for d_start in range(0, len(all_username_uids), _AUDIT_DISCOVERY_BATCH_SIZE):
+                uid_batch = set(all_username_uids[d_start : d_start + _AUDIT_DISCOVERY_BATCH_SIZE])
+                discovered = await self._discover_participating_audit_tenants(uid_batch)
+                for uid, tids in discovered.items():
+                    participating_tenants.setdefault(uid, set()).update(tids)
+
             for start in range(0, len(user_identities), _AUDIT_SCRUB_IDENTITY_CHUNK_SIZE):
                 chunk = user_identities[start : start + _AUDIT_SCRUB_IDENTITY_CHUNK_SIZE]
                 total_anonymized += await self._scrub_audit_logs_chunk(
                     user_identities=chunk,
                     default_scoped_tenants=default_scoped_tenants,
                     seen_audit_ids=seen_audit_ids,
+                    participating_tenants=participating_tenants,
                 )
         return total_anonymized
 
@@ -865,7 +938,7 @@ class GDPRService:
         actor_user_id: int | None = None,
         reason: str = "gdpr_erasure",
         commit: bool = True,
-        _deferred_side_effects: list[dict[str, Any]] | None = None,
+        _deferred_side_effects: list[_DeferredAnonymizeSideEffect] | None = None,
         _skip_audit_scrub: bool = False,
     ) -> dict[str, Any]:
         """Irreversibly scrub a user's PII & credentials while retaining financial/audit ledgers."""
@@ -1076,29 +1149,45 @@ class GDPRService:
             "billing_records_retained": billing_retained,
             "subscriptions_retained": subs_retained,
         }
-        side_effect_ctx: dict[str, Any] = {
-            "user_id": user_id,
-            "tenant_id": tenant_id,
-            "old_username": old_username,
-            "old_email": old_email,
-            "token_version": user.token_version,
-            "actor_user_id": actor_user_id,
-            "reason": reason,
-            "summary": summary,
-            "extra_tenant_ids": extra_tenant_ids,
-            "storage_paths": user_storage_paths,
-            "api_key_hashes": user_api_key_hashes,
-        }
+        side_effect = _DeferredAnonymizeSideEffect(
+            user_id=user_id,
+            tenant_id=tenant_id,
+            old_username=old_username,
+            old_email=old_email,
+            token_version=user.token_version,
+            actor_user_id=actor_user_id,
+            reason=reason,
+            summary=summary,
+            extra_tenant_ids=extra_tenant_ids,
+            storage_paths=user_storage_paths,
+            api_key_hashes=user_api_key_hashes,
+        )
 
         if commit:
             await self.db.commit()
-            await self._post_anonymize_side_effects(**side_effect_ctx)
+            await self._run_deferred_side_effect(side_effect)
         elif _deferred_side_effects is not None:
-            _deferred_side_effects.append(side_effect_ctx)
+            _deferred_side_effects.append(side_effect)
         else:
-            await self._post_anonymize_side_effects(**side_effect_ctx)
+            await self._run_deferred_side_effect(side_effect)
 
         return summary
+
+    async def _run_deferred_side_effect(self, effect: _DeferredAnonymizeSideEffect) -> None:
+        """Dispatch a typed ``_DeferredAnonymizeSideEffect`` to ``_post_anonymize_side_effects``."""
+        await self._post_anonymize_side_effects(
+            user_id=effect.user_id,
+            tenant_id=effect.tenant_id,
+            old_username=effect.old_username,
+            old_email=effect.old_email,
+            token_version=effect.token_version,
+            actor_user_id=effect.actor_user_id,
+            reason=effect.reason,
+            summary=effect.summary,
+            extra_tenant_ids=effect.extra_tenant_ids,
+            storage_paths=effect.storage_paths,
+            api_key_hashes=effect.api_key_hashes,
+        )
 
     async def export_tenant_data(
         self,
@@ -1288,7 +1377,7 @@ class GDPRService:
     ) -> dict[str, Any]:
         """Deactivate tenant, anonymize all users, purge pending invitations, and stage outbox event."""
         actor_ref = str(actor_user_id) if actor_user_id is not None else None
-        deferred_side_effects: list[dict[str, Any]] = []
+        deferred_side_effects: list[_DeferredAnonymizeSideEffect] = []
         now = datetime.now(UTC)
 
         async with bypass_rls(self.db, reason="GDPR tenant offboarding", user_id=actor_ref):
@@ -1330,7 +1419,7 @@ class GDPRService:
                         _skip_audit_scrub=True,
                     )
                     user_extra_tids: list[UUID] = (
-                        deferred_side_effects[-1].get("extra_tenant_ids", [])
+                        deferred_side_effects[-1].extra_tenant_ids
                         if len(deferred_side_effects) > before_len
                         else []
                     )
@@ -1439,8 +1528,8 @@ class GDPRService:
             await self.db.commit()
 
         # 6. Execute deferred per-user cache invalidation, storage purges & audits ONLY after commit.
-        for side_effect_ctx in deferred_side_effects:
-            await self._post_anonymize_side_effects(**side_effect_ctx)
+        for side_effect in deferred_side_effects:
+            await self._run_deferred_side_effect(side_effect)
 
         if remaining_api_key_hashes:
             await self._tombstone_api_keys(remaining_api_key_hashes)

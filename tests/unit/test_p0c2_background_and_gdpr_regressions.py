@@ -470,7 +470,7 @@ class TestP0C2121And122GdprErasureAndOffboarding:
         assert changed is True
         assert redacted["email"] == "[REDACTED]"
         assert redacted["nested"]["invitee_email"] == "[REDACTED]"
-        assert redacted["nested"]["note"] == "[REDACTED]"
+        assert redacted["nested"]["note"] == "invited [REDACTED]"
         assert redacted["safe_count"] == 3
 
     @pytest.mark.asyncio

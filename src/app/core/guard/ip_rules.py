@@ -22,6 +22,7 @@ from src.app.core.exceptions.cache_exceptions import MissingClientError
 from src.app.core.json_utils import json_dumps, json_loads
 from src.app.core.logger import get_logger
 from src.app.core.utils import cache
+from src.app.core.utils.ip_utils import canonicalize_ip_key
 
 logger = get_logger(__name__)
 
@@ -104,11 +105,7 @@ _ip_status_l1_seam = L1Cache(
 )
 
 
-def _canonical_ip(ip_address: object) -> str:
-    """Normalize IPv4/IPv6/IPv4-mapped addresses to one canonical key form (Wave 1 P1-7 / P2-1)."""
-    from src.app.core.utils.ip_utils import canonicalize_ip_key
-
-    return canonicalize_ip_key(ip_address)
+_canonical_ip = canonicalize_ip_key
 
 
 def invalidate_ip_status_cache(ip_address: str | None = None) -> None:

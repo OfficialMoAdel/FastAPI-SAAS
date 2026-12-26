@@ -181,17 +181,32 @@ class EnvironmentValidator:
             # Wave 1 P1-3 (R2-37) + P1-2: Validate FRONTEND_URL at boot in staging/production
             # so token-link flows (password reset, magic link, verification, invites)
             # fail fast at startup instead of turning into localhost links or request-time 500s.
+            from src.app.core.config import is_local_or_unspecified_host
+
             raw_frontend_url = os.getenv("FRONTEND_URL")
             frontend_url = (
                 raw_frontend_url.strip()
                 if raw_frontend_url is not None
                 else (_settings.app.FRONTEND_URL or "").strip()
             )
-            default_frontend = str(_settings.app.model_fields["FRONTEND_URL"].default or "").strip().rstrip("/")
+            default_frontend = (
+                str(type(_settings.app).model_fields["FRONTEND_URL"].default or "").strip().rstrip("/")
+            )
             is_builtin_default = raw_frontend_url is None and frontend_url.rstrip("/") == default_frontend
-            parsed_frontend = urlparse(frontend_url) if frontend_url else None
-            frontend_host = (parsed_frontend.hostname or "").lower() if parsed_frontend is not None else ""
-            is_local_host = frontend_host in ("localhost", "127.0.0.1", "::1")
+            try:
+                parsed_frontend = urlparse(frontend_url) if frontend_url else None
+            except ValueError:
+                parsed_frontend = None
+            frontend_host = (parsed_frontend.hostname or "").strip().lower() if parsed_frontend is not None else ""
+            is_local_host = is_local_or_unspecified_host(frontend_host)
+            has_disallowed_url_parts = parsed_frontend is not None and bool(
+                ";" in parsed_frontend.netloc
+                or parsed_frontend.params
+                or parsed_frontend.query
+                or parsed_frontend.fragment
+                or parsed_frontend.username
+                or parsed_frontend.password
+            )
             if (
                 not frontend_url
                 or is_builtin_default
@@ -200,14 +215,16 @@ class EnvironmentValidator:
                 or not parsed_frontend.netloc
                 or not frontend_host
                 or is_local_host
+                or has_disallowed_url_parts
             ):
                 results.append(
                     ValidationResult(
                         key="FRONTEND_URL",
                         severity=ValidationSeverity.ERROR,
                         message=(
-                            f"FRONTEND_URL must be configured as a non-local http(s) URL with a valid host "
-                            f"in {env_name} deployments for auth and notification token links"
+                            "FRONTEND_URL must be configured as a non-local http(s) origin URL without "
+                            f"query, fragment, or embedded credentials in {env_name} deployments for "
+                            "auth, SSO, and notification token links"
                         ),
                     )
                 )

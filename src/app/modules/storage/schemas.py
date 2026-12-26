@@ -109,7 +109,7 @@ def _storage_root() -> Path:
 def default_local_credentials(tenant_id: UUID) -> dict[str, str]:
     """Build default tenant-scoped LOCAL storage credentials inside ``STORAGE_LOCAL_ROOT`` (P2-14)."""
     default_base_path = str((_storage_root() / str(tenant_id)).resolve())
-    return {"base_path": default_base_path, "base_url": "/files"}
+    return LocalCredentials(base_path=default_base_path).model_dump()
 
 
 class StorageSettingsBase(BaseModel):
@@ -324,6 +324,7 @@ __all__ = [
     "S3Credentials",
     "AzureCredentials",
     "LocalCredentials",
+    "default_local_credentials",
     "StorageSettingsBase",
     "StorageSettingsCreate",
     "StorageSettingsUpdate",

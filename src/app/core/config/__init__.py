@@ -114,6 +114,35 @@ __all__ = [
 _FLAT_ACCESSOR_WARNED: set[str] = set()
 
 
+def is_local_or_unspecified_host(hostname: str) -> bool:
+    """Return True if ``hostname`` refers to localhost, loopback, or an unspecified address.
+
+    Shared by CORS origin validation and ``EnvironmentValidator`` (``FRONTEND_URL``)
+    so trailing dots, ``*.localhost`` subdomains, IPv6 loopback/unspecified,
+    IPv4-mapped IPv6 addresses, and non-canonical ``inet_aton`` IPv4 literals
+    (e.g. ``127.1``, ``2130706433``) are rejected uniformly across all boot checks.
+    """
+    normalized = hostname.strip().lower().rstrip(".")
+    if not normalized:
+        return False
+    if normalized == "localhost" or normalized.endswith(".localhost"):
+        return True
+    try:
+        ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(normalized)
+    except ValueError:
+        try:
+            packed = socket.inet_aton(normalized)
+            ip = ipaddress.IPv4Address(packed)
+        except OSError:
+            return False
+    ipv4_mapped = getattr(ip, "ipv4_mapped", None)
+    return bool(
+        ip.is_loopback
+        or ip.is_unspecified
+        or (ipv4_mapped is not None and (ipv4_mapped.is_loopback or ipv4_mapped.is_unspecified))
+    )
+
+
 class Settings(BaseSettings):
     """Main application settings using composition.
 
@@ -183,30 +212,13 @@ class Settings(BaseSettings):
                 if stripped.lower() == "null":
                     disallowed_origins.append(origin)
                     continue
-                parsed = urlparse(stripped if "://" in stripped else f"http://{stripped}")
-                hostname = (parsed.hostname or "").strip().lower().rstrip(".")
-                if not hostname:
-                    disallowed_origins.append(origin)
-                    continue
-                if hostname == "localhost" or hostname.endswith(".localhost"):
-                    disallowed_origins.append(origin)
-                    continue
                 try:
-                    ip = ipaddress.ip_address(hostname)
+                    parsed = urlparse(stripped if "://" in stripped else f"http://{stripped}")
                 except ValueError:
-                    # P2-7: Also catch non-canonical IPv4 literals (e.g. 127.1, 2130706433)
-                    # accepted by browsers via inet_aton.
-                    try:
-                        packed = socket.inet_aton(hostname)
-                        ip = ipaddress.IPv4Address(packed)
-                    except OSError:
-                        continue
-                ipv4_mapped = getattr(ip, "ipv4_mapped", None)
-                if (
-                    ip.is_loopback
-                    or ip.is_unspecified
-                    or (ipv4_mapped is not None and (ipv4_mapped.is_loopback or ipv4_mapped.is_unspecified))
-                ):
+                    disallowed_origins.append(origin)
+                    continue
+                hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+                if not hostname or is_local_or_unspecified_host(hostname):
                     disallowed_origins.append(origin)
             if disallowed_origins:
                 raise ValueError(
@@ -302,13 +314,13 @@ class Settings(BaseSettings):
     def _delegation_map(self) -> dict[str, str]:
         if "_delegation_map" not in self.__dict__:
             dmap = {}
-            for field_name in self.model_fields:
+            for field_name in type(self).model_fields:
                 if field_name == "model_config":
                     continue
                 try:
                     component = super().__getattribute__(field_name)
-                    # Use model_fields and __pydantic_computed_fields__ to avoid hasattr
-                    for key in component.model_fields:
+                    # Use class-level model_fields (Pydantic 2.11+ deprecates instance access)
+                    for key in type(component).model_fields:
                         dmap[key] = field_name
                     computed = getattr(type(component), "__pydantic_computed_fields__", {})
                     for key in computed:
@@ -379,9 +391,10 @@ class Settings(BaseSettings):
         raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{name}'")
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name in self.model_fields or name.startswith("_") or name == "model_config":
+        model_fields = type(self).model_fields
+        if name in model_fields or name.startswith("_") or name == "model_config":
             super().__setattr__(name, value)
-            if name in self.model_fields and "_delegation_map" in self.__dict__:
+            if name in model_fields and "_delegation_map" in self.__dict__:
                 del self.__dict__["_delegation_map"]
             return
 

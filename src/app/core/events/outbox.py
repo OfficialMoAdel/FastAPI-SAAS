@@ -10,6 +10,7 @@ even if Redis was unreachable at commit time.
 
 from __future__ import annotations
 
+import math
 import time
 import uuid as uuid_pkg
 from collections.abc import Awaitable, Callable
@@ -31,9 +32,10 @@ from src.app.core.db.database import Base
 from src.app.core.events.priority import EventPriority
 from src.app.core.json_utils import json_dumps, json_loads
 from src.app.core.logger import get_logger
-from src.app.core.security.encryption import DecryptionError
+from src.app.core.security.encryption import DecryptionError, EncryptionError
 from src.app.core.tenancy.context import get_current_tenant
 from src.app.core.tenancy.lifecycle import bind_tenant, fabricate_job_tenant, preserved_tenant
+from src.app.shared.exceptions import ServiceUnavailableError
 
 if TYPE_CHECKING:
     from src.app.core.security.encryption import CredentialEncryption
@@ -86,8 +88,7 @@ def _is_sensitive_context_key(key: str) -> bool:
 def _resolve_outbox_encryptor() -> CredentialEncryption | None:
     """Resolve Fernet encryptor for outbox protection; fail-closed outside local."""
     from src.app.core.config import EnvironmentOption, settings
-    from src.app.core.security.encryption import EncryptionError, get_encryption
-    from src.app.shared.exceptions import ServiceUnavailableError
+    from src.app.core.security.encryption import get_encryption
 
     try:
         return get_encryption()
@@ -119,9 +120,6 @@ def protect_outbox_payload(payload: dict[str, Any]) -> dict[str, Any]:
             encryption_checked = True
         if encryption is None:
             return val
-        from src.app.core.security.encryption import EncryptionError
-        from src.app.shared.exceptions import ServiceUnavailableError
-
         try:
             return {_ENCRYPTED_VALUE_MARKER: encryption.encrypt_column(val)}
         except EncryptionError as exc:
@@ -129,16 +127,18 @@ def protect_outbox_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     def _encrypt_scalar_json(val: int | float) -> Any:
         nonlocal encryption, encryption_checked
+        if isinstance(val, float) and not math.isfinite(val):
+            raise ValueError("Sensitive outbox scalar must be a finite number.")
         if not encryption_checked:
             encryption = _resolve_outbox_encryptor()
             encryption_checked = True
         if encryption is None:
             return val
-        from src.app.core.security.encryption import EncryptionError
-        from src.app.shared.exceptions import ServiceUnavailableError
-
         try:
-            encoded = str(json_dumps(val, as_str=True))
+            encoded = json_dumps(val, as_str=True)
+        except TypeError as exc:
+            raise ValueError("Sensitive outbox scalar cannot be JSON-encoded.") from exc
+        try:
             return {
                 _ENCRYPTED_VALUE_MARKER: encryption.encrypt_column(encoded),
                 _ENCRYPTED_JSON_MARKER: True,
@@ -521,8 +521,9 @@ async def purge_published_outbox_events(
     deadline = time.monotonic() + max_duration_seconds if max_duration_seconds > 0 else None
 
     total_removed = 0
+    batches_run = 0
     while True:
-        if total_removed > 0 and deadline is not None and time.monotonic() >= deadline:
+        if batches_run > 0 and deadline is not None and time.monotonic() >= deadline:
             logger.warning(
                 "outbox_purge_time_budget_reached",
                 removed=total_removed,
@@ -552,6 +553,7 @@ async def purge_published_outbox_events(
         )
         result = await db.execute(del_stmt)
         await db.commit()
+        batches_run += 1
         rowcount = getattr(result, "rowcount", None)
         removed = (
             int(rowcount)
@@ -559,6 +561,13 @@ async def purge_published_outbox_events(
             else len(batch_ids)
         )
         total_removed += removed
+        if removed == 0:
+            logger.warning(
+                "outbox_purge_zero_rowcount_stopping",
+                batch_size=len(batch_ids),
+                removed=total_removed,
+            )
+            break
         if len(batch_ids) < effective_batch:
             break
     return total_removed

@@ -41,7 +41,12 @@ def test_resolve_entitlement_known_tiers() -> None:
     enterprise = resolve_entitlement("enterprise")
 
     assert free.webhook_test_limit < basic.webhook_test_limit < pro.webhook_test_limit < enterprise.webhook_test_limit
-    assert free.storage_quota_bytes < basic.storage_quota_bytes < pro.storage_quota_bytes < enterprise.storage_quota_bytes
+    assert (
+        free.storage_quota_bytes
+        < basic.storage_quota_bytes
+        < pro.storage_quota_bytes
+        < enterprise.storage_quota_bytes
+    )
     assert free.ai_monthly_tokens < basic.ai_monthly_tokens < pro.ai_monthly_tokens < enterprise.ai_monthly_tokens
     assert free.ai_max_sessions < basic.ai_max_sessions < pro.ai_max_sessions < enterprise.ai_max_sessions
 

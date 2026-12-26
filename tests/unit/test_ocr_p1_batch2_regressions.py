@@ -286,6 +286,9 @@ async def test_r1_46_refund_updated_registered_and_records_succeeded_refund_idem
     tenant_id = uuid4()
     sub_ref = SubscriptionRef(tenant_id=tenant_id, user_id=7, subscription_id=3)
     fake_db = AsyncMock()
+    empty_delta_res = MagicMock()
+    empty_delta_res.scalars.return_value.all.return_value = []
+    fake_db.execute = AsyncMock(return_value=empty_delta_res)
 
     @asynccontextmanager
     async def _fake_tenant_ctx(_tid: Any):

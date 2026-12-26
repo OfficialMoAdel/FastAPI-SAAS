@@ -273,13 +273,16 @@ async def test_p1_5_auth_info_miss_evicts_epoch_l1_l2_and_publishes_peers() -> N
     users_cache_mod._auth_info_l1[cache_key] = {"id": 9, "tier": None}
     epoch_before = get_auth_info_epoch()
 
+    fake_redis = MagicMock()
+    fake_redis.delete = AsyncMock(return_value=1)
+
     with (
         patch.object(UserCacheInvalidator, "get_cached_user", AsyncMock(return_value=None)),
         patch(
             "src.app.modules.users.directory.crud_users.get_user_with_tier_eager",
             AsyncMock(return_value=None),
         ),
-        patch("src.app.core.cache.client.cache_client.delete", AsyncMock()) as mock_del,
+        patch("src.app.modules.users.cache.get_redis", return_value=fake_redis),
         patch.object(users_cache_mod._auth_info_l1_seam, "publish_many", AsyncMock()) as mock_pub,
     ):
         res = await UserDirectory(AsyncMock()).auth_info_dict(email="revoked@example.com", tenant_id=tid)
@@ -287,7 +290,7 @@ async def test_p1_5_auth_info_miss_evicts_epoch_l1_l2_and_publishes_peers() -> N
     assert res is None
     assert get_auth_info_epoch() > epoch_before
     assert cache_key not in users_cache_mod._auth_info_l1
-    mock_del.assert_awaited_once_with(cache_key)
+    fake_redis.delete.assert_awaited_once_with(cache_key)
     mock_pub.assert_awaited_once_with([cache_key])
 
 
@@ -298,13 +301,13 @@ async def test_p1_5_auth_info_miss_evicts_epoch_l1_l2_and_publishes_peers() -> N
 
 @pytest.mark.asyncio
 async def test_p1_6_rbac_batch_fallback_deletes_and_repairs_wrongtype_gen_key() -> None:
-    ops: list[tuple[str, str]] = []
+    ops: list[tuple[Any, ...]] = []
     call_idx = 0
 
     class _FakePipe:
         def __init__(self, idx: int) -> None:
             self._idx = idx
-            self._local_ops: list[tuple[str, str]] = []
+            self._local_ops: list[tuple[Any, ...]] = []
 
         async def __aenter__(self) -> _FakePipe:
             return self
@@ -320,6 +323,9 @@ async def test_p1_6_rbac_batch_fallback_deletes_and_repairs_wrongtype_gen_key() 
 
         def expire(self, key: str, _ttl: int) -> None:
             self._local_ops.append(("expire", key))
+
+        def set(self, key: str, value: str, ex: int | None = None) -> None:
+            self._local_ops.append(("set", key, value, ex))
 
         def publish(self, ch: str, msg: str) -> None:
             self._local_ops.append(("pub", f"{ch}:{msg}"))
@@ -347,10 +353,12 @@ async def test_p1_6_rbac_batch_fallback_deletes_and_repairs_wrongtype_gen_key() 
     mask_key = rbac_deps._get_bitmask_cache_key(7, tid)
     assert ("del", mask_key) in ops
     assert ("del", gen_key) in ops
-    assert ("incr", gen_key) in ops
-    assert ("expire", gen_key) in ops
-    # DEL must precede INCR on gen_key so WRONGTYPE is cleared before recreation
-    assert ops.index(("del", gen_key)) < ops.index(("incr", gen_key))
+    set_ops = [op for op in ops if op[0] == "set" and op[1] == gen_key]
+    assert len(set_ops) == 1
+    assert int(set_ops[0][2]) > 1  # monotonic int64 token, never resets to "1"
+    assert set_ops[0][3] == rbac_deps.PERMISSIONS_CACHE_TTL * 2
+    # DEL must precede SET on gen_key so WRONGTYPE is cleared before recreation
+    assert ops.index(("del", gen_key)) < ops.index(set_ops[0])
 
 
 # ---------------------------------------------------------------------------

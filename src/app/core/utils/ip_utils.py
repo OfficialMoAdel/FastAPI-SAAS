@@ -62,9 +62,12 @@ def _normalize_ip(ip_str: str) -> str | None:
 def sanitize_ip_for_db(ip: object) -> str | None:
     """Return a canonical IPv4/IPv6 string for PostgreSQL INET columns, or None (P0-A 37.2 / P1-7).
 
-    Non-IP sentinel strings (e.g. ``"unknown"``, ``"testclient"``, malformed
-    proxy headers) and non-string payloads return ``None`` instead of triggering
-    ``AttributeError`` or ``asyncpg.DataError`` on ``INET`` columns.
+    Accepts ``str`` values and ``ipaddress.IPv4Address`` / ``ipaddress.IPv6Address``
+    instances (canonicalizing IPv6 via ``.compressed`` and unwrapping IPv4-mapped
+    IPv6 addresses such as ``::ffff:1.2.3.4`` -> ``1.2.3.4``). Non-IP sentinel
+    strings (e.g. ``"unknown"``, ``"testclient"``, malformed proxy headers) and all
+    other non-string payloads return ``None`` instead of triggering ``AttributeError``
+    or ``asyncpg.DataError`` on ``INET`` columns.
     """
     if isinstance(ip, ipaddress.IPv4Address | ipaddress.IPv6Address):
         if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:

@@ -557,7 +557,9 @@ class TestRoleServiceUserAssignment:
             await role_service.remove_role_from_user(user_id=123, role_id=1)
 
             mock_user_dir_cls.return_value.member.assert_awaited_once_with(
-                id=123, tenant_id=MockUser.DEFAULT_TENANT_ID
+                id=123,
+                tenant_id=MockUser.DEFAULT_TENANT_ID,
+                exclude_revoked_membership=False,
             )
             # Atomic path: single DELETE statement, no loaded-object db.delete.
             mock_remove.assert_awaited_once_with(mock_db, role_service.tenant_id, 123, 1)
@@ -586,7 +588,9 @@ class TestRoleServiceUserAssignment:
                 await role_service.remove_role_from_user(user_id=999, role_id=1)
 
             mock_user_dir_cls.return_value.member.assert_awaited_once_with(
-                id=999, tenant_id=MockUser.DEFAULT_TENANT_ID
+                id=999,
+                tenant_id=MockUser.DEFAULT_TENANT_ID,
+                exclude_revoked_membership=False,
             )
             mock_remove.assert_not_called()
 

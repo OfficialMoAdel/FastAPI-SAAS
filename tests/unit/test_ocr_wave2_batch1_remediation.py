@@ -256,18 +256,21 @@ def test_wave2_p2_5_log_sanitizer_redacts_invalid_utf8_bytes_under_sensitive_key
 
 @pytest.mark.asyncio
 async def test_wave2_p2_6_directory_active_excludes_revoked_and_evicts_on_db_miss() -> None:
+    fake_redis = MagicMock()
+    fake_redis.delete = AsyncMock(return_value=1)
     with (
         patch("src.app.modules.users.directory.UserCacheInvalidator.get_cached_user", AsyncMock(return_value=None)),
         patch(
             "src.app.modules.users.directory.crud_users.get_user_with_tier_eager",
             AsyncMock(return_value=None),
         ) as mock_get,
-        patch("src.app.core.cache.client.cache_client.delete", AsyncMock()) as mock_del,
+        patch("src.app.modules.users.cache.get_redis", return_value=fake_redis),
+        patch("src.app.modules.users.cache._auth_info_l1_seam.publish_many", AsyncMock()),
     ):
         assert await UserDirectory(AsyncMock()).auth_info_dict(email="revoked@example.com") is None
         mock_get.assert_awaited_once()
         assert mock_get.await_args.kwargs["exclude_revoked_membership"] is True
-        mock_del.assert_awaited_once()
+        fake_redis.delete.assert_awaited_once()
 
     with patch(
         "src.app.modules.users.directory.crud_users.get_user_with_tier_eager",

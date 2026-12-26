@@ -12,6 +12,7 @@ Bitmask Strategy:
 """
 
 import asyncio
+import time
 from collections.abc import Callable
 from typing import Any
 from uuid import UUID
@@ -62,6 +63,21 @@ _BITMASK_L1_TTL = 30.0
 _BITMASK_L1_MAXSIZE = 2048
 _BITMASK_L1_INVALIDATION_CHANNEL = "perms:bitmask:l1_invalidate"
 _bitmask_epoch: int = 0
+_last_fallback_gen_ns: int = 0
+
+
+def _next_monotonic_gen_value() -> str:
+    """Return a strictly increasing integer-string generation token for WRONGTYPE recovery.
+
+    Valid as a Redis 64-bit signed integer so subsequent ``INCR`` calls succeed,
+    and guaranteed never to collide with ``None`` or prior small counter values (``"1"``).
+    """
+    global _last_fallback_gen_ns
+    now_ns = time.time_ns()
+    if now_ns <= _last_fallback_gen_ns:
+        now_ns = _last_fallback_gen_ns + 1
+    _last_fallback_gen_ns = now_ns
+    return str(now_ns)
 
 
 class _EpochTrackingTTLCache(TTLCache[tuple[int, str], int]):
@@ -645,16 +661,15 @@ async def invalidate_users_permissions_cache_batch(user_ids: list[int], tenant_i
                 tenant_id=tenant_id,
                 error=str(gen_err),
             )
+            fallback_gen = _next_monotonic_gen_value()
             async with redis_client.pipeline(transaction=False) as del_pipe:
                 for user_id in user_ids:
                     gen_key = _get_bitmask_gen_key(user_id, tenant_id)
                     bitmask_cache_key = _get_bitmask_cache_key(user_id, tenant_id)
                     del_pipe.delete(bitmask_cache_key)
                     del_pipe.delete(gen_key)
-                    if hasattr(del_pipe, "incr"):
-                        del_pipe.incr(gen_key)
-                        if hasattr(del_pipe, "expire"):
-                            del_pipe.expire(gen_key, PERMISSIONS_CACHE_TTL * 2)
+                    if hasattr(del_pipe, "set"):
+                        del_pipe.set(gen_key, fallback_gen, ex=PERMISSIONS_CACHE_TTL * 2)
                 await del_pipe.execute()
     except Exception as e:
         # P2-1 (17.3): Re-raise Redis delete failures to match the documented
