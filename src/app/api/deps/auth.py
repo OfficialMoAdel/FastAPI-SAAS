@@ -22,10 +22,14 @@ from src.app.core.rbac.superuser_tenant import enforce_superuser_tenant_rule
 from src.app.core.security import TokenType, api_key_scheme, oauth2_scheme, verify_token
 from src.app.core.security.jwt_utils import get_cached_jwt_payload
 from src.app.core.security.multi_org_auth_cache import (
-    _MULTI_ORG_MEMBER_AUTH_CACHE,  # noqa: F401 — re-exported for test cache resets
+    _MULTI_ORG_MEMBER_AUTH_CACHE as _MULTI_ORG_MEMBER_AUTH_CACHE,
+)
+from src.app.core.security.multi_org_auth_cache import (
     get_cached_multi_org_member_auth,
-    invalidate_multi_org_member_auth_cache,  # noqa: F401 — re-exported for legacy test importers
     set_cached_multi_org_member_auth,
+)
+from src.app.core.security.multi_org_auth_cache import (
+    invalidate_multi_org_member_auth_cache as invalidate_multi_org_member_auth_cache,
 )
 from src.app.core.tenancy.context import NO_TENANT, get_current_tenant
 from src.app.modules.users import UserDirectory

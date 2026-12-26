@@ -55,9 +55,9 @@ EXPECTED_DOORS: dict[str, str] = {
     # Workspace invitation acceptance (P1.7.1). Unauthenticated IP-keyed
     # token brute-force door; deliberately GLOBAL like every other IP-keyed auth door.
     "app/modules/tenants/invitations_router.py": "check",
-    # GDPR Art. 17 password step-up (P0-1). Authenticated principal-keyed
-    # brute-force door (MFA_MUTATE); deliberately GLOBAL like step_up.py.
-    "app/modules/users/router.py": "check",
+    # Note (Wave 1 P1-9): GDPR Art. 17 password step-up in users/router.py now
+    # delegates to auth/services/step_up.py::try_verify_step_up_password rather
+    # than calling budgets.check directly, keeping one shared step-up choke point.
 }
 
 

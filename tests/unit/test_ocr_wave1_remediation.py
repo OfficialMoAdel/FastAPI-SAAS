@@ -73,8 +73,19 @@ async def test_wave1_p1_1_switch_to_local_seeds_usable_tenant_base_path() -> Non
 
 
 def test_wave1_p1_2_rls_fixtures_registered_and_ci_uses_nobypassrls_role() -> None:
+    import ast
+
     db_conftest = (REPO_ROOT / "tests/integration/core/db/conftest.py").read_text("utf-8")
     assert "tests.integration.conftest_rls" in db_conftest
+    tree = ast.parse(db_conftest)
+    assigned_names = {
+        target.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    assert "pytest_plugins" not in assigned_names
 
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/tests.yml").read_text("utf-8"))
     steps = workflow["jobs"]["tests"]["steps"]

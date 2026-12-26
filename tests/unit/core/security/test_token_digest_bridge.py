@@ -180,12 +180,12 @@ class TestLegacyRowResolution:
 
         assert info is not None
         assert info["key_id"] == 7
-        # Row re-hashed to the current digest. The last_used_at bump also
-        # routes through crud.update, so match on the payload, not the count.
+        # Row re-hashed to the current digest (atomically alongside last_used_at
+        # per Wave 0 P0-1 to avoid PostgreSQL self-deadlock on legacy upgrades).
         rehash = [
             call
             for call in service.crud.update.await_args_list
-            if call.kwargs.get("object") == {"hashed_key": hash_token(raw_key)}
+            if (call.kwargs.get("object") or {}).get("hashed_key") == hash_token(raw_key)
         ]
         assert len(rehash) == 1, "legacy row must be re-hashed exactly once"
         # S-01: the PRIMARY (current HMAC) cache key is written once. The

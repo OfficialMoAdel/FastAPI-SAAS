@@ -165,6 +165,10 @@ SANCTIONED_SEAMS: dict[tuple[str, str], str] = {
         "GDPR Art. 17 step-up: users' router verifies TOTP codes via auth's MFA service "
         "without importing auth root (P2-C 38.4)"
     ),
+    ("users/router.py", "src.app.modules.auth.services.step_up"): (
+        "GDPR Art. 17 step-up: users' router funnels password step-up through auth's single "
+        "step_up choke point without importing auth root (Wave 1 P1-9)"
+    ),
 }
 
 

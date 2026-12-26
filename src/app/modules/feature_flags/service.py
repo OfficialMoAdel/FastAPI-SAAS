@@ -269,14 +269,13 @@ class FeatureFlagService(BaseService[FeatureFlag]):
             err_text = str(orig).lower()
             key_markers = ("idx_feature_flag_key", "feature_flags_key_key", "uq_feature_flags_key")
             is_key_dup = (
-                pgcode == "23505"
-                and (
-                    any(m in err_text for m in key_markers)
-                    or "uuid" not in err_text
+                any(m in err_text for m in key_markers)
+                or (pgcode == "23505" and "uuid" not in err_text)
+                or (
+                    ("unique" in err_text or "duplicate" in err_text)
+                    and "feature_flags" in err_text
+                    and "key" in err_text
                 )
-            ) or (
-                ("unique" in err_text or "duplicate" in err_text)
-                and (any(m in err_text for m in key_markers) or ("feature_flags" in err_text and "key" in err_text))
             )
             if is_key_dup:
                 raise DuplicateError("key", data.key) from exc

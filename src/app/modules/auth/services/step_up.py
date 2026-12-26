@@ -330,7 +330,7 @@ async def verify_step_up_password(
     # the victim's password to mutate factors. Charged BEFORE bcrypt so a
     # refusal does not pay ~100ms of CPU per attempt.
     from src.app.core.security.budgets import Identity, SecurityAction, check
-    from src.app.modules.users.directory import UserDirectory
+    from src.app.modules.users import UserDirectory
 
     await check(SecurityAction.MFA_MUTATE, Identity(user_id=user_id))
 

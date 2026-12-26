@@ -167,7 +167,7 @@ async def _verify_gdpr_step_up(
     # choke point (`try_verify_step_up_password`) so MFA_MUTATE metering, !SSO_ONLY
     # rejection, and Multi-Org `UserDirectory.member` hash resolution share one owner.
     if body is not None and body.password:
-        from src.app.modules.auth import try_verify_step_up_password
+        from src.app.modules.auth.services.step_up import try_verify_step_up_password
 
         tenant_id = (
             ctx.require_tenant().tenant_id
