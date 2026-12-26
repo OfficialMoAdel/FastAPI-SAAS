@@ -325,6 +325,7 @@ async def test_30_36_unknown_username_miss_does_not_starve_cache_and_failed_dele
             "src.app.modules.users.directory.crud_users.get_user_with_tier_eager",
             AsyncMock(return_value=None),
         ),
+        patch("src.app.core.redis_provider.get_redis", return_value=redis_miss),
         patch("src.app.modules.users.cache.get_redis", return_value=redis_miss),
         patch.object(users_cache_mod._auth_info_l1_seam, "publish_many", AsyncMock()) as pub_spy,
     ):
@@ -351,7 +352,7 @@ async def test_30_36_unknown_username_miss_does_not_starve_cache_and_failed_dele
     redis_err.delete = AsyncMock(side_effect=RedisError("redis unavailable"))
 
     with (
-        patch("src.app.modules.users.cache.get_redis", return_value=redis_err),
+        patch("src.app.core.redis_provider.get_redis", return_value=redis_err),
         patch.object(users_cache_mod._auth_info_l1_seam, "publish_many", AsyncMock()) as pub_err_spy,
     ):
         await UserCacheInvalidator.evict_auth_info_key(stale_key)
@@ -367,7 +368,7 @@ async def test_30_36_unknown_username_miss_does_not_starve_cache_and_failed_dele
     epoch_before_l2 = get_auth_info_epoch()
 
     with (
-        patch("src.app.modules.users.cache.get_redis", return_value=redis_hit),
+        patch("src.app.core.redis_provider.get_redis", return_value=redis_hit),
         patch.object(users_cache_mod._auth_info_l1_seam, "publish_many", AsyncMock()) as pub_l2_spy,
     ):
         await UserCacheInvalidator.evict_auth_info_key(l2_only_key)

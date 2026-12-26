@@ -256,6 +256,19 @@ async def handle_charge_refunded(event: StripeEvent) -> None:
 
 
 _REFUND_OWNER_RETRY_MAX_AGE_SECONDS = 1800
+_DELTA_RESIDUAL_MARKER = " [partial-delta-residual]"
+
+
+def _is_residual_delta_row(row: BillingRecord) -> bool:
+    """Return True if an unattributed delta row was partially consumed by an earlier refund."""
+    return isinstance(row.description, str) and _DELTA_RESIDUAL_MARKER in row.description
+
+
+def _mark_residual_delta_row(row: BillingRecord) -> None:
+    """Mark an unattributed delta row as a partially consumed residual fragment."""
+    base = row.description or "Refund delta"
+    if _DELTA_RESIDUAL_MARKER not in base:
+        row.description = f"{base}{_DELTA_RESIDUAL_MARKER}"
 
 
 def _get_event_created(event: StripeEvent) -> float | None:
@@ -429,10 +442,14 @@ async def handle_refund_updated(event: StripeEvent) -> None:
 
         if delta_rows and delta_booked_cents > amount:
             # Cumulative unattributed delta covers this refund plus additional refund(s)
-            # on the same charge. Reduce unattributed delta rows by `amount` and insert
-            # this attributed row so net credit change is 0 and leftover delta stays accurate.
+            # on the same charge. Drain already-fragmented residual rows first so fresh
+            # unreduced delta rows are preserved whenever possible, then reduce by
+            # `amount` and mark any partially reduced row as a residual fragment so a
+            # later refund larger than the leftover fragment consumes it instead of
+            # over-crediting the ledger.
+            ordered_deltas = sorted(delta_rows, key=lambda r: (0 if _is_residual_delta_row(r) else 1, r.id))
             to_consume = amount
-            for row in delta_rows:
+            for row in ordered_deltas:
                 if to_consume <= 0:
                     break
                 row_credit = -row.amount_cents
@@ -441,7 +458,18 @@ async def handle_refund_updated(event: StripeEvent) -> None:
                     await db.delete(row)
                 else:
                     row.amount_cents = -(row_credit - to_consume)
+                    _mark_residual_delta_row(row)
                     to_consume = 0
+        elif delta_rows and 0 < delta_booked_cents < amount:
+            # Fresh unreduced delta rows smaller than `amount` belong to an earlier
+            # distinct refund on the same payment_intent (leave untouched). Residual
+            # fragments left behind by prior `delta > amount` reductions, however,
+            # represent leftover coverage from an already-partially-consumed cumulative
+            # delta — consume them here so the ledger converges to the exact refund total.
+            residual_rows = [row for row in delta_rows if _is_residual_delta_row(row)]
+            if residual_rows:
+                for row in residual_rows:
+                    await db.delete(row)
 
         billing_record = BillingRecordCreateInternal(
             tenant_id=tenant_id,

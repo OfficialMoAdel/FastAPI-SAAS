@@ -16,6 +16,7 @@ from typing import Any
 from uuid import UUID
 
 from cachetools import TTLCache
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -279,7 +280,17 @@ class StorageAdminService:
             # P2-5 + Wave1 P1-1 (R2-54) + P1-8 + P2-14: Credential-less switch back to LOCAL
             # (or self-healing an existing LOCAL row missing/empty credentials) probes
             # writability before persisting an encrypted tenant-scoped base_path.
-            default_local_creds = default_local_credentials(tenant_id)
+            try:
+                default_local_creds = default_local_credentials(tenant_id)
+            except PydanticValidationError as exc:
+                logger.error(
+                    "Default local storage credentials failed containment validation",
+                    tenant_id=str(tenant_id),
+                    error=str(exc),
+                )
+                raise InvalidCredentialsError(
+                    f"Failed to resolve default local storage credentials: {exc}"
+                ) from exc
             await self.db.rollback()
             await self._validate_credentials(StorageProviderType.LOCAL, default_local_creds, tenant_id)
             settings = await self.get_settings_or_raise(tenant_id)
@@ -346,7 +357,7 @@ class StorageAdminService:
             allowed_file_types=settings.allowed_file_types,
             max_file_count=settings.max_file_count,
             storage_quota_bytes=settings.storage_quota_bytes,
-            has_credentials=settings.credentials_encrypted is not None,
+            has_credentials=bool(settings.credentials_encrypted),
             created_at=settings.created_at,
             updated_at=settings.updated_at,
         )

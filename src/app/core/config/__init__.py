@@ -106,6 +106,7 @@ __all__ = [
     "QueryProfilerSettings",
     "ObservabilitySettings",
     "Settings",
+    "is_local_or_unspecified_host",
     "settings",
 ]
 
@@ -209,7 +210,7 @@ class Settings(BaseSettings):
             disallowed_origins: list[str] = []
             for origin in self.cors.CORS_ORIGINS:
                 stripped = origin.strip()
-                if stripped.lower() == "null":
+                if stripped.lower() == "null" or any(ch in stripped for ch in ("\\", "\r", "\n", "\t")):
                     disallowed_origins.append(origin)
                     continue
                 try:
@@ -218,7 +219,7 @@ class Settings(BaseSettings):
                     disallowed_origins.append(origin)
                     continue
                 hostname = (parsed.hostname or "").strip().lower().rstrip(".")
-                if not hostname or is_local_or_unspecified_host(hostname):
+                if not hostname or ";" in parsed.netloc or is_local_or_unspecified_host(hostname):
                     disallowed_origins.append(origin)
             if disallowed_origins:
                 raise ValueError(

@@ -835,7 +835,7 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
                     commit=True,
                 )
             return True
-        except (SQLAlchemyError, OSError, RuntimeError, TimeoutError) as exc:
+        except (SQLAlchemyError, OSError, RuntimeError) as exc:
             try:
                 await upgrade_db.rollback()
             except (SQLAlchemyError, OSError, RuntimeError):
@@ -883,7 +883,7 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
                     tenant_id=tenant_id,
                     current_digest=current_digest,
                 )
-        except (SQLAlchemyError, OSError, RuntimeError, TimeoutError) as exc:
+        except (SQLAlchemyError, OSError, RuntimeError) as exc:
             logger.warning("legacy_api_key_digest_upgrade_failed", key_id=key_id, error=str(exc))
             return False
 
@@ -980,7 +980,7 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
             "_legacy_digest": is_legacy,
         }
 
-    async def _touch_last_used_best_effort(self, *, key_id: int, tenant_id: Any = None) -> None:
+    async def _touch_last_used_best_effort(self, *, key_id: int, tenant_id: UUID | str | None = None) -> None:
         """Best-effort update of ``last_used_at`` without committing; never breaks API key auth."""
         from src.app.core.tenancy.context import TenantContextError
 
@@ -998,15 +998,21 @@ class APIKeyService(BaseService[APIKey, APIKeyRead]):
                     raise
                 from sqlalchemy import update as sa_update
 
-                await execute_scoped(
-                    sa_update(APIKey).where(APIKey.id == key_id).values(last_used_at=now_ts),
-                    db=self.db,
-                    model=APIKey,
-                    scope=ExplicitTenant(
-                        tenant_id=tenant_id,
-                        reason="api_keys:touch_last_used",
-                    ),
-                )
+                from src.app.core.db.rls import rls_context
+
+                async with rls_context(self.db, str(tenant_id)):
+                    result = await execute_scoped(
+                        sa_update(APIKey).where(APIKey.id == key_id).values(last_used_at=now_ts),
+                        db=self.db,
+                        model=APIKey,
+                        scope=ExplicitTenant(
+                            tenant_id=tenant_id,
+                            reason="api_keys:touch_last_used",
+                        ),
+                    )
+                    rowcount = getattr(result, "rowcount", None)
+                    if isinstance(rowcount, int) and rowcount == 0:
+                        logger.warning("api_key_last_used_update_no_rows", key_id=key_id)
         except Exception as e:
             # Best-effort usage tracking must never break API key auth.
             logger.warning("failed_to_update_api_key_last_used", key_id=key_id, error=str(e))

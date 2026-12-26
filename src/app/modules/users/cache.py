@@ -10,19 +10,23 @@ Handles:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from cachetools import TTLCache
 from redis.exceptions import RedisError
 from structlog import get_logger
 
+from src.app.core.cache.client import cache_client
 from src.app.core.cache.invalidation_exhaustion import (
     ExhaustionMarker,
     InvalidationPolicy,
     invalidate_with_exhaustion,
 )
 from src.app.core.cache.l1 import L1Cache, RawKeyCodec
+from src.app.core.exceptions.cache_exceptions import MissingClientError
 from src.app.core.json_utils import json_dumps, json_loads
 from src.app.core.redis_provider import get_redis
 from src.app.core.tenancy.context import get_current_tenant
@@ -113,6 +117,45 @@ def bump_auth_info_epoch() -> int:
     return _auth_info_epoch
 
 
+@dataclass(slots=True, eq=False)
+class _AuthInfoFillFence:
+    """Per-key fence for an in-flight auth-info DB fill.
+
+    Allows ``evict_auth_info_key`` to cancel a concurrent write-back for the
+    exact evicted key without bumping the process-wide ``_auth_info_epoch``
+    (preventing unknown-username login bursts from starving unrelated fills
+    while still closing the cold-cache and Redis-outage TOCTOU window).
+    """
+
+    fenced: bool = False
+
+
+_in_flight_auth_fills: dict[str, set[_AuthInfoFillFence]] = {}
+
+
+@contextmanager
+def track_auth_info_fill(cache_key: str) -> Iterator[_AuthInfoFillFence]:
+    """Register an active DB fill for ``cache_key`` so evictions fence it directly."""
+    fence = _AuthInfoFillFence()
+    _in_flight_auth_fills.setdefault(cache_key, set()).add(fence)
+    try:
+        yield fence
+    finally:
+        active = _in_flight_auth_fills.get(cache_key)
+        if active is not None:
+            active.discard(fence)
+            if not active:
+                _in_flight_auth_fills.pop(cache_key, None)
+
+
+def _fence_in_flight_auth_fills(cache_key: str) -> None:
+    """Mark every currently executing DB fill for ``cache_key`` as stale."""
+    active = _in_flight_auth_fills.get(cache_key)
+    if active:
+        for fence in active:
+            fence.fenced = True
+
+
 _auth_info_l1: TTLCache[str, dict[str, Any]] = _EpochTrackingAuthTTLCache(
     maxsize=_AUTH_INFO_L1_MAXSIZE, ttl=_AUTH_INFO_L1_TTL
 )
@@ -195,41 +238,42 @@ class UserCacheInvalidator:
     async def evict_auth_info_key(cache_key: str) -> None:
         """Evict a single auth-info cache key when present in local L1 or Redis L2.
 
-        Only advances ``_auth_info_epoch`` and fans out cross-worker L1 invalidation
-        when an entry actually existed locally or was deleted from Redis L2,
-        preventing unauthenticated unknown-username login bursts from starving the
-        process-wide auth-info cache while preserving L2-before-L1-publish ordering.
+        Unconditionally fences any in-flight DB fill for ``cache_key`` (closing the
+        cold-cache and Redis-outage TOCTOU window) while only advancing the global
+        ``_auth_info_epoch`` and fanning out cross-worker L1 invalidation when an
+        entry actually existed locally or was deleted from Redis L2 — preventing
+        unauthenticated unknown-username bursts from starving unrelated fills while
+        preserving L2-before-L1-publish ordering.
         """
+        _fence_in_flight_auth_fills(cache_key)
+
         is_auth_key = cache_key.startswith(f"{AUTH_INFO_CACHE_PREFIX}:")
         was_in_l1 = is_auth_key and cache_key in _auth_info_l1
         pending_publish: list[str] = []
         if was_in_l1:
             pending_publish = _auth_info_l1_seam.drop_locally([cache_key])
 
-        client = get_redis()
         delete_landed = False
         deleted_count = 0
-        if client is not None:
-            try:
-                raw_deleted = await client.delete(cache_key)
-                deleted_count = (
-                    int(raw_deleted)
-                    if isinstance(raw_deleted, int) and not isinstance(raw_deleted, bool)
-                    else 0
-                )
-                delete_landed = True
-            except (RedisError, OSError, RuntimeError, TimeoutError, ValueError, TypeError) as e:
-                logger.warning("auth_info_evict_failed", cache_key=cache_key, error=str(e))
+        try:
+            raw_deleted = await cache_client.delete_strict(cache_key)
+            deleted_count = (
+                int(raw_deleted)
+                if isinstance(raw_deleted, int) and not isinstance(raw_deleted, bool)
+                else 0
+            )
+            delete_landed = True
+        except MissingClientError:
+            pass
+        except (RedisError, OSError, RuntimeError, ValueError, TypeError) as e:
+            logger.warning("auth_info_evict_failed", cache_key=cache_key, error=str(e))
 
-        if delete_landed and deleted_count > 0:
-            if not was_in_l1:
-                if is_auth_key:
-                    pending_publish = _auth_info_l1_seam.drop_locally([cache_key])
-                else:
-                    bump_auth_info_epoch()
-            if pending_publish:
-                await _auth_info_l1_seam.publish_many(pending_publish)
-        elif was_in_l1 and delete_landed and pending_publish:
+        if delete_landed and deleted_count > 0 and not was_in_l1:
+            if is_auth_key:
+                pending_publish = _auth_info_l1_seam.drop_locally([cache_key])
+            else:
+                bump_auth_info_epoch()
+        if delete_landed and pending_publish:
             await _auth_info_l1_seam.publish_many(pending_publish)
 
     @staticmethod
@@ -313,16 +357,20 @@ class UserCacheInvalidator:
         user_with_tier: dict[str, Any],
         *,
         expected_epoch: int | None = None,
+        fill_fence: _AuthInfoFillFence | None = None,
     ) -> None:
         """Cache user auth info in Redis (and refresh the L1 entry).
 
         P1-6 (22.3): When ``expected_epoch`` is provided and an invalidation
         advanced ``_auth_info_epoch`` while the caller's DB read was in flight,
+        or when a per-key ``fill_fence`` was tripped by ``evict_auth_info_key``,
         skip writing back to both L1 and Redis so a stale payload cannot
         resurrect a deactivated or deleted user for up to 1 hour.
         """
         assert_user_payload_shape(user_with_tier)
-        if expected_epoch is not None and _auth_info_epoch != expected_epoch:
+        if (expected_epoch is not None and _auth_info_epoch != expected_epoch) or (
+            fill_fence is not None and fill_fence.fenced
+        ):
             logger.debug("auth_info_cache_fill_skipped_stale_epoch", cache_key=cache_key)
             return
         client = get_redis()
@@ -330,7 +378,9 @@ class UserCacheInvalidator:
         if client is not None:
             with cache_guard("auth_info_write", cache_key=cache_key):
                 serialized = json_dumps(user_with_tier)
-        if expected_epoch is not None and _auth_info_epoch != expected_epoch:
+        if (expected_epoch is not None and _auth_info_epoch != expected_epoch) or (
+            fill_fence is not None and fill_fence.fenced
+        ):
             logger.debug("auth_info_cache_fill_skipped_stale_epoch", cache_key=cache_key)
             return
         _auth_info_l1[cache_key] = _two_level_copy(user_with_tier)

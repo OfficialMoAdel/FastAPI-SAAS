@@ -66,9 +66,11 @@ class SSOService:
         raw = (settings.app.FRONTEND_URL or "").strip()
         if not raw:
             raise ValidationError("FRONTEND_URL is not configured; cannot build the SSO callback URL")
+        if any(ch in raw for ch in ("\\", "\r", "\n", "\t")):
+            raise ValidationError("FRONTEND_URL must not contain backslashes or control characters")
 
         parsed = urlsplit(raw)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or ";" in parsed.netloc:
             # Fail closed: a bare hostname or a non-http scheme cannot produce
             # a redirect URI the IdP will accept, and guessing one would
             # silently break every login.

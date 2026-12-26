@@ -200,7 +200,9 @@ class EnvironmentValidator:
             frontend_host = (parsed_frontend.hostname or "").strip().lower() if parsed_frontend is not None else ""
             is_local_host = is_local_or_unspecified_host(frontend_host)
             has_disallowed_url_parts = parsed_frontend is not None and bool(
-                ";" in parsed_frontend.netloc
+                any(ch in frontend_url for ch in ("\\", "\r", "\n", "\t"))
+                or ";" in parsed_frontend.netloc
+                or ";" in parsed_frontend.path
                 or parsed_frontend.params
                 or parsed_frontend.query
                 or parsed_frontend.fragment

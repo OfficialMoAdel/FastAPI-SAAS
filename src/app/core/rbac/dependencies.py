@@ -323,7 +323,7 @@ async def _compute_and_cache_bitmask(
     if redis_client is not None:
         try:
             gen_before = _decode_bitmask_gen(await redis_client.get(gen_key))
-        except (RedisError, OSError, TimeoutError, ValueError, TypeError):
+        except (RedisError, OSError, ValueError, TypeError):
             gen_before = None
 
     # P1-2 (17.1): Explicitly bind PostgreSQL rls_context on the singleflight
@@ -344,8 +344,11 @@ async def _compute_and_cache_bitmask(
             gen_after = _decode_bitmask_gen(await redis_client.get(gen_key))
             if gen_after != gen_before:
                 stale = True
-        except (RedisError, OSError, TimeoutError, ValueError, TypeError):
-            pass
+        except (RedisError, OSError, ValueError, TypeError):
+            # Fail closed on post-join generation read errors: skip cache write-back
+            # so a corrupt/WRONGTYPE or unreachable gen key can never resurrect stale
+            # permissions for 300s (the current request still gets its freshly computed mask).
+            stale = True
 
     if stale:
         logger.debug("bitmask_cache_fill_skipped_stale_epoch", user_id=user_id, tenant_id=str(tenant_id))
@@ -565,13 +568,41 @@ async def invalidate_user_permissions_cache(user_id: int, tenant_id: int | UUID)
         # the subsequent L1 publish (P3-4 invariant).
         gen_key = _get_bitmask_gen_key(user_id, tenant_id)
         if hasattr(redis_client, "incr"):
-            from redis.exceptions import RedisError
+            from redis.exceptions import ResponseError
 
             try:
                 await redis_client.incr(gen_key)
                 if hasattr(redis_client, "expire"):
                     await redis_client.expire(gen_key, PERMISSIONS_CACHE_TTL * 2)
-            except (RedisError, OSError, TimeoutError, RuntimeError, ValueError, TypeError) as gen_err:
+            except ResponseError as gen_err:
+                logger.warning(
+                    "Failed to bump bitmask generation counter (WRONGTYPE/command error); repairing gen key",
+                    user_id=user_id,
+                    tenant_id=tenant_id,
+                    error=str(gen_err),
+                )
+                try:
+                    await redis_client.delete(gen_key)
+                    if hasattr(redis_client, "set"):
+                        await redis_client.set(
+                            gen_key,
+                            _next_monotonic_gen_value(),
+                            ex=PERMISSIONS_CACHE_TTL * 2,
+                        )
+                    else:
+                        logger.warning(
+                            "Redis client lacks set(); bitmask gen key left absent after WRONGTYPE delete",
+                            user_id=user_id,
+                            tenant_id=tenant_id,
+                        )
+                except (RedisError, OSError, RuntimeError, ValueError, TypeError) as repair_err:
+                    logger.warning(
+                        "Failed to repair bitmask generation counter",
+                        user_id=user_id,
+                        tenant_id=tenant_id,
+                        error=str(repair_err),
+                    )
+            except (RedisError, OSError, RuntimeError, ValueError, TypeError) as gen_err:
                 logger.warning(
                     "Failed to bump bitmask generation counter",
                     user_id=user_id,
@@ -670,6 +701,12 @@ async def invalidate_users_permissions_cache_batch(user_ids: list[int], tenant_i
                     del_pipe.delete(gen_key)
                     if hasattr(del_pipe, "set"):
                         del_pipe.set(gen_key, fallback_gen, ex=PERMISSIONS_CACHE_TTL * 2)
+                    else:
+                        logger.warning(
+                            "Bitmask WRONGTYPE recovery pipeline lacks set(); gen key left absent",
+                            user_id=user_id,
+                            tenant_id=tenant_id,
+                        )
                 await del_pipe.execute()
     except Exception as e:
         # P2-1 (17.3): Re-raise Redis delete failures to match the documented

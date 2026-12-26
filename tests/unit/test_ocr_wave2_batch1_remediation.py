@@ -264,7 +264,7 @@ async def test_wave2_p2_6_directory_active_excludes_revoked_and_evicts_on_db_mis
             "src.app.modules.users.directory.crud_users.get_user_with_tier_eager",
             AsyncMock(return_value=None),
         ) as mock_get,
-        patch("src.app.modules.users.cache.get_redis", return_value=fake_redis),
+        patch("src.app.core.redis_provider.get_redis", return_value=fake_redis),
         patch("src.app.modules.users.cache._auth_info_l1_seam.publish_many", AsyncMock()),
     ):
         assert await UserDirectory(AsyncMock()).auth_info_dict(email="revoked@example.com") is None

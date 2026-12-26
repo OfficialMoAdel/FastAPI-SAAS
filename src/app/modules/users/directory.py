@@ -33,7 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.logger import get_logger
 from src.app.core.security.jwt_service import subject_log_ref
-from src.app.modules.users.cache import UserCacheInvalidator, get_auth_info_epoch
+from src.app.modules.users.cache import UserCacheInvalidator, get_auth_info_epoch, track_auth_info_fill
 from src.app.modules.users.cache_keys import (
     _user_auth_cache_key,
     _user_cache_key,
@@ -87,28 +87,31 @@ class UserDirectory:
         if cached:
             return cached
 
-        # P1-6 (22.3): Snapshot the invalidation epoch BEFORE the DB query so a
-        # concurrent deactivation/deletion/credential-change invalidation cannot
-        # be overwritten by this in-flight read.
-        epoch_before = get_auth_info_epoch()
-        user_with_tier = await crud_users.get_user_with_tier_eager(
-            db=self.db,
-            username=username,
-            email=email,
-            tenant_id=tenant_id,
-            exclude_revoked_membership=True,
-        )
-        if not user_with_tier:
-            # Wave 2 P2-6 (R1-73) + P1-5: Evict across epoch, L1, L2, and peers
-            # when DB confirms the user is absent or membership-revoked.
-            await UserCacheInvalidator.evict_auth_info_key(cache_key)
-            return None
+        # P1-6 (22.3): Snapshot the invalidation epoch AND register a per-key
+        # in-flight fill fence BEFORE the DB query so a concurrent deactivation,
+        # deletion, or negative-lookup eviction cannot be overwritten by this
+        # in-flight read even when the key is absent from both L1 and Redis.
+        with track_auth_info_fill(cache_key) as fill_fence:
+            epoch_before = get_auth_info_epoch()
+            user_with_tier = await crud_users.get_user_with_tier_eager(
+                db=self.db,
+                username=username,
+                email=email,
+                tenant_id=tenant_id,
+                exclude_revoked_membership=True,
+            )
+            if not user_with_tier:
+                # Wave 2 P2-6 (R1-73) + P1-5: Evict across in-flight fills, epoch,
+                # L1, L2, and peers when DB confirms user is absent or revoked.
+                await UserCacheInvalidator.evict_auth_info_key(cache_key)
+                return None
 
-        await UserCacheInvalidator.cache_user_auth_info(
-            cache_key,
-            user_with_tier,
-            expected_epoch=epoch_before,
-        )
+            await UserCacheInvalidator.cache_user_auth_info(
+                cache_key,
+                user_with_tier,
+                expected_epoch=epoch_before,
+                fill_fence=fill_fence,
+            )
         return user_with_tier
 
     async def auth_info(

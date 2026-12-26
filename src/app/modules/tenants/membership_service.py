@@ -35,6 +35,34 @@ from src.app.shared.exceptions import DuplicateError, ForbiddenError, ModelNotFo
 logger = get_logger(__name__)
 
 
+def resolve_workspace_session_absolute_exp(
+    *,
+    absolute_exp: float | None = None,
+    auth_time: float | None = None,
+    iat: float | None = None,
+    exp: float | None = None,
+) -> float | None:
+    """Resolve the absolute session ceiling for a workspace-switch access token.
+
+    Single source of truth shared by ``router.switch_my_workspace`` and
+    ``TenantMembershipService.switch_workspace``:
+    1. Explicit ``absolute_exp`` claim (modern tokens).
+    2. ``auth_time + MAX_SESSION_DURATION_DAYS``.
+    3. ``iat + MAX_SESSION_DURATION_DAYS``.
+    4. Fail-closed ``exp`` ceiling for legacy tokens missing all session-origin claims.
+    """
+    if absolute_exp is not None:
+        return absolute_exp
+    max_session_seconds = settings.crypt.MAX_SESSION_DURATION_DAYS * 86400
+    if auth_time is not None:
+        return auth_time + max_session_seconds
+    if iat is not None:
+        return iat + max_session_seconds
+    if exp is not None:
+        return exp
+    return None
+
+
 def _serialize_membership(row: TenantMembership) -> dict[str, Any]:
     return {
         "id": row.id,
@@ -600,8 +628,10 @@ class TenantMembershipService:
     ) -> dict[str, Any]:
         """Verify active membership in ``target_tenant_id`` and mint a scoped access token."""
         now_ts = datetime.now(UTC).timestamp()
-        if absolute_exp is None and auth_time is not None:
-            absolute_exp = auth_time + settings.crypt.MAX_SESSION_DURATION_DAYS * 86400
+        absolute_exp = resolve_workspace_session_absolute_exp(
+            absolute_exp=absolute_exp,
+            auth_time=auth_time,
+        )
         if absolute_exp is not None and absolute_exp <= now_ts:
             raise UnauthorizedError("Session has reached its maximum duration; please sign in again.")
         async with bypass_rls(self.db, reason="Multi-org workspace switch verification"):
@@ -708,4 +738,8 @@ def get_tenant_membership_service(db: AsyncSession) -> TenantMembershipService:
     return TenantMembershipService(db)
 
 
-__all__ = ["TenantMembershipService", "get_tenant_membership_service"]
+__all__ = [
+    "TenantMembershipService",
+    "get_tenant_membership_service",
+    "resolve_workspace_session_absolute_exp",
+]

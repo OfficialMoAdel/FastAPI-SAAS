@@ -213,7 +213,12 @@ class TestP1RbacInvalidationResilience:
         ):
             await invalidate_user_permissions_cache(user_id=9, tenant_id=tid)
 
-        fake_redis.delete.assert_awaited_once()
+        from src.app.core.rbac.dependencies import _get_bitmask_cache_key, _get_bitmask_gen_key
+
+        deleted_keys = [call.args[0] for call in fake_redis.delete.await_args_list]
+        assert _get_bitmask_cache_key(9, tid) in deleted_keys
+        assert _get_bitmask_gen_key(9, tid) in deleted_keys
+        fake_redis.set.assert_awaited_once()
         pub_mock.assert_awaited_once_with(9, tid)
 
 

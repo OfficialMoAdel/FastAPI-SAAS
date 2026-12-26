@@ -282,7 +282,7 @@ async def test_p1_5_auth_info_miss_evicts_epoch_l1_l2_and_publishes_peers() -> N
             "src.app.modules.users.directory.crud_users.get_user_with_tier_eager",
             AsyncMock(return_value=None),
         ),
-        patch("src.app.modules.users.cache.get_redis", return_value=fake_redis),
+        patch("src.app.core.redis_provider.get_redis", return_value=fake_redis),
         patch.object(users_cache_mod._auth_info_l1_seam, "publish_many", AsyncMock()) as mock_pub,
     ):
         res = await UserDirectory(AsyncMock()).auth_info_dict(email="revoked@example.com", tenant_id=tid)

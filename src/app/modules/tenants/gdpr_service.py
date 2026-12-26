@@ -147,12 +147,12 @@ def _resolve_row_pii_tokens(
 
 
 def _build_email_token_pattern(tokens: frozenset[str]) -> re.Pattern[str] | None:
-    """Compile a case-insensitive regex matching email PII tokens (longest-first)."""
+    """Compile a case-insensitive regex matching whole email PII tokens (longest-first)."""
     emails = sorted((tok for tok in tokens if tok and "@" in tok), key=len, reverse=True)
     if not emails:
         return None
     joined = "|".join(re.escape(tok) for tok in emails)
-    return re.compile(joined, re.IGNORECASE)
+    return re.compile(rf"(?<![\w.+-])(?:{joined})(?!(?:[\w-]|\.[A-Za-z0-9-]))", re.IGNORECASE)
 
 
 def _build_non_email_token_pattern(tokens: frozenset[str]) -> re.Pattern[str] | None:
@@ -781,6 +781,28 @@ class GDPRService:
                 discovered.setdefault(user_id_strs[row_eid], set()).add(row_tid)
         return discovered
 
+    @staticmethod
+    def _record_anonymized_audit_id(
+        audit_id: UUID,
+        seen_audit_ids: set[UUID] | None,
+        seen_cap_warned: list[bool] | None,
+    ) -> int:
+        """Track cross-chunk audit log deduplication and return the counter increment (0 or 1)."""
+        if seen_audit_ids is None:
+            return 1
+        if audit_id in seen_audit_ids:
+            return 0
+        if len(seen_audit_ids) < _AUDIT_SCRUB_SEEN_IDS_CAP:
+            seen_audit_ids.add(audit_id)
+        elif seen_cap_warned is None or not seen_cap_warned[0]:
+            if seen_cap_warned is not None:
+                seen_cap_warned[0] = True
+            logger.warning(
+                "gdpr_audit_scrub_seen_ids_cap_reached",
+                cap=_AUDIT_SCRUB_SEEN_IDS_CAP,
+            )
+        return 1
+
     async def _scrub_audit_logs_chunk(
         self,
         *,
@@ -788,6 +810,7 @@ class GDPRService:
         default_scoped_tenants: frozenset[UUID],
         seen_audit_ids: set[UUID] | None,
         participating_tenants: dict[int, set[UUID]] | None = None,
+        seen_cap_warned: list[bool] | None = None,
     ) -> int:
         """Execute one keyset-paginated scrub pass for a bounded chunk of user identities."""
         user_ids: set[int] = set()
@@ -877,12 +900,11 @@ class GDPRService:
                         audit_row.details = redacted_details
                         row_changed = True
                 if row_changed:
-                    if seen_audit_ids is None:
-                        audit_logs_anonymized += 1
-                    elif audit_row.id not in seen_audit_ids:
-                        if len(seen_audit_ids) < _AUDIT_SCRUB_SEEN_IDS_CAP:
-                            seen_audit_ids.add(audit_row.id)
-                        audit_logs_anonymized += 1
+                    audit_logs_anonymized += self._record_anonymized_audit_id(
+                        audit_row.id,
+                        seen_audit_ids,
+                        seen_cap_warned,
+                    )
             await self.db.flush()
             last_audit_id = audit_rows[-1].id
             if len(audit_rows) < audit_batch_size:
@@ -904,6 +926,7 @@ class GDPRService:
         # Within a single chunk, keyset pagination visits every AuditLog.id at most once;
         # only multi-chunk offboards need bounded cross-chunk deduplication.
         seen_audit_ids: set[UUID] | None = set() if multi_chunk else None
+        seen_cap_warned: list[bool] = [False]
         total_anonymized = 0
         async with bypass_rls(
             self.db,
@@ -927,6 +950,7 @@ class GDPRService:
                     default_scoped_tenants=default_scoped_tenants,
                     seen_audit_ids=seen_audit_ids,
                     participating_tenants=participating_tenants,
+                    seen_cap_warned=seen_cap_warned,
                 )
         return total_anonymized
 

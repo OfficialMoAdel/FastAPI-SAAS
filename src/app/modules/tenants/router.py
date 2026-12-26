@@ -30,6 +30,7 @@ from src.app.modules.tenants import (
     get_gdpr_service,
     get_tenant_membership_service,
 )
+from src.app.modules.tenants.membership_service import resolve_workspace_session_absolute_exp
 from src.app.modules.tenants.schemas import TenantCreate, TenantList, TenantResponse, TenantUpdate
 from src.app.shared.exceptions import ForbiddenError as ForbiddenException
 
@@ -145,7 +146,6 @@ async def switch_my_workspace(
     memberships: TenantMembershipService = Depends(get_membership_service_dep),
 ) -> dict[str, Any]:
     """Switch active workspace and mint a freshly scoped access token (P4.4.4)."""
-    from src.app.core.config import settings
     from src.app.core.security.jwt_utils import extract_jwt_claims_to_state, get_cached_jwt_payload
 
     jwt_payload = get_cached_jwt_payload(request)
@@ -159,19 +159,12 @@ async def switch_my_workspace(
     auth_time = _numeric_claim("auth_time")
     raw_sid = jwt_payload.get("sid") if isinstance(jwt_payload, dict) else None
     session_id = raw_sid if isinstance(raw_sid, str) and raw_sid else None
-    absolute_exp = _numeric_claim("absolute_exp")
-    if absolute_exp is None:
-        max_session_seconds = settings.crypt.MAX_SESSION_DURATION_DAYS * 86400
-        if auth_time is not None:
-            absolute_exp = auth_time + max_session_seconds
-        else:
-            iat = _numeric_claim("iat")
-            if iat is not None:
-                absolute_exp = iat + max_session_seconds
-            else:
-                exp = _numeric_claim("exp")
-                if exp is not None:
-                    absolute_exp = exp
+    absolute_exp = resolve_workspace_session_absolute_exp(
+        absolute_exp=_numeric_claim("absolute_exp"),
+        auth_time=auth_time,
+        iat=_numeric_claim("iat"),
+        exp=_numeric_claim("exp"),
+    )
     return await memberships.switch_workspace(
         user_id=ctx.user_id,
         target_tenant_id=body.tenant_id,

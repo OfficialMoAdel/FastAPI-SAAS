@@ -256,6 +256,7 @@ async def test_wave2_p2_12_circuit_breaker_all_name_never_resets_all_and_audits_
 @pytest.mark.asyncio
 async def test_wave2_p2_13_batch_rbac_invalidation_isolates_gen_counter_error() -> None:
     deleted_keys: list[str] = []
+    set_ops: list[tuple[str, str, int | None]] = []
     published: list[tuple[str, str]] = []
     call_idx = 0
 
@@ -263,6 +264,7 @@ async def test_wave2_p2_13_batch_rbac_invalidation_isolates_gen_counter_error() 
         def __init__(self, idx: int) -> None:
             self._idx = idx
             self._deletes: list[str] = []
+            self._sets: list[tuple[str, str, int | None]] = []
             self._pubs: list[tuple[str, str]] = []
 
         async def __aenter__(self) -> _FakePipe:
@@ -280,6 +282,9 @@ async def test_wave2_p2_13_batch_rbac_invalidation_isolates_gen_counter_error() 
         def delete(self, k: str) -> None:
             self._deletes.append(k)
 
+        def set(self, k: str, val: str, ex: int | None = None) -> None:
+            self._sets.append((k, val, ex))
+
         def publish(self, ch: str, msg: str) -> None:
             self._pubs.append((ch, msg))
 
@@ -287,6 +292,7 @@ async def test_wave2_p2_13_batch_rbac_invalidation_isolates_gen_counter_error() 
             if self._idx == 0:
                 raise ResponseError("WRONGTYPE Operation against a key holding the wrong kind of value")
             deleted_keys.extend(self._deletes)
+            set_ops.extend(self._sets)
             published.extend(self._pubs)
             return [1]
 
@@ -305,6 +311,8 @@ async def test_wave2_p2_13_batch_rbac_invalidation_isolates_gen_counter_error() 
 
     assert len(deleted_keys) == 4
     assert any(":gen" in k for k in deleted_keys)
+    assert len(set_ops) == 2
+    assert all(":gen:" in k and int(val) > 0 and ex == rbac_deps.PERMISSIONS_CACHE_TTL * 2 for k, val, ex in set_ops)
     assert len(published) == 2
 
 

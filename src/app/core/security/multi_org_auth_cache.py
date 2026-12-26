@@ -24,7 +24,22 @@ _MULTI_ORG_MEMBER_AUTH_CHANNEL = "multi_org_member_auth:l1_invalidate"
 def _drop_local_entries(
     user_id: int | None = None,
     tenant_id: Any = None,
+    *,
+    user_ids: Sequence[int] | set[int] | None = None,
 ) -> None:
+    if user_ids is not None:
+        uid_set = user_ids if isinstance(user_ids, set) else {int(uid) for uid in user_ids}
+        if not uid_set:
+            return
+        tid_str = str(tenant_id) if tenant_id is not None else None
+        keys_to_drop = [
+            k
+            for k in _MULTI_ORG_MEMBER_AUTH_CACHE
+            if k[0] in uid_set and (tid_str is None or k[1] == tid_str)
+        ]
+        for k in keys_to_drop:
+            _MULTI_ORG_MEMBER_AUTH_CACHE.pop(k, None)
+        return
     if user_id is None and tenant_id is None:
         _MULTI_ORG_MEMBER_AUTH_CACHE.clear()
         return
@@ -34,7 +49,7 @@ def _drop_local_entries(
         return
     keys_to_drop = [
         k
-        for k in list(_MULTI_ORG_MEMBER_AUTH_CACHE.keys())
+        for k in _MULTI_ORG_MEMBER_AUTH_CACHE
         if (user_id is None or k[0] == int(user_id)) and (tid_str is None or k[1] == tid_str)
     ]
     for k in keys_to_drop:
@@ -134,8 +149,6 @@ async def publish_multi_org_member_auth_invalidation_batch(
     unique_ids: list[int] = list(dict.fromkeys(int(uid) for uid in user_ids))
     if not unique_ids:
         return
-    uid_set = set(unique_ids)
-    for key in [k for k in list(_MULTI_ORG_MEMBER_AUTH_CACHE.keys()) if k[0] in uid_set]:
-        _MULTI_ORG_MEMBER_AUTH_CACHE.pop(key, None)
+    _drop_local_entries(user_ids=set(unique_ids))
     payloads = [_encode_invalidation_payload(user_id=uid) for uid in unique_ids]
     await _multi_org_member_auth_channel.publish_many(payloads)
