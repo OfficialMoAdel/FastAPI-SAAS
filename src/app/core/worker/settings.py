@@ -170,6 +170,7 @@ class WorkerSettings:
     # max_tries: Retry failed jobs 3 times (exponential backoff: 10s, 60s, 360s)
     max_jobs = settings.arq.ARQ_MAX_JOBS
     job_timeout = settings.arq.ARQ_JOB_TIMEOUT
+    job_completion_wait = settings.arq.ARQ_JOB_COMPLETION_WAIT
     keep_result = settings.arq.ARQ_KEEP_RESULT
     max_tries = settings.arq.ARQ_MAX_TRIES
 
@@ -214,6 +215,7 @@ class LowPriorityWorkerSettings:
     handle_signals = WorkerSettings.handle_signals
     max_jobs = WorkerSettings.max_jobs
     job_timeout = WorkerSettings.job_timeout
+    job_completion_wait = WorkerSettings.job_completion_wait
     keep_result = WorkerSettings.keep_result
     max_tries = WorkerSettings.max_tries
     health_check_interval = WorkerSettings.health_check_interval

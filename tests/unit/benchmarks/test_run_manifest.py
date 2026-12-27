@@ -1233,7 +1233,21 @@ class TestThePremiseTheRuntimeGateRestsOn:
             None,
         )
         assert cmd_line is not None, "the Dockerfile declares no CMD, so there is no shipped runtime to check"
-        assert "uvicorn" in cmd_line
+        assert "uvicorn" in cmd_line or "src.app.server" in cmd_line
+        if "src.app.server" in cmd_line:
+            import uvicorn
+
+            from src.app import server as app_server
+
+            args = app_server.parse_args([])
+            cfg = uvicorn.Config(
+                "src.app.main:app",
+                host=args.host,
+                port=args.port,
+                timeout_graceful_shutdown=args.timeout_graceful_shutdown,
+            )
+            assert cfg.loop == "auto"
+            assert cfg.http == "auto"
         assert "--loop" not in cmd_line, (
             "the image now pins --loop explicitly, so EXPECTED_EVENT_LOOP is a guess. Re-derive it."
         )

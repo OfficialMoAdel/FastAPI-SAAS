@@ -68,7 +68,8 @@ async def create_post(
 
 - Router aggregation: `src/app/api/v1/__init__.py` (prefix `/v1`; admin routers protected with `Depends(get_current_superuser)`)
 - App-level wiring: `src/app/api/__init__.py::get_router`
-- OpenAPI schema: `src/app/api/openapi.py::setup_custom_openapi` (wired once in `main.py`)
+- OpenAPI schema & docs routes: `src/app/api/openapi.py::setup_custom_openapi` (wired once in `main.py`) and `src/app/api/openapi.py::mount_docs_routes` (called from `src/app/composition.py::create_application`)
+- Monitoring readiness alias: `src/app/api/monitoring.py::readiness_probe` (`GET /api/health/ready`) short-circuits with `503` + `Retry-After: 5` (`status="not_ready"`, `reason="draining"`, `"checks"` preserved) when `src/app/core/shutdown.py::is_draining()` is True
 - Deps: `src/app/api/deps/auth.py`, `core.py`, `idempotency.py`, `request_context.py`, `tenant.py` (re-exported via `src/app/api/deps/__init__.py`)
 - Ownership policy: `src/app/core/security/ownership.py` (API context only adapts it)
 - Admin endpoints: `src/app/api/v1/admin/circuit_breakers.py`, `jobs.py`

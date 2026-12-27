@@ -106,6 +106,15 @@ explicit JSON opt-out), so there is no behavioural observation that
 distinguishes a correct re-implementation. Counted rather than converted;
 net +1 after line relocations in the same file.
 
+**2026-12-27: raised 168 -> 169, deliberately and RE-MEASURED.** One
+contract test landed in commit `2a911e95` (`tests/contract/test_cross_module_seams.py::test_direct_durable_domain_event_publish_is_rejected`),
+which copies `src/app/` into `tmp_path`, injects a direct `event_bus.publish("billing.subscription.updated", {})`
+producer, and runs `cross_module_seams.check(app_root)` to prove the CI gate
+rejects non-transactional domain publishes. Like `test_doc_gate_wiring.py`
+above, it asserts on gate behaviour over a temp copy of `.py` files, so the
+counter heuristic sees `read_text()` on a `.py` path; recorded here rather
+than exempted.
+
 **2026-10-22: re-measured 156, and the ratchet is now enforced in the suite.**
 The four Cluster regression files (`auth/test_cluster_a_regressions.py`,
 `users/test_cluster_b_regressions.py`, `rbac/test_cluster_c_regressions.py`,

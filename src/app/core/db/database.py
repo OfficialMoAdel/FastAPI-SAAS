@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import event
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.ext.asyncio.session import AsyncSession
 
@@ -19,6 +20,7 @@ from src.app.core.config import settings
 from src.app.core.db.rls import ensure_rls_session_listener, restore_rls_context
 from src.app.core.logger import get_logger
 from src.app.core.observability.tracing import trace_span
+from src.app.core.shutdown import is_draining
 from src.app.core.tenancy.context import get_current_tenant
 from src.app.shared.exceptions import AppException
 
@@ -63,9 +65,9 @@ def get_database_url() -> str:
 import threading
 
 _init_lock = threading.RLock()
-_async_engine = None
-_audit_engine = None
-_local_session = None
+_async_engine: AsyncEngine | None = None
+_audit_engine: AsyncEngine | None = None
+_local_session: async_sessionmaker[AsyncSession] | None = None
 
 def _create_engine() -> AsyncEngine:
     """Internal helper to create the SQLAlchemy engine with proper settings."""
@@ -171,6 +173,8 @@ def get_audit_engine() -> AsyncEngine:
         return _audit_engine
     with _init_lock:
         if _audit_engine is None:
+            if is_draining():
+                logger.warning("engine_created_while_draining", engine="audit")
             _audit_engine = _create_audit_engine()
     return _audit_engine
 
@@ -187,8 +191,36 @@ def get_async_engine() -> AsyncEngine:
         return _async_engine
     with _init_lock:
         if _async_engine is None:
+            if is_draining():
+                logger.warning("engine_created_while_draining", engine="main")
             _async_engine = _create_engine()
     return _async_engine
+
+
+async def dispose_engines() -> None:
+    """Dispose main and dedicated RLS audit engines and clear the cached sessionmaker.
+
+    Checks ``_async_engine`` and ``_audit_engine`` directly (never calling
+    ``get_async_engine()``, which would allocate a fresh pool during teardown)
+    and isolates errors per engine so a failure on one never skips the other.
+    """
+    global _async_engine, _audit_engine, _local_session
+    with _init_lock:
+        main_engine = _async_engine
+        audit_engine = _audit_engine
+        _async_engine = None
+        _audit_engine = None
+        _local_session = None
+
+    for label, engine in (("main", main_engine), ("audit", audit_engine)):
+        if engine is None:
+            continue
+        try:
+            await engine.dispose()
+        except (SQLAlchemyError, OSError, RuntimeError, TimeoutError) as exc:
+            logger.warning("engine_dispose_failed", engine=label, error=str(exc))
+        except (ValueError, TypeError, AttributeError, LookupError) as exc:
+            logger.error("engine_dispose_unexpected_error", engine=label, error=str(exc), exc_info=True)
 
 
 def _get_local_session() -> async_sessionmaker[AsyncSession]:

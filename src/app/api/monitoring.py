@@ -27,6 +27,7 @@ from src.app.core.health import (
 from src.app.core.logger import get_logger
 from src.app.core.middleware_state import get_request_id
 from src.app.core.observability.metrics import get_r1_metrics
+from src.app.core.shutdown import is_draining
 
 logger = get_logger(__name__)
 
@@ -343,6 +344,21 @@ async def _collect_readiness_results() -> tuple[HealthResult, HealthResult, Heal
 @router.get("/health/ready", response_model=None)
 async def readiness_probe(request: Request = None) -> dict[str, str] | JSONResponse:  # type: ignore[assignment]
     """Compatibility alias for the canonical readiness dependency set."""
+    if is_draining():
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": "5"},
+            content={
+                "status": "not_ready",
+                "reason": "draining",
+                "checks": {
+                    "database": "skipped",
+                    "redis": "skipped",
+                    "queue": "skipped",
+                    "events": "draining",
+                },
+            },
+        )
     try:
         database, redis, queue, events_ready = await _collect_readiness_results()
         overall_status = resolve_readiness_status(database, redis, queue, events_ready)

@@ -58,8 +58,13 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8000/api/v1/health || exit 1
 
 # -------- replace with comment to run with gunicorn --------
-CMD ["uvicorn", "src.app.main:app", "--host", "0.0.0.0", "--port", "8000"]
-# CMD ["gunicorn", "src.app.main:app", "-w", "4", "-k", "uvicorn.workers.UvicornWorker", "-b", "0.0.0.0:8000"]
+# Use graceful wrapper with bounded Uvicorn shutdown timeout (30s).
+CMD ["python", "-m", "src.app.server", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "30"]
+# Alternative multi-worker Gunicorn command:
+# NOTE: Gunicorn does NOT run GracefulUvicornServer, so SHUTDOWN_DRAIN_DELAY_SECONDS
+# is not active under Gunicorn (mark_draining() fires on ASGI lifespan shutdown).
+# Multi-worker Gunicorn deployments must use Kubernetes preStop or external LB deregistration.
+# CMD ["gunicorn", "src.app.main:app", "-w", "4", "-k", "uvicorn.workers.UvicornWorker", "-b", "0.0.0.0:8000", "--graceful-timeout", "30"]
 
 # --------- Explicit Perf Target (P2-C 41.4) ---------
 FROM runtime AS perf

@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 
 from src.app.api.deps import RequestContextDep
@@ -16,6 +16,7 @@ from src.app.core.pagination import (
     get_pagination_params,
 )
 from src.app.core.rbac import Permission, requires_permission
+from src.app.core.shutdown import is_draining
 from src.app.modules.audit_logs.schemas import (
     AuditExportCriteria,
     AuditLogKeysetPage,
@@ -208,6 +209,12 @@ async def export_audit_logs(
     end_date: datetime | None = Query(None, description="Filter to date"),
 ) -> StreamingResponse:
     """Export up to 100,000 tenant audit logs; requires AUDIT_LOGS_DOWNLOAD."""
+    if is_draining():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Server is shutting down; please retry shortly.",
+            headers={"Retry-After": "5"},
+        )
     criteria = AuditExportCriteria(
         tenant_id=ctx.tenant_id,
         format=format,

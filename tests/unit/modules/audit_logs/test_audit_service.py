@@ -505,3 +505,42 @@ async def test_stream_export_sqlite_filters_order_and_own_event(
         await db_session.rollback()
         set_current_tenant(previous)
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("export_format", ["csv", "json", "jsonl"])
+async def test_stream_export_emits_sentinel_on_shutdown_drain(
+    export_service, mock_db, sample_tenant, export_rows, export_format
+) -> None:
+    from src.app.core.shutdown import mark_draining
+
+    result = mock_export_result(mock_db, export_rows)
+
+    async def draining_rows() -> AsyncGenerator[SimpleNamespace]:
+        yield export_rows[0]
+        mark_draining()
+        yield export_rows[1]
+
+    result.scalars.side_effect = draining_rows
+    chunks = await export_service.stream_export(
+        AuditExportCriteria(tenant_id=sample_tenant, format=export_format),
+        actor=7,
+    )
+    raw = await export_bytes(chunks)
+    text = raw.decode("utf-8")
+
+    assert "_export_error" in text
+    assert "server_shutdown" in text
+    if export_format == "json":
+        assert not text.rstrip().endswith("]")
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(text)
+    elif export_format == "jsonl":
+        lines = [json.loads(line) for line in text.splitlines() if line.strip()]
+        assert lines[-1] == {"_export_error": True, "reason": "server_shutdown"}
+    else:
+        rows = list(csv.reader(io.StringIO(text)))
+        assert rows[-1][1] == "_export_error"
+        assert json.loads(rows[-1][5]) == {"_export_error": True, "reason": "server_shutdown"}
+
+    result.close.assert_awaited_once_with()
+

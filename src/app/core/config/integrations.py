@@ -15,6 +15,15 @@ class ArqSettings(BaseSettings):
     # K10 FIX: arq fails every job when max_tries=0 (job_try starts at 1 > 0),
     # so 0 is not a legal value.
     ARQ_MAX_TRIES: int = Field(default=3, ge=1, le=10, description="Default max job tries (>=1)")
+    ARQ_JOB_COMPLETION_WAIT: int = Field(
+        default=60,
+        ge=0,
+        le=3600,
+        description=(
+            "Seconds ARQ waits on SIGTERM/SIGINT for in-flight jobs to complete before cancelling them "
+            "(0 cancels immediately; keep container stop_grace_period >= ARQ_JOB_COMPLETION_WAIT + 20s)."
+        ),
+    )
 
     @field_validator("ARQ_MAX_JOBS", mode="after")
     @classmethod

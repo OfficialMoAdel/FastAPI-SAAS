@@ -349,3 +349,28 @@ def test_the_keyset_route_is_declared_before_the_id_route() -> None:
 
     paths = [route.path for route in audit_router.routes]
     assert paths.index("/audit-logs/keyset") < paths.index("/audit-logs/{log_id}")
+
+
+@pytest.mark.asyncio
+@patch("src.app.modules.audit_logs.router.AuditLogService")
+async def test_export_audit_logs_rejects_503_before_service_when_draining(mock_service_cls, mock_ctx) -> None:
+    from fastapi import HTTPException
+
+    from src.app.core.shutdown import mark_draining
+
+    mark_draining()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await export_audit_logs(
+            ctx=mock_ctx,
+            format="csv",
+            action=None,
+            user_id=None,
+            entity_type=None,
+            start_date=None,
+            end_date=None,
+        )
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.headers == {"Retry-After": "5"}
+    mock_service_cls.assert_not_called()

@@ -102,6 +102,7 @@ class FeatureCollaborators:
     flush_audit_log_buffer: Any
     audit_log_max_flush_per_run: int
     release_webhook_event_lock: Any
+    close_webhook_http_client: Any
 
 
 _feature_collaborators: FeatureCollaborators | None = None

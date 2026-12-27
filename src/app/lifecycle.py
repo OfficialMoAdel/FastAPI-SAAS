@@ -234,32 +234,12 @@ async def _remove_init_event(app: FastAPI) -> None:
 async def _dispose_engine() -> None:
     """Dispose main and dedicated RLS audit engines to release connection pools.
 
-    P1-1 (24.2): Checks ``_async_engine`` / ``_audit_engine`` directly instead
-    of calling ``get_async_engine()`` (which would create a brand-new pool
-    during shutdown after an early startup failure), and disposes each engine
-    independently so a failure on one cannot skip the other.
+    Delegates to :func:`src.app.core.db.database.dispose_engines` so web and
+    ARQ worker teardown share one implementation.
     """
-    import src.app.core.db.database as db_module
+    from src.app.core.db.database import dispose_engines
 
-    engines = (
-        ("main", db_module._async_engine),
-        ("audit", db_module._audit_engine),
-    )
-    try:
-        for label, engine in engines:
-            if engine is None:
-                continue
-            try:
-                await engine.dispose()
-            except (SQLAlchemyError, OSError, RuntimeError, TimeoutError) as exc:
-                logger.warning("engine_dispose_failed", engine=label, error=str(exc))
-            except (ValueError, TypeError, AttributeError, LookupError) as exc:
-                # Wave 2 P2-20 (R1-42): Keep isolating the sibling engine, but log
-                # unexpected programming/driver errors at ERROR with full traceback.
-                logger.error("engine_dispose_unexpected_error", engine=label, error=str(exc), exc_info=True)
-    finally:
-        db_module._async_engine = None
-        db_module._audit_engine = None
+    await dispose_engines()
 
 
 async def _close_sso_http_client() -> None:
@@ -295,10 +275,32 @@ async def _start_observability(app: FastAPI) -> None:
         logger.warning("observability_setup_failed", error=str(exc))
 
 
+async def _noop_startup() -> None:
+    """No-op startup callback for teardown-only lifespan phases."""
+    return None
+
+
+async def _mark_draining() -> None:
+    """Transition process state to draining on lifespan shutdown."""
+    from src.app.core.shutdown import mark_draining
+
+    mark_draining()
+
+
+async def _reset_draining() -> None:
+    """Reset process draining state on lifespan startup."""
+    from src.app.core.shutdown import reset_draining
+
+    reset_draining()
+
+
 async def _stop_observability() -> None:
     from src.app.core.observability import shutdown_opentelemetry
 
-    shutdown_opentelemetry()
+    try:
+        await asyncio.wait_for(asyncio.to_thread(shutdown_opentelemetry), timeout=3.0)
+    except TimeoutError:
+        logger.warning("observability_shutdown_timed_out", timeout=3.0)
 
 
 async def _start_event_bus_and_queue(redis_client: Any) -> None:
@@ -485,22 +487,25 @@ async def _drain_background_tasks() -> None:
     """Drain tracked fire-and-forget background tasks before tearing down pools (P2-B 29.4)."""
     from src.app.core.utils.background_task import drain_background_tasks
 
-    await drain_background_tasks(timeout=5.0)
+    await drain_background_tasks(timeout=settings.app.SHUTDOWN_BG_TASK_TIMEOUT_SECONDS)
 
 
 async def _teardown_security_listeners() -> None:
     """Shutdown bcrypt thread pool and cancel L1 pubsub invalidation listeners."""
     try:
-        from src.app.core.security.password import shutdown_bcrypt_executor
+        from src.app.core.security.password import shutdown_bcrypt_executor_bounded
 
-        if shutdown_bcrypt_executor(wait=True):
+        if await shutdown_bcrypt_executor_bounded(timeout=3.0):
             logger.info("Bcrypt thread pool shutdown successfully")
     except (RuntimeError, OSError, ValueError, TypeError, TimeoutError) as e:
         logger.error("Failed to shutdown bcrypt thread pool", error=str(e))
 
     from src.app.core.cache.l1 import stop_all_l1_listeners
 
-    await stop_all_l1_listeners()
+    try:
+        await asyncio.wait_for(stop_all_l1_listeners(), timeout=3.0)
+    except TimeoutError:
+        logger.warning("l1_listeners_shutdown_timed_out", timeout=3.0)
 
 
 __all__ = [
@@ -514,7 +519,10 @@ __all__ = [
     "_init_pool_metrics",
     "_init_rate_limiting_and_security",
     "_load_security_runtime_config",
+    "_mark_draining",
+    "_noop_startup",
     "_remove_init_event",
+    "_reset_draining",
     "_shutdown_ai_providers",
     "_start_bypass_recorder_gate",
     "_start_cache_warmer",

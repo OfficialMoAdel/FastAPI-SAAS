@@ -288,14 +288,13 @@ async def test_38_1_ready_endpoint_returns_503_not_500_when_redis_missing() -> N
     from src.app.modules.health.router import ready
 
     response = Response()
-    fake_db = AsyncMock()
-    fake_db.execute = AsyncMock(return_value=1)
 
     with (
+        patch("src.app.core.health.check_database_health", new=AsyncMock(return_value=HealthResult(status="healthy"))),
         patch("src.app.core.redis_provider.get_redis", return_value=None),
         patch("src.app.core.utils.queue.pool", None),
     ):
-        payload = await ready(response=response, db=fake_db)
+        payload = await ready(response=response)
 
     assert response.status_code == 503
     assert payload.status == "degraded"

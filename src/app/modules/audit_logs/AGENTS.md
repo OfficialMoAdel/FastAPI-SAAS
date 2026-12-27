@@ -80,7 +80,7 @@ page = await AuditLogService(ctx.db).query_logs_keyset(
 
 Use `await AuditLogService(db).stream_export(criteria, actor=user_id)` to obtain an async byte generator. The service owns counting, the 100,000-record limit, SQL ordering, cursor lifetime, projection, CSV/JSON/JSONL encoding, and export auditing. It rejects oversized exports before returning the generator.
 
-Keep the database session open until consumption finishes. Stream failures propagate rather than returning a successful empty export.
+Keep the database session open until consumption finishes. Stream failures propagate rather than returning a successful empty export. During graceful shutdown (`src/app/core/shutdown.py::is_draining()`), `GET /api/v1/audit-logs/export` rejects new requests pre-flight with `503` + `Retry-After: 5` before counting or inserting an `audit_logs.export` row; active `stream_export()` runs emit the format-appropriate `{"_export_error": true, "reason": "server_shutdown"}` sentinel (omitting the closing JSON `]`) and return cleanly so consumers never mistake a shutdown-interrupted stream for a complete snapshot.
 
 ```bash
 uv run pytest tests/unit/modules/audit_logs/ tests/integration/modules/audit_logs/ tests/contract/test_audit_isolation.py

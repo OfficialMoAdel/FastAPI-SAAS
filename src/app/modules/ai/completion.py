@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.db.database import local_session
 from src.app.core.logger import get_logger
+from src.app.core.shutdown import get_shutdown_event, is_draining
 from src.app.core.tenancy.context import get_current_tenant
 from src.app.modules.ai.crud import crud_chat_messages, crud_chat_sessions
 from src.app.modules.ai.providers import AIProvider, AIProviderError
@@ -27,6 +28,64 @@ from src.app.modules.ai.schemas import ChatCompletionRequest, ChatMessageCreate
 from src.app.modules.ai.sessions import AISettingsService, ChatMessageService, ChatSessionService
 
 logger = get_logger(__name__)
+
+
+def _shutdown_interrupted_chunk() -> dict[str, Any]:
+    """Terminal SSE chunk emitted when graceful shutdown interrupts an active stream."""
+    return {
+        "content": "",
+        "done": True,
+        "interrupted": True,
+        "reason": "server_shutdown",
+    }
+
+
+async def _iter_until_draining(
+    stream_iter: AsyncIterator[dict[str, Any]],
+) -> AsyncGenerator[dict[str, Any]]:
+    """Yield upstream chunks until completion or process drain signal."""
+    shutdown_event = get_shutdown_event()
+
+    async def _next_chunk() -> dict[str, Any]:
+        return await anext(stream_iter)
+
+    try:
+        while True:
+            if shutdown_event.is_set():
+                yield _shutdown_interrupted_chunk()
+                return
+
+            next_chunk_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(_next_chunk())
+            shutdown_task: asyncio.Task[bool] = asyncio.create_task(shutdown_event.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {next_chunk_task, shutdown_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                unfinished = [t for t in (next_chunk_task, shutdown_task) if not t.done()]
+                for task in unfinished:
+                    task.cancel()
+                if unfinished:
+                    await asyncio.gather(*unfinished, return_exceptions=True)
+
+            if shutdown_task in done and next_chunk_task not in done:
+                if next_chunk_task.done() and not next_chunk_task.cancelled():
+                    next_chunk_task.exception()
+                yield _shutdown_interrupted_chunk()
+                return
+
+            try:
+                chunk = next_chunk_task.result()
+            except StopAsyncIteration:
+                return
+            yield chunk
+            if chunk.get("done"):
+                return
+    finally:
+        aclose = getattr(stream_iter, "aclose", None)
+        if callable(aclose):
+            await aclose()
 
 
 @dataclass(frozen=True)
@@ -427,9 +486,14 @@ class ChatCompletionService:
         current_tenant = get_tenant()
 
         try:
+            if is_draining():
+                yield _shutdown_interrupted_chunk()
+                return
             try:
-                async for chunk in self._invoke_chat_stream(
-                    self.provider, model, turn.history, turn.temperature, turn.max_tokens, turn.system_prompt
+                async for chunk in _iter_until_draining(
+                    self._invoke_chat_stream(
+                        self.provider, model, turn.history, turn.temperature, turn.max_tokens, turn.system_prompt
+                    )
                 ):
                     content = chunk.get("content", "")
                     if content:
@@ -438,8 +502,8 @@ class ChatCompletionService:
                         token_count = chunk.get("token_count")
                     yield chunk
             except (AIProviderError, ChatCompletionError) as primary_err:
-                # Never trigger fallback after partial chunks were already yielded to the client.
-                fb = await self._fallback_candidate() if not response_chunks else None
+                # Never trigger fallback after partial chunks were already yielded or during shutdown drain.
+                fb = await self._fallback_candidate() if not response_chunks and not is_draining() else None
                 if fb is not None:
                     fb_model = self._resolve_fallback_model(fb, model)
                     log.warning(
@@ -450,8 +514,10 @@ class ChatCompletionService:
                     active_provider_name = str(getattr(fb, "provider_name", active_provider_name))
                     active_model = fb_model
                     try:
-                        async for chunk in self._invoke_chat_stream(
-                            fb, fb_model, turn.history, turn.temperature, turn.max_tokens, turn.system_prompt
+                        async for chunk in _iter_until_draining(
+                            self._invoke_chat_stream(
+                                fb, fb_model, turn.history, turn.temperature, turn.max_tokens, turn.system_prompt
+                            )
                         ):
                             content = chunk.get("content", "")
                             if content:
@@ -505,7 +571,7 @@ class ChatCompletionService:
                         metadata={"streamed": True, "estimated": token_count is None},
                     )
 
-                    max_retries = 3
+                    max_retries = 2 if is_draining() else 3
                     message_saved = False
                     for attempt in range(max_retries):
                         try:
@@ -535,19 +601,23 @@ class ChatCompletionService:
                                     )
                             break
                         except Exception as e:
-                            if attempt < max_retries - 1:
+                            draining_now = is_draining()
+                            effective_max = 2 if draining_now else max_retries
+                            if attempt < effective_max - 1:
                                 log.warning(
                                     "Failed to save AI chat response in background task, retrying",
                                     attempt=attempt + 1,
-                                    max_retries=max_retries,
+                                    max_retries=effective_max,
                                     error=str(e),
                                 )
-                                await asyncio.sleep(2 * (2**attempt) + random.uniform(0, 1))
+                                delay = 0.5 if draining_now else (2 * (2**attempt) + random.uniform(0, 1))
+                                await asyncio.sleep(delay)
                             else:
                                 log.error(
                                     "Failed to save AI chat response in background task after all retries",
                                     error=str(e),
                                 )
+                                break
 
                 from src.app.core.utils.background_task import create_safe_task
 

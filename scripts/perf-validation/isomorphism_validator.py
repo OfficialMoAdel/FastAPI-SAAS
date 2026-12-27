@@ -846,7 +846,6 @@ C3_DB_CALLERS: frozenset[tuple[str, str]] = frozenset(
         ("src/app/modules/billing/router.py", "update_price"),
         ("src/app/modules/billing/router.py", "delete_price"),
         ("src/app/modules/feature_flags/router.py", "get_feature_flag_service"),
-        ("src/app/modules/health/router.py", "ready"),
         ("src/app/modules/rate_limits/router.py", "get_rate_limit_service"),
         ("src/app/modules/rbac/router.py", "get_role_service"),
         ("src/app/modules/storage/routers/files.py", "get_storage"),

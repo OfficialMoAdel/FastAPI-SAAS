@@ -85,6 +85,10 @@ class SessionManager:
         self._redis_client = redis_client
         logger.info("Session manager Redis client configured")
 
+    def reset_redis_client(self) -> None:
+        """Restore lazy ``get_redis()`` acquisition by clearing any bound client."""
+        self._redis_client = _UNSET
+
     @property
     def redis_client(self) -> Any:
         """Call-time acquisition of Redis client from provider if not explicitly injected."""

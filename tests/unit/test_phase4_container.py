@@ -136,6 +136,7 @@ class TestP41ScopedContainerIsolation:
             flush_audit_log_buffer=AsyncMock(),
             audit_log_max_flush_per_run=42,
             release_webhook_event_lock=AsyncMock(),
+            close_webhook_http_client=AsyncMock(),
         )
         wc = WorkerContainer(
             settings=settings,

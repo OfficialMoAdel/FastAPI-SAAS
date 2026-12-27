@@ -352,6 +352,7 @@ async def reset_singletons():
     from src.app.core.security.auto_ban import _ban_negative_cache
     from src.app.core.security.jwt_utils import clear_decode_failure_cache, clear_jwt_key_cache
     from src.app.core.security.token_blacklist_cache import reset_token_blacklist_cache
+    from src.app.core.shutdown import reset_draining
     from src.app.core.utils.gcra_rate_limit import reset_gcra_rate_limiter
     from src.app.core.utils.rate_limit import reset_rate_limiter
     from src.app.modules.feature_flags.service import reset_feature_flag_locks
@@ -379,6 +380,7 @@ async def reset_singletons():
                 break
 
     # Pre-test reset
+    reset_draining()
     _ban_negative_cache.clear()
     reset_rate_limiter()
     reset_gcra_rate_limiter()
@@ -404,6 +406,7 @@ async def reset_singletons():
     yield
 
     # Post-test cleanup
+    reset_draining()
     _ban_negative_cache.clear()
     reset_rate_limiter()
     reset_gcra_rate_limiter()

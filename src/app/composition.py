@@ -8,18 +8,15 @@ Concrete phase implementations live in :mod:`src.app.lifecycle`.
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import _AsyncGeneratorContextManager, asynccontextmanager
 from functools import partial
 from typing import Any
 
-import fastapi
-from fastapi import APIRouter, Depends, FastAPI
-from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
-from fastapi.openapi.utils import get_openapi
+from fastapi import APIRouter, FastAPI
 
 from src.app import lifecycle as _lc
-from src.app.api.deps import get_current_superuser
+from src.app.api.openapi import mount_docs_routes
 from src.app.core import setup as runtime_setup
 from src.app.core.config import EnvironmentOption, Settings, settings
 from src.app.core.container import AppContainer, CoreBindings, scoped_container
@@ -105,6 +102,7 @@ def lifespan_factory(
 
         phases = [
             StartupPhase("threadpool", runtime_setup.set_threadpool_tokens, None),
+            StartupPhase("drain_reset", _lc._reset_draining, None),
             StartupPhase(
                 "redis_cache",
                 partial(_lc._start_redis_cache_pool, redis_cache_enabled),
@@ -115,6 +113,11 @@ def lifespan_factory(
                 partial(_lc._start_redis_queue_pool, redis_queue_enabled),
                 partial(_lc._stop_redis_queue_pool, redis_queue_enabled),
             ),
+            StartupPhase("db_engines", _lc._noop_startup, _dispose_engine),
+            StartupPhase("storage_providers", _lc._noop_startup, _close_storage_providers),
+            StartupPhase("sso_http_client", _lc._noop_startup, _close_sso_http_client),
+            StartupPhase("webhook_http_client", _lc._noop_startup, _close_webhook_http_client),
+            StartupPhase("ai_providers", _lc._noop_startup, _shutdown_ai_providers),
             StartupPhase("tables", partial(_lc._start_create_tables, create_tables_on_start), None),
             StartupPhase("users_lookups", _lc._start_users_security_lookups, None),
             StartupPhase("jwt_gate", _lc._start_jwt_lookup_gate, None),
@@ -128,19 +131,15 @@ def lifespan_factory(
             StartupPhase("rate_policy_gate", _lc._start_rate_policy_gate, None),
             StartupPhase("bypass_recorder_gate", _lc._start_bypass_recorder_gate, None),
             StartupPhase("warm_caches", partial(_lc._start_cache_warmer, initialization_complete), None),
-        ]
-        factory_tail: list[Callable[[], Awaitable[None]]] = [
-            _drain_background_tasks,
-            partial(_remove_init_event, app),
-            _close_storage_providers,
-            _dispose_engine,
-            runtime_setup.close_redis_pool,
-            _close_sso_http_client,
-            _close_webhook_http_client,
-            _shutdown_ai_providers,
+            StartupPhase("background_tasks", _lc._noop_startup, _drain_background_tasks),
+            StartupPhase("drain_signal", _lc._noop_startup, _lc._mark_draining),
         ]
         with scoped_container(container):
-            async with compose_phases(phases, tail=factory_tail, teardown_on_startup_failure=True):
+            async with compose_phases(
+                phases,
+                tail=(partial(_remove_init_event, app),),
+                teardown_on_startup_failure=True,
+            ):
                 from src.app.core.db.database import get_async_engine
                 from src.app.core.redis_provider import get_arq, get_redis
 
@@ -185,29 +184,7 @@ def create_application(
     application.include_router(router)
     instrument_fastapi_app(settings, application)
 
-    if environment != EnvironmentOption.PRODUCTION:
-        docs_router = (
-            APIRouter()
-            if environment == EnvironmentOption.LOCAL
-            else APIRouter(dependencies=[Depends(get_current_superuser)])
-        )
-
-        @docs_router.get("/docs", include_in_schema=False)
-        async def get_swagger_documentation() -> fastapi.responses.HTMLResponse:
-            return get_swagger_ui_html(openapi_url="/openapi.json", title="docs")
-
-        @docs_router.get("/redoc", include_in_schema=False)
-        async def get_redoc_documentation() -> fastapi.responses.HTMLResponse:
-            return get_redoc_html(openapi_url="/openapi.json", title="docs")
-
-        @docs_router.get("/openapi.json", include_in_schema=False)
-        async def openapi() -> dict[str, Any]:
-            out: dict[str, Any] = get_openapi(
-                title=application.title, version=application.version, routes=application.routes
-            )
-            return out
-
-        application.include_router(docs_router)
+    mount_docs_routes(application, environment)
 
     from src.app.core.errors import setup_exception_handlers
 
@@ -237,12 +214,18 @@ async def lifespan_with_admin(app: FastAPI) -> AsyncGenerator[None]:
                 StartupPhase("pool_metrics", _lc._start_pool_metrics, None),
                 StartupPhase("observability", partial(_lc._start_observability, app), _lc._stop_observability),
                 StartupPhase("event_bus_queue", partial(_lc._start_event_bus_and_queue, redis_client), None),
-                StartupPhase("rate_limiting_security", partial(_lc._init_rate_limiting_and_security, redis_client)),
+                StartupPhase(
+                    "rate_limiting_security",
+                    partial(_lc._init_rate_limiting_and_security, redis_client),
+                    _lc._teardown_security_listeners,
+                ),
                 StartupPhase("runtime_config", _lc._load_security_runtime_config, None),
                 StartupPhase("warm_token_blacklist", _lc._warm_startup_caches, None),
                 StartupPhase("admin", partial(_lc._init_admin, app), None),
+                StartupPhase("admin_background_tasks", _lc._noop_startup, _drain_background_tasks),
+                StartupPhase("admin_drain_signal", _lc._noop_startup, _lc._mark_draining),
             ]
-            async with compose_phases(admin_phases, tail=(_drain_background_tasks, _lc._teardown_security_listeners)):
+            async with compose_phases(admin_phases):
                 yield
     finally:
         await _lc._teardown_logging()

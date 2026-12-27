@@ -49,6 +49,7 @@ from src.app.modules.notifications.service import (
 from src.app.modules.rbac import Permission, Role, RolePermission, UserRole
 from src.app.modules.tenants import Tenant
 from src.app.modules.webhooks.delivery import deliver, recover_stuck_deliveries
+from src.app.modules.webhooks.http_client import close_webhook_http_client
 
 _EVERY_FIVE_MINUTES = {"minute": set(range(0, 60, 5))}
 
@@ -77,6 +78,7 @@ def build_worker_container(settings_obj: Settings = settings) -> WorkerContainer
             flush_audit_log_buffer=flush_audit_log_buffer,
             audit_log_max_flush_per_run=AUDIT_LOG_MAX_FLUSH_PER_RUN,
             release_webhook_event_lock=_release_webhook_event_lock,
+            close_webhook_http_client=close_webhook_http_client,
         ),
     )
     container.validate_bindings()

@@ -8,9 +8,11 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import APIRouter, Depends, FastAPI
+from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.params import Security
+from fastapi.responses import HTMLResponse
 
 from src.app.api.deps.auth import (
     get_current_superuser,
@@ -20,7 +22,7 @@ from src.app.api.deps.auth import (
     get_user_by_api_key,
 )
 from src.app.api.deps.request_context import get_request_context
-from src.app.core.config import settings
+from src.app.core.config import EnvironmentOption, settings
 from src.app.core.principal import get_auth_context
 
 
@@ -176,6 +178,34 @@ def build_custom_openapi(app: FastAPI) -> dict[str, Any]:
     return app.openapi_schema
 
 
+def mount_docs_routes(application: FastAPI, environment: EnvironmentOption) -> None:
+    """Mount Swagger/ReDoc/OpenAPI routes outside production (superuser-gated in staging)."""
+    if environment == EnvironmentOption.PRODUCTION:
+        return
+    docs_router = (
+        APIRouter()
+        if environment == EnvironmentOption.LOCAL
+        else APIRouter(dependencies=[Depends(get_current_superuser)])
+    )
+
+    @docs_router.get("/docs", include_in_schema=False)
+    async def get_swagger_documentation() -> HTMLResponse:
+        return get_swagger_ui_html(openapi_url="/openapi.json", title="docs")
+
+    @docs_router.get("/redoc", include_in_schema=False)
+    async def get_redoc_documentation() -> HTMLResponse:
+        return get_redoc_html(openapi_url="/openapi.json", title="docs")
+
+    @docs_router.get("/openapi.json", include_in_schema=False)
+    async def openapi() -> dict[str, Any]:
+        out: dict[str, Any] = get_openapi(
+            title=application.title, version=application.version, routes=application.routes
+        )
+        return out
+
+    application.include_router(docs_router)
+
+
 def setup_custom_openapi(app: FastAPI) -> None:
     """Attach custom OpenAPI schema builder to application."""
 
@@ -185,4 +215,4 @@ def setup_custom_openapi(app: FastAPI) -> None:
     app.openapi = _openapi  # type: ignore[method-assign]
 
 
-__all__ = ["build_custom_openapi", "setup_custom_openapi"]
+__all__ = ["build_custom_openapi", "mount_docs_routes", "setup_custom_openapi"]

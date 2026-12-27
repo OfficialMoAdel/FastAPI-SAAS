@@ -136,7 +136,7 @@ async with db_circuit_guard():
 
 ## Touch points
 
-- Engine setup: `database.py::async_engine`
+- Engine setup & disposal: `database.py::async_engine`, `database.py::dispose_engines` (single shared disposal seam for both web lifespan and ARQ worker shutdown; disposes main + audit engines, clears `_local_session`, and `get_async_engine()`/`get_audit_engine()` warn via `engine_created_while_draining` if invoked after draining starts)
 - Session factory: `database.py::local_session`
 - Base class: `database.py::Base`
 - Mixins: `models.py::UUIDMixin`, `TimestampMixin`

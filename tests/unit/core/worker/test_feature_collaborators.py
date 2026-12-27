@@ -55,6 +55,7 @@ def test_application_root_registers_all_four_members():
     assert callable(collaborators.flush_audit_log_buffer)
     assert collaborators.audit_log_max_flush_per_run > 0
     assert callable(collaborators.release_webhook_event_lock)
+    assert callable(collaborators.close_webhook_http_client)
     worker_registry.ensure_feature_collaborators_registered()
 
 
@@ -65,12 +66,14 @@ def test_collaborators_are_the_real_feature_callables():
     )
     from src.app.modules.billing.webhook.idempotency import _release_webhook_event_lock
     from src.app.modules.webhooks.delivery import deliver
+    from src.app.modules.webhooks.http_client import close_webhook_http_client
 
     collaborators = worker_registry.require_feature_collaborators()
     assert collaborators.deliver is deliver
     assert collaborators.flush_audit_log_buffer is flush_audit_log_buffer
     assert collaborators.audit_log_max_flush_per_run == AUDIT_LOG_MAX_FLUSH_PER_RUN
     assert collaborators.release_webhook_event_lock is _release_webhook_event_lock
+    assert collaborators.close_webhook_http_client is close_webhook_http_client
 
 
 def test_core_worker_functions_names_no_feature_module():

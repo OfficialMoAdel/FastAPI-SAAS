@@ -135,6 +135,7 @@ class TestCollaboratorSeamIsReallyWired:
                     flush_audit_log_buffer=_flush,
                     audit_log_max_flush_per_run=500,
                     release_webhook_event_lock=lambda *a, **k: None,
+                    close_webhook_http_client=lambda: None,
                 )
             )
             collaborators = require_feature_collaborators()

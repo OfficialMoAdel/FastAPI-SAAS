@@ -18,6 +18,7 @@ from src.app.core.db.database import get_db_context
 from src.app.core.db.scoped import execute_scoped, stream_scoped
 from src.app.core.json_utils import json_dumps
 from src.app.core.pagination import build_keyset_response, paginate_keyset
+from src.app.core.shutdown import is_draining
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.core.utils import cache as redis_cache
 from src.app.core.utils.ip_utils import sanitize_ip_for_db
@@ -248,6 +249,27 @@ class AuditLogService:
                     yield b"[\n"
                 first = True
                 async for log in result.scalars():
+                    if is_draining():
+                        logger.warning(
+                            "audit_export_interrupted_by_shutdown",
+                            tenant_id=str(effective_tenant),
+                            export_format=export_format,
+                        )
+                        marker = {"_export_error": True, "reason": "server_shutdown"}
+                        if export_format == "csv":
+                            output.seek(0)
+                            output.truncate(0)
+                            writer.writerow(
+                                ["", "_export_error", "", "", "", json_dumps(marker, as_str=True), "", "", ""]
+                            )
+                            yield output.getvalue().encode("utf-8")
+                        elif export_format == "jsonl":
+                            yield json_dumps(marker) + b"\n"
+                        else:
+                            yield (b"" if first else b",\n") + json_dumps(marker)
+                        # Deliberately return WITHOUT emitting JSON closing "\n]" so consumers
+                        # never mistake a shutdown-interrupted export for a complete snapshot.
+                        return
                     try:
                         record = _export_record(log)
                         if export_format == "csv":

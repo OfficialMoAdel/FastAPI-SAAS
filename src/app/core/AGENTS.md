@@ -36,6 +36,7 @@ src/app/core/
 ├── middleware_exempt.py# is_path_exempt — single source of exempt paths
 ├── pagination.py       # Keyset/offset pagination primitives
 ├── redis_provider.py   # THE Redis seam: get_redis / get_redis_pool / get_queue_pool / close_redis_pool
+├── shutdown.py         # Lock-free POSIX-signal-safe draining state (is_draining, mark_draining, get_shutdown_event)
 └── schemas.py          # Shared core schemas
 ```
 
@@ -150,7 +151,8 @@ Model columns: there is no tenant mixin — a declarative mixin cannot add a col
 - Pagination: `core/pagination.py` (keyset pagination is the default for list endpoints)
 - HTTP idempotency: `core/idempotency/` (`models.py`, `hashing.py`, `store.py`) + `settings.idempotency` (`core/config/services.py::IdempotencySettings`, enforcing `LOCK_TIMEOUT <= min(DEFAULT_TTL, SECRET_TTL)` and `SECRET_TTL <= DEFAULT_TTL`; `normalize_route_path` deterministically compacts paths over 255 chars to `prefix[:190]#<sha256>`); CORS exposes `Retry-After` alongside `Idempotency-Key` and `Idempotent-Replayed` (`core/guard/ordering.py`)
 - Transactional outbox: `core/events/outbox.py` (`enqueue_outbox_event`, `drain_outbox_batch`, `get_outbox_health_snapshot`, `purge_published_outbox_events`, `purge_dead_lettered_outbox_events`) + `core/events/notifications.py::request_notification`
-- Worker: `core/worker/main.py` + `functions.py` (`drain_outbox_events_task` 10s cron, `cleanup_published_outbox_events_task` daily terminal purge + backlog check, `cleanup_expired_idempotency_keys_task` daily cron)
+- Worker: `core/worker/main.py` + `functions.py` (`drain_outbox_events_task` 10s cron, `cleanup_published_outbox_events_task` daily terminal purge + backlog check, `cleanup_expired_idempotency_keys_task` daily cron); `WorkerSettings` and `LowPriorityWorkerSettings` mirror `job_completion_wait = settings.arq.ARQ_JOB_COMPLETION_WAIT` (`core/config/integrations.py`) so `SIGTERM` drains in-flight jobs before `shutdown()` runs reverse-order teardown (`drain_background_tasks` → `close_webhook_http_client` → container/`SessionManager.reset_redis_client()`/event-bus reset → `core/db/database.py::dispose_engines` → Redis disconnect → `shutdown_logging`)
+- Graceful shutdown state: `src/app/core/shutdown.py` (`is_draining`, `mark_draining`, `get_shutdown_event`, `reset_draining`) — strictly lock-free for raw POSIX signal frames; `core/security/password.py::shutdown_bcrypt_executor_bounded` bounds bcrypt teardown on shutdown
 
 ## Common gotchas
 

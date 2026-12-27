@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +11,7 @@ from src.app.api.deps.ai_rate_limit import RateLimitedUser
 from src.app.core.config import settings as app_settings
 from src.app.core.db.database import async_get_db
 from src.app.core.json_utils import json_dumps
+from src.app.core.shutdown import is_draining
 from src.app.modules.ai.factory import AIProviderFactory
 from src.app.modules.ai.schemas import (
     AIModelsListResponse,
@@ -264,6 +265,13 @@ async def chat_completion_stream(
 
     Rate limited to 60 requests per user per minute.
     """
+    if is_draining():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Server is shutting down; please retry shortly.",
+            headers={"Retry-After": "5"},
+        )
+
     service = get_chat_completion_service(db)
 
     # P1.2.2: Run turn preflight (session ownership 404, settings, history,

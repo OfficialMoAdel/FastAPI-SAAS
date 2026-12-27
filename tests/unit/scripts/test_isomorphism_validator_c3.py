@@ -175,7 +175,7 @@ class TestTheTwoClosedWorldsArePinned:
         session, and a new holder fails the enumeration gate until it is
         classified. It never moves up without a new classification.
         """
-        assert len(validator.C3_DB_CALLERS) == 52
+        assert len(validator.C3_DB_CALLERS) == 51
 
     def test_the_opener_set_is_a_frozenset_of_eight(self, validator: Any) -> None:
         assert isinstance(validator.C3_SESSION_OPENERS, frozenset)
@@ -361,7 +361,7 @@ class TestNoHandlerReadsASession:
                 for line, what in ok:
                     permitted.setdefault(f"{rel}:{fname}", []).append(f"{line} {what}")
         assert permitted == {
-            "src/app/modules/audit_logs/service.py:flush_audit_log_buffer": ["744 .rollback"],
+            "src/app/modules/audit_logs/service.py:flush_audit_log_buffer": ["766 .rollback"],
             "src/app/modules/webhooks/delivery.py:recover_stuck_deliveries": ["858 .rollback"],
         }
 

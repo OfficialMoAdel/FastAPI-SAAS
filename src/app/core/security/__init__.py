@@ -30,6 +30,7 @@ from src.app.core.security.password import (
     get_password_hash,
     needs_rehash,
     shutdown_bcrypt_executor,
+    shutdown_bcrypt_executor_bounded,
     verify_password,
 )
 from src.app.core.security.token_blacklist_cache import (
@@ -64,6 +65,7 @@ __all__ = [
     "needs_rehash",
     "oauth2_scheme",
     "shutdown_bcrypt_executor",
+    "shutdown_bcrypt_executor_bounded",
     "verify_password",
     "verify_refresh_token_preflighted",
     "verify_token",

@@ -7,8 +7,13 @@ services:
     # -------- Both of the following commands should be commented to run with nginx --------
 
     # -------- replace with comment to run with gunicorn --------
+    # Local dev uses `uvicorn ... --reload` (which does not read SHUTDOWN_DRAIN_DELAY_SECONDS).
+    # For production-like Docker/Nginx/ALB deployments without K8s preStop, remove the
+    # `command:` override so the Dockerfile CMD (`python -m src.app.server`) runs and set
+    # SHUTDOWN_DRAIN_DELAY_SECONDS=5 with stop_grace_period: 55s.
     command: uvicorn src.app.main:app --host 0.0.0.0 --port 8000 --reload
-    # command: gunicorn src.app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 0.0.0.0:8000
+    # command: gunicorn src.app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 0.0.0.0:8000 --graceful-timeout 30
+    stop_grace_period: 55s
     env_file:
       - ./src/.env
     # environment:
@@ -41,6 +46,9 @@ services:
       dockerfile: Dockerfile
       target: runtime
     command: arq src.app.core.worker.settings.WorkerSettings
+    # Sized above default ARQ_JOB_COMPLETION_WAIT=60s + 20s teardown/headroom.
+    # If raising ARQ_JOB_COMPLETION_WAIT (e.g., to 300s), raise stop_grace_period >= wait + 20s.
+    stop_grace_period: 80s
     env_file:
       - ./src/.env
     # environment:
@@ -82,6 +90,7 @@ services:
     # LOW-priority events are enqueued to arq:queue_low_priority, which only
     # this worker consumes. Without it those jobs accumulate unconsumed.
     command: arq src.app.core.worker.settings.LowPriorityWorkerSettings
+    stop_grace_period: 80s
     env_file:
       - ./src/.env
     depends_on:

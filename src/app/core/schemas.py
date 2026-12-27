@@ -15,9 +15,12 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_serializer
 from uuid6 import uuid7
 
+HealthStatus = Literal["healthy", "degraded", "unhealthy"]
+ReadinessStatus = Literal["healthy", "degraded", "unhealthy", "draining"]
+
 
 class HealthCheck(BaseModel):
-    status: Literal["healthy", "degraded", "unhealthy"]
+    status: HealthStatus
     environment: str
     version: str | None
     timestamp: str
@@ -30,7 +33,7 @@ class MessageResponse(BaseModel):
 
 
 class ReadyCheck(BaseModel):
-    status: Literal["healthy", "degraded", "unhealthy"]
+    status: ReadinessStatus
     environment: str
     version: str | None
     app: str

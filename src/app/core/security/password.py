@@ -49,6 +49,28 @@ def shutdown_bcrypt_executor(*, wait: bool = True) -> bool:
     return True
 
 
+async def shutdown_bcrypt_executor_bounded(timeout: float = 3.0) -> bool:
+    """Shut down the module-level bcrypt thread pool within ``timeout`` seconds.
+
+    Pops the global reference once and retains the local handle so a timeout
+    cancels queued futures directly on the captured executor rather than
+    becoming a no-op. Note that ``asyncio.wait_for(asyncio.to_thread(...))``
+    bounds lifespan progression rather than forcibly killing an in-progress C
+    bcrypt call (~50-100ms).
+    """
+    global _bcrypt_executor
+    executor = _bcrypt_executor
+    _bcrypt_executor = None
+    if executor is None:
+        return False
+    try:
+        await asyncio.wait_for(asyncio.to_thread(executor.shutdown, wait=True), timeout=timeout)
+    except TimeoutError:
+        _jwt_logger.warning("bcrypt_executor_shutdown_timed_out", timeout=timeout)
+        executor.shutdown(wait=False, cancel_futures=True)
+    return True
+
+
 def _legacy_normalize_secret(password: str) -> bytes:
     """Legacy >72-byte pre-hash (unprefixed SHA-256 base64) for backward-compatible verification."""
     encoded = password.encode("utf-8")

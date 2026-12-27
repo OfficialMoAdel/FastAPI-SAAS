@@ -1,4 +1,6 @@
 import asyncio
+from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -351,11 +353,43 @@ async def startup(ctx: Worker) -> None:
 
 
 async def shutdown(ctx: Worker) -> None:
-    """Tear down the worker runtime in reverse order."""
+    """Tear down the worker runtime in reverse dependency order."""
+    from src.app.core.config import settings
     from src.app.core.container import reset_active_container
+    from src.app.core.db.database import dispose_engines
     from src.app.core.events import reset_event_bus
+    from src.app.core.logger import shutdown_logging
     from src.app.core.redis_provider import shutdown as shutdown_clients
+    from src.app.core.security.session_manager import session_manager
+    from src.app.core.utils.background_task import drain_background_tasks
+    from src.app.core.worker.registry import require_feature_collaborators
 
+    async def _run_async_teardown(label: str, fn: Callable[[], Awaitable[Any]]) -> None:
+        try:
+            await fn()
+        except Exception as e:  # noqa: BLE001 - teardown must not mask exit
+            logger.warning(f"Worker {label} failed", error=str(e))
+
+    def _run_sync_teardown(label: str, fn: Callable[[], Any]) -> None:
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001 - teardown must not mask exit
+            logger.warning(f"Worker {label} failed", error=str(e))
+
+    async def _close_webhook_http() -> None:
+        await require_feature_collaborators().close_webhook_http_client()
+
+    # 1. Drain fire-and-forget tasks spawned inside jobs (e.g., webhooks/delivery.py:168)
+    #    while DB, Redis, and outbound HTTP clients are still open.
+    await _run_async_teardown(
+        "background task drain",
+        partial(drain_background_tasks, timeout=settings.app.SHUTDOWN_BG_TASK_TIMEOUT_SECONDS),
+    )
+
+    # 2. Close outbound HTTP clients owned by feature modules (e.g., webhooks)
+    await _run_async_teardown("webhook HTTP client shutdown", _close_webhook_http)
+
+    # 3. Reset active container, session manager binding, and event bus
     if isinstance(ctx, dict):
         token = ctx.pop("_container_token", None)
         if token is not None:
@@ -365,15 +399,19 @@ async def shutdown(ctx: Worker) -> None:
                 logger.warning("Worker container reset failed", error=str(e))
         ctx.pop("container", None)
 
-    try:
-        reset_event_bus()
-    except Exception as e:  # noqa: BLE001 - teardown must not mask exit
-        logger.warning("Worker event-bus reset failed", error=str(e))
-    try:
-        await shutdown_clients()
-    except Exception as e:  # noqa: BLE001 - teardown must not mask exit
-        logger.warning("Worker redis shutdown failed", error=str(e))
+    _run_sync_teardown("session_manager reset", session_manager.reset_redis_client)
+    _run_sync_teardown("event-bus reset", reset_event_bus)
+
+    # 4. Dispose main + audit SQLAlchemy engines
+    await _run_async_teardown("database engine disposal", dispose_engines)
+
+    # 5. Disconnect Redis cache & ARQ queue pools
+    await _run_async_teardown("redis shutdown", shutdown_clients)
+
     logger.info("Worker end")
+
+    # 6. Flush buffered structlog QueueListener records last
+    shutdown_logging()
 
 
 # Job names the web process enqueues at RUNTIME via enqueue_job (verified

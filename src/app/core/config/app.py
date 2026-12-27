@@ -109,3 +109,21 @@ class AppSettings(BaseSettings):
     WEBHOOK_ALLOW_INTERNAL_URLS: bool = Field(
         default=False, description="Allow webhooks to target internal IPs (RFC1918 etc)"
     )
+
+    # Graceful shutdown & connection draining budgets
+    SHUTDOWN_DRAIN_DELAY_SECONDS: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=60.0,
+        description=(
+            "Delay (seconds) after SIGTERM before GracefulUvicornServer stops accepting connections. "
+            "Keep 0.0 in local dev or when Kubernetes preStop handles LB propagation; "
+            "set to 5.0 in Docker/ALB/Nginx deployments running `python -m src.app.server` without preStop."
+        ),
+    )
+    SHUTDOWN_BG_TASK_TIMEOUT_SECONDS: float = Field(
+        default=5.0,
+        ge=0.5,
+        le=60.0,
+        description="Max seconds to wait for tracked fire-and-forget background tasks during shutdown.",
+    )

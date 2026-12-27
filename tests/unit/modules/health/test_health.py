@@ -5,6 +5,7 @@ from fastapi import status
 from httpx import AsyncClient
 
 from src.app.core.health import HealthResult
+from src.app.core.shutdown import mark_draining
 
 
 @pytest.fixture
@@ -91,3 +92,59 @@ async def test_ready_check_failure(async_client: AsyncClient, mock_health_checks
     data = response.json()
     assert data["status"] == "unhealthy"
     assert data["database"] == "unhealthy"
+
+
+@pytest.mark.asyncio
+async def test_ready_endpoints_short_circuit_503_draining_with_zero_probes(
+    async_client: AsyncClient, mock_health_checks, mock_event_bus
+):
+    """During shutdown drain, both readiness endpoints return 503 without touching DB or Redis."""
+    db_mock, redis_mock, queue_mock = mock_health_checks
+    mark_draining()
+
+    with patch("src.app.core.db.database.local_session") as local_session_mock:
+        v1_resp = await async_client.get("/api/v1/ready")
+        alias_resp = await async_client.get("/api/health/ready")
+
+    assert v1_resp.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert v1_resp.headers.get("retry-after") == "5"
+    v1_data = v1_resp.json()
+    assert v1_data["status"] == "draining"
+    assert v1_data["app"] == "draining"
+    assert v1_data["database"] == "skipped"
+    assert v1_data["redis"] == "skipped"
+    assert v1_data["queue"] == "skipped"
+    assert v1_data["events"] == "draining"
+
+    assert alias_resp.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert alias_resp.headers.get("retry-after") == "5"
+    alias_data = alias_resp.json()
+    assert alias_data == {
+        "status": "not_ready",
+        "reason": "draining",
+        "checks": {
+            "database": "skipped",
+            "redis": "skipped",
+            "queue": "skipped",
+            "events": "draining",
+        },
+    }
+
+    local_session_mock.assert_not_called()
+    db_mock.assert_not_awaited()
+    redis_mock.assert_not_awaited()
+    queue_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_liveness_endpoints_stay_200_while_draining(async_client: AsyncClient):
+    """Liveness probes must stay 200 OK during drain so orchestrators do not SIGKILL in-flight requests."""
+    mark_draining()
+
+    v1_live = await async_client.get("/api/v1/health")
+    alias_live = await async_client.get("/api/health/live")
+
+    assert v1_live.status_code == status.HTTP_200_OK
+    assert v1_live.json()["status"] == "healthy"
+    assert alias_live.status_code == status.HTTP_200_OK
+    assert alias_live.json() == {"status": "alive"}

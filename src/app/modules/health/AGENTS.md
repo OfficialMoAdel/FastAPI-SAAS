@@ -42,14 +42,14 @@ async def health() -> HealthCheck:
 
 
 @router.get("/ready", response_model=ReadyCheck)
-async def ready(
-    response: Response,
-    db: Annotated[AsyncSession, Depends(async_get_db)],
-) -> ReadyCheck:
-    """Readiness: every enabled dependency must be healthy (intentionally disabled
-    Redis cache/queue report ``disabled`` and stay ready; uninitialized-while-enabled
-    reports ``degraded`` -> 503). Never injects ``Depends(async_get_redis)`` so an
-    unavailable Redis client returns 503 instead of 500.
+async def ready(response: Response) -> ReadyCheck:
+    """Readiness: short-circuits with 503 + Retry-After: 5 (`status="draining"`,
+    zero DB/Redis probes) once `is_draining()` is True; otherwise every enabled
+    dependency must be healthy (intentionally disabled Redis cache/queue report
+    ``disabled`` and stay ready; uninitialized-while-enabled reports
+    ``degraded`` -> 503). Never injects ``Depends(async_get_redis)`` or
+    ``Depends(async_get_db)`` so probes open lazily via
+    `collect_readiness_results()` only when not draining.
 
     The 503 is carried on `response.status_code` — returning a
     `JSONResponse` would bypass FastAPI's response-model serialization
@@ -84,8 +84,9 @@ async def ready(
 
 | route | job | status code |
 |---|---|---|
-| `GET /api/v1/ready` | **traffic gate** | 200 only when every dependency is healthy, else 503 |
-| `GET /api/health/ready` | gate alias, same policy | same as above |
+| `GET /api/v1/ready` | **traffic gate** | 200 only when not draining and every dependency is healthy, else 503 (`draining` short-circuits with `Retry-After: 5`) |
+| `GET /api/health/ready` | gate alias, same policy | same as above (`status="not_ready"`, `reason="draining"`) |
+| `GET /api/v1/health` / `/api/health/live` | **liveness** | stays 200 even during draining so orchestrators do not SIGKILL in-flight requests |
 | `GET /api/health` | **diagnostic** | always 200; verdict is in the body (`ok`/`degraded`/`error`) |
 
 A Kubernetes `readinessProbe` must target `/api/v1/ready`. Pointing it at

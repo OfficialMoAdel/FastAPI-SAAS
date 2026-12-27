@@ -585,6 +585,27 @@ job_duration_ms > (job_duration_baseline_ms * 2)
 
 ---
 
+## 🛑 Graceful Shutdown & Connection Draining (Zero-Downtime Deploys)
+
+> Note: This checklist originally tracked Phase 2 resilience rollout; this section documents the production shutdown budgets required to prevent avoidable `502`s, truncated streams, and mid-job `SIGKILL`s.
+
+### Timing Budget Alignment
+
+| Deployment Tier | `preStop` | `SHUTDOWN_DRAIN_DELAY_SECONDS` | Server / Worker Wait | Lifespan Cap | Grace Budget |
+|---|---|---|---|---|---|
+| **Docker Compose / Nginx / ALB (`web` via `src.app.server`)** | None | `5.0` | `30s` (`--timeout-graceful-shutdown`) | `12s` | `stop_grace_period: 55s` |
+| **Kubernetes (`web` via `src.app.server` or Gunicorn)** | `sleep 5` | `0.0` (avoid double sleep) | `30s` | `12s` | `terminationGracePeriodSeconds: 60` |
+| **ARQ Workers (`worker` / `worker-low`)** | None | N/A | `ARQ_JOB_COMPLETION_WAIT` (`60s` default) | `10s` | `stop_grace_period: 80s` / K8s `85` |
+
+### Operator Checklist
+
+- [ ] **Readiness vs Liveness**: Point orchestrator `readinessProbe` at `GET /api/v1/ready` (returns `503` + `Retry-After: 5` immediately on drain with zero DB/Redis queries) and `livenessProbe` at `GET /api/v1/health` (stays `200` during drain).
+- [ ] **Kubernetes `preStop` & `terminationGracePeriodSeconds`**: Configure `preStop: ["sh", "-c", "sleep 5"]`, `SHUTDOWN_DRAIN_DELAY_SECONDS=0`, and `terminationGracePeriodSeconds: 60` for `web` pods.
+- [ ] **Gunicorn Caveat**: Multi-worker Gunicorn does **not** run `GracefulUvicornServer`, so `SHUTDOWN_DRAIN_DELAY_SECONDS` is inactive under Gunicorn (`mark_draining()` fires on ASGI lifespan shutdown). Always pair Gunicorn with Kubernetes `preStop` or external load-balancer deregistration plus `--graceful-timeout 30`.
+- [ ] **ARQ Worker Grace Invariant**: Keep `stop_grace_period >= ARQ_JOB_COMPLETION_WAIT + 20s` (Docker) and `terminationGracePeriodSeconds >= ARQ_JOB_COMPLETION_WAIT + 25s` (Kubernetes). If raising `ARQ_JOB_COMPLETION_WAIT` (e.g., to `300s`), raise the container grace period accordingly (`320s` / `325s`).
+
+---
+
 ## 📝 Sign-Off
 
 **Deployment Lead:** _____________________ Date: _____
