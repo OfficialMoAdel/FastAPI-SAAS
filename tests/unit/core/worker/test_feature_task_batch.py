@@ -76,6 +76,7 @@ def test_the_worker_registry_is_unchanged_in_size_and_names():
     names = sorted(getattr(f, "__name__", str(f)) for f in WorkerSettings.functions)
     assert names == sorted(
         [
+            "cleanup_expired_idempotency_keys_task",
             "cleanup_expired_tokens_task",
             "cleanup_leaked_webhook_lock",
             "cleanup_published_outbox_events_task",
@@ -89,7 +90,7 @@ def test_the_worker_registry_is_unchanged_in_size_and_names():
             "send_email_task",
         ]
     )
-    assert len(WorkerSettings.cron_jobs) == 6
+    assert len(WorkerSettings.cron_jobs) == 7
 
 
 def test_reset_is_blocked_in_production(monkeypatch):

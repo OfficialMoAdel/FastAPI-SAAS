@@ -42,6 +42,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODELS_DIR = REPO_ROOT / "src" / "app" / "modules"
+CORE_DIR = REPO_ROOT / "src" / "app" / "core"
 MIGRATIONS_DIR = REPO_ROOT / "src" / "migrations" / "versions"
 
 SKIP_DIRS = {"__pycache__"}
@@ -241,7 +242,10 @@ def same_definition(a: IndexDef, b: IndexDef) -> bool:
 
 def build_report(verbose: bool) -> Report:
     orm: dict[str, IndexDef] = {}
-    for models_py in sorted(MODELS_DIR.rglob("models.py")):
+    orm_sources = sorted(MODELS_DIR.rglob("models.py"))
+    if CORE_DIR.is_dir():
+        orm_sources.extend(sorted(CORE_DIR.rglob("*.py")))
+    for models_py in orm_sources:
         if SKIP_DIRS.intersection(models_py.parts):
             continue
         for idx in parse_orm_indexes(models_py):

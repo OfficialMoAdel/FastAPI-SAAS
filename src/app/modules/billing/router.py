@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.app.api.deps import RequestContextDep
+from src.app.api.deps import IdempotencyGuard, RequestContextDep, idempotent_guard
 from src.app.core.db.database import async_get_db
 from src.app.core.logger import get_logger
 from src.app.core.pagination import PaginationParams, build_paginated_response, get_pagination_params
@@ -166,11 +166,16 @@ async def update_stripe_settings(
 )
 async def create_subscription_plan(
     data: SubscriptionPlanCreate,
-    db: Annotated[AsyncSession, Depends(async_get_db)],
+    ctx: RequestContextDep,
+    idem: Annotated[IdempotencyGuard, Depends(idempotent_guard())],
 ) -> Any:
-    """Create a new subscription plan (admin only)."""
-    service = get_subscription_plan_service(db)
-    return await service.create_plan(data)
+    """Create a new subscription plan (admin only, idempotent when Idempotency-Key is sent)."""
+    service = get_subscription_plan_service(ctx.db)
+    return await idem.execute(
+        lambda: service.create_plan(data, commit=not idem.active),
+        status_code=status.HTTP_201_CREATED,
+        response_model=SubscriptionPlanRead,
+    )
 
 
 @router.get("/plans", response_model=SubscriptionPlanList)
@@ -246,11 +251,16 @@ async def delete_subscription_plan(
 )
 async def create_product(
     data: ProductCreate,
-    db: Annotated[AsyncSession, Depends(async_get_db)],
+    ctx: RequestContextDep,
+    idem: Annotated[IdempotencyGuard, Depends(idempotent_guard())],
 ) -> Any:
-    """Create a new product (admin only)."""
-    service = get_product_service(db)
-    return await service.create_product(data)
+    """Create a new product (admin only, idempotent when Idempotency-Key is sent)."""
+    service = get_product_service(ctx.db)
+    return await idem.execute(
+        lambda: service.create_product(data, commit=not idem.active),
+        status_code=status.HTTP_201_CREATED,
+        response_model=ProductRead,
+    )
 
 
 @router.get("/products", response_model=ProductList)
@@ -316,11 +326,16 @@ async def delete_product(
 async def add_product_pricing(
     product_id: int,
     data: PricingCreate,
-    db: Annotated[AsyncSession, Depends(async_get_db)],
+    ctx: RequestContextDep,
+    idem: Annotated[IdempotencyGuard, Depends(idempotent_guard())],
 ) -> Any:
-    """Add a pricing tier to a product (admin only)."""
-    service = get_product_service(db)
-    return await service.add_pricing(product_id, data)
+    """Add a pricing tier to a product (admin only, idempotent when Idempotency-Key is sent)."""
+    service = get_product_service(ctx.db)
+    return await idem.execute(
+        lambda: service.add_pricing(product_id, data, commit=not idem.active),
+        status_code=status.HTTP_201_CREATED,
+        response_model=PricingRead,
+    )
 
 
 # =============================================================================
@@ -427,10 +442,28 @@ async def cancel_subscription(
 async def create_checkout_session(
     data: CheckoutCreate,
     ctx: RequestContextDep,
-) -> CheckoutSession:
-    """Create a Stripe checkout session."""
+    idem: Annotated[
+        IdempotencyGuard,
+        Depends(idempotent_guard(exclude_body_fields=("idempotency_key",))),
+    ],
+) -> Any:
+    """Create a Stripe checkout session (supports Idempotency-Key header and legacy body field)."""
+    effective_key = idem.resolve_key(body_key=data.idempotency_key)
+    stripe_key = idem.derive_external_key(prefix="co", key=effective_key) if effective_key else None
+    effective_data = data.model_copy(update={"idempotency_key": stripe_key}) if stripe_key else data
+
     service = get_checkout_service(ctx.db)
-    return await service.create_session(user_id=ctx.user_id, user_email=ctx.user.email, data=data)
+    return await idem.execute(
+        lambda: service.create_session(
+            user_id=ctx.user_id,
+            user_email=ctx.user.email,
+            data=effective_data,
+        ),
+        status_code=status.HTTP_200_OK,
+        response_model=CheckoutSession,
+        override_key=effective_key,
+        allow_external_overflow_sentinel=True,
+    )
 
 
 class PortalSessionRequest(BaseModel):

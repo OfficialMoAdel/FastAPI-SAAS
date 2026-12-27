@@ -426,3 +426,22 @@ persistence grilling loop, 2026-09-22.)
   `FastAPI_saas-8p90`, tied to the dashboard project. Until it lands the
   markers are written and bounded but not read, so a human learns of an
   exhaustion from the error log, not from the key.
+
+- **HTTP Idempotency** — opt-in, PostgreSQL-backed `Idempotency-Key` replay
+  protection for high-value mutating `POST` endpoints (`billing/plans`,
+  `billing/products`, `billing/products/{product_id}/pricing`,
+  `billing/checkout`, and `webhooks`). Pure core (`IdempotencyKey` with
+  `FORCE RLS` across `07_observability.py` + `08_enable_rls_policies.py`, canonical request
+  hashing + actor-isolated external key derivation, and `IdempotencyStore`
+  acquire/complete/release/purge with fencing-token `lock_token` rollback
+  checks and Fernet encryption for secret-bearing responses) lives in
+  `src/app/core/idempotency/` with zero FastAPI imports (`H-5` / `P1-10`).
+  The FastAPI DI adapter (`idempotent_guard` / `IdempotencyGuard`) lives in
+  `src/app/api/deps/idempotency.py`, reuses `ctx.db` exclusively (`C-3`),
+  and performs zero DB queries during dependency resolution so `401`/`403`/
+  `422` rejections never touch `idempotency_keys`. Daily expired-row purge
+  runs via `cleanup_expired_idempotency_keys_task` (ARQ cron, `03:45`), and
+  GDPR Art. 17 erasure / tenant offboarding explicitly purge rows in
+  `src/app/modules/tenants/gdpr_service.py`.
+  Seam: `IdempotencyStore` in `src/app/core/idempotency/store.py` +
+  `idempotent_guard` in `src/app/api/deps/idempotency.py`.

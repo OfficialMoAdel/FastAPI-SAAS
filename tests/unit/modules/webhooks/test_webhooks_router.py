@@ -103,9 +103,17 @@ async def test_create_webhook_endpoint(mock_service_cls, mock_db, mock_tenant, m
     mock_service.create_endpoint = AsyncMock(return_value=mock_endpoint)
     mock_service_cls.return_value = mock_service
 
+    from fastapi import Response
+    from starlette.requests import Request
+
+    from src.app.api.deps import IdempotencyGuard
+
+    ctx = _make_ctx(mock_db, mock_tenant, mock_user)
+    dummy_req = Request({"type": "http", "method": "POST", "path": "/api/v1/webhooks", "headers": []})
+    idem = IdempotencyGuard(request=dummy_req, response=Response(), ctx=ctx, header_key=None)
     request = WebhookEndpointCreate(url="https://example.com/webhook", event_type="user.created")
     result = await create_webhook_endpoint(
-        request=request, ctx=_make_ctx(mock_db, mock_tenant, mock_user)
+        request=request, ctx=ctx, idem=idem
     )
 
     assert result.url == "https://example.com/webhook"

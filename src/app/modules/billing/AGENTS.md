@@ -50,6 +50,13 @@ async def webhook(request: Request):
 
 `ingest_webhook` verifies against the global platform secret first, then derives the tenant from the verified payload — never from a query param.
 
+## HTTP Idempotency-Key contract
+
+Opt-in `Idempotency-Key` replay protection (`src/app/api/deps/idempotency.py` + `src/app/core/idempotency/`) is wired on four mutating `POST` routes:
+
+- `POST /api/v1/billing/plans`, `POST /api/v1/billing/products`, and `POST /api/v1/billing/products/{product_id}/pricing` (Pattern A — atomic DB): `create_plan`, `create_product`, and `add_pricing` accept `commit: bool = True` and forward it directly to `FastCRUD.create(..., commit=commit, schema_to_select=...)` so the domain insert and `idempotency_keys` completion commit atomically in TX2. All three routes inject `RequestContextDep`.
+- `POST /api/v1/billing/checkout` (Pattern B — external Stripe, P1-14 compliant): accepts either the `Idempotency-Key` header or legacy `CheckoutCreate.idempotency_key` body field (`400` on mismatch; empty string `""` treated as omitted; `idempotency_key` excluded from canonical body hash), forwarding a deterministic tenant- and actor-isolated Stripe key `co_<sha256[:48]>`.
+
 ## Webhook idempotency contract
 
 `_try_acquire_event_lock` returns `(EventLockResult, lock_token)` — a three-valued result, each needing a different HTTP answer:

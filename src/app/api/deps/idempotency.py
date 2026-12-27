@@ -1,0 +1,332 @@
+"""FastAPI Depends() adapter for opt-in HTTP Idempotency-Key replay protection."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Annotated, Any
+
+from fastapi import Header, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import TypeAdapter
+from redis.exceptions import RedisError
+from sqlalchemy.exc import SQLAlchemyError
+
+from src.app.api.deps.request_context import RequestContextDep
+from src.app.core.config import settings
+from src.app.core.idempotency.hashing import (
+    canonical_request_hash,
+    derive_external_idempotency_key,
+    normalize_route_path,
+    validate_idempotency_key,
+)
+from src.app.core.idempotency.store import (
+    ClaimState,
+    IdempotencyScope,
+    IdempotencyStore,
+)
+from src.app.core.logger import get_logger
+from src.app.shared.exceptions import (
+    AppException,
+    IdempotencyConflictError,
+    IdempotencyKeyInvalidError,
+)
+
+logger = get_logger(__name__)
+
+_CLEANUP_TIMEOUT_SECONDS = 2.0
+_CLEANUP_ERRORS = (
+    SQLAlchemyError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    AppException,
+    asyncio.CancelledError,
+)
+_POST_COMMIT_ERRORS = (
+    RedisError,
+    SQLAlchemyError,
+    OSError,
+    TimeoutError,
+    RuntimeError,
+    ValueError,
+    LookupError,
+    TypeError,
+    AttributeError,
+    AppException,
+)
+
+
+class IdempotencyGuard:
+    """Request-scoped idempotency orchestrator reusing ``ctx.db`` exclusively."""
+
+    def __init__(
+        self,
+        *,
+        request: Request,
+        response: Response,
+        ctx: RequestContextDep,
+        header_key: str | None,
+        encrypt_response: bool = False,
+        ttl_seconds: int | None = None,
+        required: bool = False,
+        exclude_body_fields: Sequence[str] = (),
+    ) -> None:
+        self.request = request
+        self.response = response
+        self.ctx = ctx
+        self._header_key = header_key
+        self._encrypt_response = encrypt_response
+        self._ttl_seconds = ttl_seconds
+        self._required = required
+        self._exclude_body_fields = tuple(exclude_body_fields)
+        self._store = IdempotencyStore(ctx.db)
+
+    @property
+    def active(self) -> bool:
+        """True when idempotency is enabled and an Idempotency-Key header was supplied."""
+        return bool(settings.idempotency.IDEMPOTENCY_ENABLED and self._header_key is not None)
+
+    def resolve_key(self, *, body_key: str | None = None) -> str | None:
+        """Resolve header vs. legacy body key (e.g., ``POST /billing/checkout``).
+
+        Returns ``None`` immediately when ``IDEMPOTENCY_ENABLED=False`` so disabled
+        deployments perform zero validation and zero body mutation. Treats empty string
+        ``body_key=""`` as omitted for backward compatibility, validates any non-empty
+        key against the canonical regex, rejects header/body mismatch with ``400``, and
+        enforces active tenant context when a key is present.
+        """
+        if not settings.idempotency.IDEMPOTENCY_ENABLED:
+            return None
+
+        norm_body_key = None if body_key in (None, "") else body_key
+        validated_header = (
+            validate_idempotency_key(self._header_key) if self._header_key is not None else None
+        )
+        validated_body = (
+            validate_idempotency_key(norm_body_key) if norm_body_key is not None else None
+        )
+
+        if validated_header is not None and validated_body is not None and validated_header != validated_body:
+            raise IdempotencyKeyInvalidError(
+                "Idempotency-Key header conflicts with body idempotency_key."
+            )
+
+        effective = validated_header if validated_header is not None else validated_body
+        if effective is not None:
+            self.ctx.require_tenant()
+        return effective
+
+    def derive_external_key(self, *, prefix: str, key: str) -> str:
+        """Derive a deterministic, tenant- and actor-isolated external provider key."""
+        self.ctx.require_tenant()
+        return derive_external_idempotency_key(
+            prefix=prefix,
+            tenant_id=self.ctx.tenant_id,
+            user_id=self.ctx.user_id,
+            http_method=self.request.method,
+            route_path=self.request.url.path,
+            key=key,
+        )
+
+    async def _do_release_claim(self, *, record_id: Any, lock_token: str) -> None:
+        await self.ctx.db.rollback()
+        await self._store.release(record_id=record_id, lock_token=lock_token)
+        await self.ctx.db.commit()
+
+    async def _best_effort_cleanup(
+        self,
+        *,
+        record_id: Any,
+        lock_token: str,
+        scope: IdempotencyScope,
+    ) -> None:
+        try:
+            await asyncio.wait_for(
+                self._do_release_claim(record_id=record_id, lock_token=lock_token),
+                timeout=_CLEANUP_TIMEOUT_SECONDS,
+            )
+        except _CLEANUP_ERRORS as exc:
+            logger.warning(
+                "idempotency_release_cleanup_failed",
+                tenant_id=str(scope.tenant_id),
+                route_path=scope.route_path,
+                error_type=type(exc).__name__,
+            )
+
+    async def execute(
+        self,
+        action: Callable[[], Awaitable[Any]],
+        *,
+        status_code: int,
+        response_model: Any,
+        override_key: str | None = None,
+        on_committed: Callable[[], Awaitable[Any]] | None = None,
+        allow_external_overflow_sentinel: bool = False,
+    ) -> Any:
+        """Execute ``action`` under idempotency protection or replay a cached 2xx response."""
+        if not settings.idempotency.IDEMPOTENCY_ENABLED:
+            return await action()
+
+        raw_key = override_key if override_key is not None else self._header_key
+        if raw_key is None:
+            if self._required:
+                raise IdempotencyKeyInvalidError("Idempotency-Key header is required.")
+            return await action()
+
+        validated_key = validate_idempotency_key(raw_key)
+        self.ctx.require_tenant()
+
+        raw_body = await self.request.body()
+        request_hash = canonical_request_hash(
+            method=self.request.method,
+            path=self.request.url.path,
+            query_items=self.request.query_params.multi_items(),
+            body=raw_body,
+            exclude_body_fields=self._exclude_body_fields,
+        )
+        scope = IdempotencyScope(
+            tenant_id=self.ctx.tenant_id,
+            user_id=self.ctx.user_id,
+            http_method=self.request.method.strip().upper(),
+            route_path=normalize_route_path(self.request.url.path),
+            key=validated_key,
+        )
+        ttl = (
+            self._ttl_seconds
+            if self._ttl_seconds is not None
+            else (
+                settings.idempotency.IDEMPOTENCY_SECRET_TTL_SECONDS
+                if self._encrypt_response
+                else settings.idempotency.IDEMPOTENCY_DEFAULT_TTL_SECONDS
+            )
+        )
+
+        outcome = await self._store.acquire(
+            scope,
+            request_hash=request_hash,
+            ttl_seconds=ttl,
+            lock_timeout_seconds=settings.idempotency.IDEMPOTENCY_LOCK_TIMEOUT_SECONDS,
+        )
+        if outcome.state == ClaimState.REPLAY:
+            return JSONResponse(
+                content=outcome.response_body,
+                status_code=outcome.response_status if outcome.response_status is not None else status_code,
+                headers={
+                    "Idempotent-Replayed": "true",
+                    "Idempotency-Key": validated_key,
+                },
+            )
+
+        lock_token = outcome.lock_token or ""
+        settled = False
+        try:
+            result = await action()
+
+            if isinstance(result, Response) and not (200 <= result.status_code < 300):
+                settled = True
+                await self._best_effort_cleanup(
+                    record_id=outcome.record_id,
+                    lock_token=lock_token,
+                    scope=scope,
+                )
+                return result
+
+            adapter: TypeAdapter[Any] = TypeAdapter(response_model)
+            validated = adapter.validate_python(result, from_attributes=True)
+            serialized = adapter.dump_python(validated, mode="json", by_alias=True)
+
+            completed = await self._store.complete(
+                record_id=outcome.record_id,
+                lock_token=lock_token,
+                status_code=status_code,
+                body=serialized,
+                encrypt_response=self._encrypt_response,
+                commit=True,
+                allow_external_overflow_sentinel=allow_external_overflow_sentinel,
+            )
+            settled = True
+
+            if not completed:
+                if not allow_external_overflow_sentinel:
+                    logger.warning(
+                        "idempotency_lock_lost",
+                        tenant_id=str(scope.tenant_id),
+                        route_path=scope.route_path,
+                        status="in_progress",
+                    )
+                    raise IdempotencyConflictError(idempotency_key=validated_key, retry_after=2)
+
+                logger.warning(
+                    "idempotency_lock_lost_post_external",
+                    tenant_id=str(scope.tenant_id),
+                    route_path=scope.route_path,
+                    status="in_progress",
+                )
+                self.response.headers["Idempotency-Key"] = validated_key
+                return validated
+        finally:
+            if not settled:
+                await self._best_effort_cleanup(
+                    record_id=outcome.record_id,
+                    lock_token=lock_token,
+                    scope=scope,
+                )
+
+        if on_committed is not None:
+            try:
+                await on_committed()
+            except _POST_COMMIT_ERRORS as exc:
+                logger.warning(
+                    "idempotency_on_committed_failed",
+                    tenant_id=str(scope.tenant_id),
+                    route_path=scope.route_path,
+                    error_type=type(exc).__name__,
+                )
+
+        self.response.headers["Idempotency-Key"] = validated_key
+        return validated
+
+
+def idempotent_guard(
+    *,
+    encrypt_response: bool = False,
+    ttl_seconds: int | None = None,
+    required: bool = False,
+    exclude_body_fields: Sequence[str] = (),
+) -> Callable[..., IdempotencyGuard]:
+    """Build a FastAPI dependency yielding an :class:`IdempotencyGuard`.
+
+    Performs zero database queries during dependency resolution; acquisition runs inside
+    :meth:`IdempotencyGuard.execute` only after auth, tenant resolution, RBAC, and
+    Pydantic body validation succeed.
+    """
+
+    def _dependency(
+        request: Request,
+        response: Response,
+        ctx: RequestContextDep,
+        idempotency_key: Annotated[
+            str | None,
+            Header(
+                alias="Idempotency-Key",
+                description="Client-generated key identifying a single logical mutation intent.",
+            ),
+        ] = None,
+    ) -> IdempotencyGuard:
+        return IdempotencyGuard(
+            request=request,
+            response=response,
+            ctx=ctx,
+            header_key=idempotency_key,
+            encrypt_response=encrypt_response,
+            ttl_seconds=ttl_seconds,
+            required=required,
+            exclude_body_fields=exclude_body_fields,
+        )
+
+    return _dependency
+
+
+__all__ = ["IdempotencyGuard", "idempotent_guard"]

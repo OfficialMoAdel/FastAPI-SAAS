@@ -43,8 +43,9 @@ finally row level security enforcement. Revisions are descriptive layer names
   `rls_audit_log`, `notifications` (status check constraint on `pending` /
   `sent` / `failed`), `email_template_overrides`, `webhook_endpoints`
   (`secret` is `NOT NULL`; `endpoint_metadata` avoids the reserved `metadata`
-  attribute name), and `webhook_deliveries`.
-- `08_enable_rls_policies.py:TENANT_TABLES` — the 30 tenant-scoped tables that
+  attribute name), `webhook_deliveries`, `outbox_events`, and
+  `idempotency_keys`.
+- `08_enable_rls_policies.py:TENANT_TABLES` — the 34 tenant-scoped tables that
   receive RLS; `GLOBAL_TENANT_TABLES` is the frozenset
   `{"notifications", "ai_token_usage"}` of tables whose `tenant_id` is legally
   nullable. `08_enable_rls_policies.py:_tenant_read_predicate()` builds the

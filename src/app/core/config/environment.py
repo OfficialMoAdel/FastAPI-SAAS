@@ -46,4 +46,5 @@ class CORSSettings(BaseSettings):
         "X-Webhook-ID",
         "X-Webhook-Timestamp",
         "X-Tenant-ID",
+        "Idempotency-Key",
     ]

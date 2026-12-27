@@ -318,7 +318,7 @@ class ProductService(TenantScopedService):
         self.db = db
         self.tenant_id = tenant_id
 
-    async def create_product(self, data: ProductCreate) -> dict[str, Any]:
+    async def create_product(self, data: ProductCreate, *, commit: bool = True) -> dict[str, Any]:
         """Create a new product."""
         require_active_tenant()
         tid = self._resolve_tenant("Product", "create")
@@ -327,7 +327,13 @@ class ProductService(TenantScopedService):
         product_data["tenant_id"] = tid
         create_obj = ProductCreateInternal(**product_data)
         return cast(
-            dict[str, Any], await crud_products.create(db=self.db, object=create_obj, schema_to_select=ProductRead)
+            dict[str, Any],
+            await crud_products.create(
+                db=self.db,
+                object=create_obj,
+                commit=commit,
+                schema_to_select=ProductRead,
+            ),
         )
 
     async def get_product(self, product_id: int) -> dict[str, Any]:
@@ -411,6 +417,8 @@ class ProductService(TenantScopedService):
         self,
         product_id: int,
         data: PricingCreate,
+        *,
+        commit: bool = True,
     ) -> dict[str, Any]:
         """Add a pricing tier to a product."""
         tid = self._resolve_tenant("Product", product_id)
@@ -423,7 +431,13 @@ class ProductService(TenantScopedService):
         pricing_data["tenant_id"] = tid
         create_obj = PricingCreateInternal(**pricing_data)
         return cast(
-            dict[str, Any], await crud_pricing.create(db=self.db, object=create_obj, schema_to_select=PricingRead)
+            dict[str, Any],
+            await crud_pricing.create(
+                db=self.db,
+                object=create_obj,
+                commit=commit,
+                schema_to_select=PricingRead,
+            ),
         )
 
 

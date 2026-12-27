@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.app.core.db.rls import bypass_rls
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.events import EventPriority, enqueue_outbox_event
+from src.app.core.idempotency.models import IdempotencyKey
 from src.app.core.logger import get_logger
 from src.app.core.rbac.dependencies import invalidate_user_permissions_cache
 from src.app.core.tenancy.scope import ExplicitTenant
@@ -1069,6 +1070,7 @@ class GDPRService:
             ]
             await self.db.execute(delete(UserRole).where(UserRole.user_id == user_id))
             await self.db.execute(delete(TenantMembership).where(TenantMembership.user_id == user_id))
+            await self.db.execute(delete(IdempotencyKey).where(IdempotencyKey.user_id == user_id))
             api_key_res = await self.db.execute(delete(APIKey).where(APIKey.user_id == user_id))
 
         # P1 (R1-68): Explicitly delete AIChatMessage rows before AIChatSession
@@ -1507,6 +1509,7 @@ class GDPRService:
             await self.db.execute(delete(UserRole).where(UserRole.tenant_id == tenant_id))
             await self.db.execute(delete(TenantMembership).where(TenantMembership.tenant_id == tenant_id))
             await self.db.execute(delete(APIKey).where(APIKey.tenant_id == tenant_id))
+            await self.db.execute(delete(IdempotencyKey).where(IdempotencyKey.tenant_id == tenant_id))
             await self.db.execute(
                 update(WebhookEndpoint)
                 .where(WebhookEndpoint.tenant_id == tenant_id)

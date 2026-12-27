@@ -103,6 +103,7 @@ def _cors_kwargs(settings: Any) -> dict[str, Any] | None:
         "allow_credentials": "*" not in origins,
         "allow_methods": settings.cors.CORS_METHODS,
         "allow_headers": settings.cors.CORS_HEADERS,
+        "expose_headers": ["X-Request-ID", "Idempotency-Key", "Idempotent-Replayed"],
     }
 
 

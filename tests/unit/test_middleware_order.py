@@ -131,6 +131,25 @@ class TestMiddlewareOrder:
         assert response.status_code == 429
         assert response.headers["access-control-allow-origin"] == "https://app.example.com"
 
+    def test_cors_allows_and_exposes_idempotency_headers(self, monkeypatch: pytest.MonkeyPatch):
+        """CORSSettings default allows Idempotency-Key and _cors_kwargs exposes idempotency response headers."""
+        from types import SimpleNamespace
+
+        from src.app.core.config.environment import CORSSettings
+        from src.app.core.guard.ordering import _cors_kwargs
+
+        monkeypatch.delenv("CORS_HEADERS", raising=False)
+        default_cors = CORSSettings(_env_file=None)
+        assert "Idempotency-Key" in default_cors.CORS_HEADERS
+        cors_kwargs = _cors_kwargs(SimpleNamespace(cors=default_cors))
+        assert cors_kwargs is not None
+        assert "Idempotency-Key" in cors_kwargs["allow_headers"]
+        assert cors_kwargs["expose_headers"] == [
+            "X-Request-ID",
+            "Idempotency-Key",
+            "Idempotent-Replayed",
+        ]
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

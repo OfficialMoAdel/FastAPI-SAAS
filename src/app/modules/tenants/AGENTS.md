@@ -86,6 +86,7 @@ src/app/modules/tenants/
 ## Touch Points
 
 - **Tenant service**: `modules/tenants/service.py::TenantService`
+- **GDPR erasure & offboarding**: `src/app/modules/tenants/gdpr_service.py::GDPRService` — `anonymize_user()` (cross-tenant `bypass_rls` block) and `offboard_tenant()` explicitly delete `IdempotencyKey` rows (`src/app/core/idempotency/models.py`) because both tombstone rather than hard-delete `users`/`tenants` (so `ON DELETE CASCADE` never fires).
 - **Activate/deactivate**: `modules/tenants/service.py::TenantService._set_active_state` — the ONE implementation behind `deactivate_tenant` and `reactivate_tenant`; both public methods delegate to it with the flag and the log event as the only difference.
 - **Models**: `modules/tenants/models.py::Tenant`
 - **Middleware**: `src/app/middleware/tenant.py`

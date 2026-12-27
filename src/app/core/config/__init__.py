@@ -70,6 +70,7 @@ from src.app.core.config.services import (
     CRUDAdminSettings,
     DefaultRateLimitSettings,
     EmailSettings,
+    IdempotencySettings,
     RedisQueueSettings,
     WebhookSettings,
 )
@@ -92,6 +93,7 @@ __all__ = [
     "DefaultRateLimitSettings",
     "CRUDAdminSettings",
     "EmailSettings",
+    "IdempotencySettings",
     "WebhookSettings",
     "EnvironmentOption",
     "EnvironmentSettings",
@@ -164,6 +166,7 @@ class Settings(BaseSettings):
     rate_limit: DefaultRateLimitSettings = Field(default_factory=DefaultRateLimitSettings)
     admin: CRUDAdminSettings = Field(default_factory=CRUDAdminSettings)
     email: EmailSettings = Field(default_factory=EmailSettings)
+    idempotency: IdempotencySettings = Field(default_factory=IdempotencySettings)
     webhooks: WebhookSettings = Field(default_factory=WebhookSettings)
     env: EnvironmentSettings = Field(default_factory=EnvironmentSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)

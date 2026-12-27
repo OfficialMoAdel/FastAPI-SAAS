@@ -157,6 +157,22 @@ async def cleanup_published_outbox_events_task(ctx: dict) -> str:
     return f"Purged {removed} published outbox events."
 
 
+@monitor_job("cleanup_expired_idempotency_keys_task")
+async def cleanup_expired_idempotency_keys_task(ctx: dict[str, Any]) -> str:
+    """Periodic ARQ task purging expired idempotency_keys rows."""
+    from src.app.core.config import settings
+    from src.app.core.idempotency.store import IdempotencyStore
+
+    async with job_bypass_context("Daily cleanup of expired idempotency_keys rows") as db:
+        removed = await IdempotencyStore.purge_expired(
+            db,
+            batch_size=settings.idempotency.IDEMPOTENCY_CLEANUP_BATCH_SIZE,
+        )
+    if removed > 0:
+        logger.info("idempotency_cleanup_purged", removed=removed)
+    return f"Purged {removed} expired idempotency keys."
+
+
 @monitor_job("cleanup_expired_tokens_task")
 async def cleanup_expired_tokens_task(ctx: dict) -> str:
     """Periodic task to remove expired tokens from Redis blacklist ZSET.

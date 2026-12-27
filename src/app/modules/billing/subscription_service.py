@@ -80,7 +80,7 @@ class SubscriptionPlanService(BaseService[SubscriptionPlan], TenantScopedService
         super().__init__(SubscriptionPlan, db, select_schema=SubscriptionPlanRead)
         self.tenant_id = tenant_id
 
-    async def create_plan(self, data: SubscriptionPlanCreate) -> dict[str, Any]:
+    async def create_plan(self, data: SubscriptionPlanCreate, *, commit: bool = True) -> dict[str, Any]:
         """Create a new subscription plan."""
         require_active_tenant()
         tid = self._resolve_tenant("SubscriptionPlan", "create")
@@ -93,6 +93,7 @@ class SubscriptionPlanService(BaseService[SubscriptionPlan], TenantScopedService
             await crud_subscription_plans.create(
                 db=self.db,
                 object=create_obj,
+                commit=commit,
                 schema_to_select=SubscriptionPlanRead,
             ),
         )

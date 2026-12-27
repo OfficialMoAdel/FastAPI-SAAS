@@ -14,6 +14,7 @@ from src.app.api.deps.auth import (
     get_user_by_api_key,
     resolve_principal,
 )
+from src.app.api.deps.idempotency import IdempotencyGuard, idempotent_guard
 from src.app.api.deps.request_context import (
     RequestContext,
     RequestContextDep,
@@ -34,6 +35,8 @@ __all__ = [
     "resolve_principal",
     "get_current_superuser",
     "tenant_dependency",
+    "IdempotencyGuard",
+    "idempotent_guard",
     "RequestContext",
     "RequestContextDep",
     "get_request_context",

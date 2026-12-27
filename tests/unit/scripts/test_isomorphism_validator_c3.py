@@ -175,7 +175,7 @@ class TestTheTwoClosedWorldsArePinned:
         session, and a new holder fails the enumeration gate until it is
         classified. It never moves up without a new classification.
         """
-        assert len(validator.C3_DB_CALLERS) == 55
+        assert len(validator.C3_DB_CALLERS) == 52
 
     def test_the_opener_set_is_a_frozenset_of_eight(self, validator: Any) -> None:
         assert isinstance(validator.C3_SESSION_OPENERS, frozenset)

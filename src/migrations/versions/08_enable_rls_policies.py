@@ -42,6 +42,7 @@ TENANT_TABLES = [
     "notifications",
     "email_template_overrides",
     "outbox_events",
+    "idempotency_keys",
     "ai_chat_sessions",
     "ai_chat_messages",
     "ai_settings",

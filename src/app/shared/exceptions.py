@@ -420,10 +420,82 @@ class StripeError(AppException):
         return ErrorCode.SERVICE_UNAVAILABLE if self.status_code >= 500 else ErrorCode.INVALID_INPUT
 
 
+class IdempotencyKeyInvalidError(AppException):
+    """Raised when an Idempotency-Key header/body is malformed or conflicting."""
+
+    http_status = 400
+    response_code = ErrorCode.INVALID_INPUT
+    log_message = "Invalid Idempotency-Key"
+    log_error = False
+
+    def __init__(self, message: str = "Invalid Idempotency-Key header format."):
+        self.message = message
+        self.detail = message
+        super().__init__(self.message)
+
+
+class IdempotencyConflictError(AppException):
+    """Raised when a concurrent request with the same Idempotency-Key is in progress."""
+
+    http_status = 409
+    response_code = ErrorCode.IDEMPOTENCY_CONFLICT
+    log_message = "Idempotency conflict"
+    log_error = False
+
+    def __init__(
+        self,
+        message: str = "A request with this Idempotency-Key is currently in progress. Please retry shortly.",
+        *,
+        idempotency_key: str | None = None,
+        retry_after: int = 2,
+    ):
+        self.message = message
+        self.detail = message
+        self.idempotency_key = idempotency_key
+        self.retry_after = retry_after
+        super().__init__(self.message)
+
+    def http_headers(self) -> dict[str, str]:
+        return {"Retry-After": str(getattr(self, "retry_after", 2))}
+
+    def http_details(self) -> dict[str, Any] | None:
+        if self.idempotency_key is None:
+            return None
+        return {"idempotency_key": self.idempotency_key}
+
+
+class IdempotencyPayloadMismatchError(AppException):
+    """Raised when an Idempotency-Key is reused with a different request payload."""
+
+    http_status = 422
+    response_code = ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH
+    log_message = "Idempotency payload mismatch"
+    log_error = False
+
+    def __init__(
+        self,
+        message: str = "Idempotency-Key was already used with a different request payload.",
+        *,
+        idempotency_key: str | None = None,
+    ):
+        self.message = message
+        self.detail = message
+        self.idempotency_key = idempotency_key
+        super().__init__(self.message)
+
+    def http_details(self) -> dict[str, Any] | None:
+        if self.idempotency_key is None:
+            return None
+        return {"idempotency_key": self.idempotency_key}
+
+
 __all__ = [
     "AppException",
     "DuplicateError",
     "ForbiddenError",
+    "IdempotencyConflictError",
+    "IdempotencyKeyInvalidError",
+    "IdempotencyPayloadMismatchError",
     "ModelNotFoundError",
     "RateLimitExceededError",
     "ServiceUnavailableError",

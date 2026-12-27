@@ -215,3 +215,14 @@ class WebhookSettings(BaseSettings):
     WEBHOOK_SIGNATURE_ALGORITHM: str = "sha256"
     WEBHOOK_RECOVERY_BATCH_SIZE: int = 100
     WEBHOOK_RECOVERY_BUFFER_MINUTES: int = 5
+
+
+class IdempotencySettings(BaseSettings):
+    """HTTP Idempotency-Key replay protection configuration."""
+
+    IDEMPOTENCY_ENABLED: bool = True
+    IDEMPOTENCY_DEFAULT_TTL_SECONDS: int = Field(default=86400, ge=60, le=604800)
+    IDEMPOTENCY_SECRET_TTL_SECONDS: int = Field(default=900, ge=60, le=3600)
+    IDEMPOTENCY_LOCK_TIMEOUT_SECONDS: int = Field(default=60, ge=5, le=600)
+    IDEMPOTENCY_MAX_RESPONSE_BYTES: int = Field(default=262144, ge=4096, le=1048576)
+    IDEMPOTENCY_CLEANUP_BATCH_SIZE: int = Field(default=1000, ge=100, le=10000)

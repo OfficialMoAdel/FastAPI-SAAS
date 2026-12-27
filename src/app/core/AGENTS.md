@@ -19,6 +19,7 @@ src/app/core/
 ├── cache/              # Redis cache client, deps, invalidation channel, warmer
 ├── events/             # Internal event bus, public registration seam, DLQ
 ├── exceptions/         # cache_exceptions.py (CacheException tree, still live)
+├── idempotency/        # HTTP Idempotency-Key ORM model, canonical hashing, atomic store
 ├── monitoring/         # Metrics collection
 ├── observability/      # structlog config, log sanitizer
 ├── rbac/               # Permission checking (requires_permission)
@@ -141,7 +142,8 @@ Model columns: there is no tenant mixin — a declarative mixin cannot add a col
 - Logger: `core/logger.py::get_logger` + `core/observability/log_sanitizer.py`
 - Exempt paths: `core/middleware_exempt.py::is_path_exempt`
 - Pagination: `core/pagination.py` (keyset pagination is the default for list endpoints)
-- Worker: `core/worker/main.py` + `functions.py`
+- HTTP idempotency: `core/idempotency/` (`models.py`, `hashing.py`, `store.py`) + `settings.idempotency` (`core/config/services.py::IdempotencySettings`)
+- Worker: `core/worker/main.py` + `functions.py` (includes `cleanup_expired_idempotency_keys_task` daily cron)
 
 ## Common gotchas
 

@@ -34,6 +34,7 @@ from src.app.core.config import settings
 from src.app.core.events import process_event_handler
 from src.app.core.events.arq_adapter import deserialize_job, serialize_job
 from src.app.core.worker.functions import (
+    cleanup_expired_idempotency_keys_task,
     cleanup_expired_tokens_task,
     cleanup_leaked_webhook_lock,
     cleanup_published_outbox_events_task,
@@ -65,6 +66,7 @@ CORE_TASKS: tuple[Any, ...] = (
     cleanup_leaked_webhook_lock,  # B8: was enqueued but never defined/registered
     cleanup_expired_tokens_task,
     cleanup_published_outbox_events_task,
+    cleanup_expired_idempotency_keys_task,
 )
 
 REDIS_QUEUE_HOST = settings.redis_queue.REDIS_QUEUE_HOST
@@ -142,6 +144,8 @@ class WorkerSettings:
         cron(cleanup_expired_tokens_task, minute=0, timeout=30),
         # P0-7: Purge published transactional outbox rows older than retention window daily
         cron(cleanup_published_outbox_events_task, hour=3, minute=30, timeout=60),
+        # Purge expired HTTP idempotency_keys rows daily in bounded batches
+        cron(cleanup_expired_idempotency_keys_task, hour=3, minute=45, timeout=60),
         # The feature batch carries its own schedules, so no feature task is
         # named here a second time.
         *(cron(task.fn, **task.schedule) for task in _feature if task.schedule),

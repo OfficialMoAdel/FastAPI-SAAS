@@ -1,12 +1,12 @@
 """Webhooks API Router."""
 
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
 
-from src.app.api.deps import RequestContextDep
+from src.app.api.deps import IdempotencyGuard, RequestContextDep, idempotent_guard
 from src.app.core.pagination import MAX_PER_PAGE, build_paginated_response
 from src.app.core.rbac import Permission, requires_permission
 from src.app.modules.webhooks.models import WebhookDeliveryStatus
@@ -60,24 +60,14 @@ async def list_webhook_endpoints(
     return build_paginated_response(items=endpoints, total=total, page=page, per_page=per_page)
 
 
-@router.post(
-    "",
-    response_model=WebhookEndpointCreateResponse,
-    status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(requires_permission(Permission.WEBHOOKS_CREATE))],
-)
-async def create_webhook_endpoint(
+async def _create_webhook_response(
+    service: WebhookService,
     ctx: RequestContextDep,
     request: WebhookEndpointCreate,
-) -> Any:
-    """
-    Create a new webhook endpoint.
-
-    The secret will be generated automatically if not provided.
-    Use this secret to verify webhook signatures on your endpoint.
-    """
-    service = WebhookService(ctx.db)
-
+    *,
+    commit: bool,
+    invalidate_cache: bool,
+) -> WebhookEndpointCreateResponse:
     endpoint = await service.create_endpoint(
         tenant_id=ctx.tenant_id,
         url=str(request.url),
@@ -86,6 +76,8 @@ async def create_webhook_endpoint(
         # W7 FIX: the router previously mapped request.secret onto this
         # parameter, silently ignoring the dedicated signing_secret field.
         signing_secret=request.signing_secret,
+        commit=commit,
+        invalidate_cache=invalidate_cache,
     )
 
     # Map the transient plaintext secrets onto the specific creation response model
@@ -99,6 +91,43 @@ async def create_webhook_endpoint(
         updated_at=endpoint.updated_at,
         secret=getattr(endpoint, "_plaintext_secret", ""),
         signing_secret=getattr(endpoint, "_plaintext_signing_secret", None),
+    )
+
+
+@router.post(
+    "",
+    response_model=WebhookEndpointCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(requires_permission(Permission.WEBHOOKS_CREATE))],
+)
+async def create_webhook_endpoint(
+    ctx: RequestContextDep,
+    request: WebhookEndpointCreate,
+    idem: Annotated[
+        IdempotencyGuard,
+        Depends(idempotent_guard(encrypt_response=True, ttl_seconds=900)),
+    ],
+) -> Any:
+    """
+    Create a new webhook endpoint.
+
+    The secret will be generated automatically if not provided.
+    Use this secret to verify webhook signatures on your endpoint.
+    """
+    service = WebhookService(ctx.db)
+    return await idem.execute(
+        lambda: _create_webhook_response(
+            service,
+            ctx,
+            request,
+            commit=not idem.active,
+            invalidate_cache=not idem.active,
+        ),
+        status_code=status.HTTP_201_CREATED,
+        response_model=WebhookEndpointCreateResponse,
+        on_committed=(
+            (lambda: service.invalidate_endpoints_cache(ctx.tenant_id)) if idem.active else None
+        ),
     )
 
 

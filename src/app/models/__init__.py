@@ -12,6 +12,7 @@ modules stay free of circular force-imports (see tenants/models.py).
 # Auth & Security models
 from src.app.core.db.token_blacklist import TokenBlacklist  # noqa: F401
 from src.app.core.events.outbox import OutboxEvent  # noqa: F401
+from src.app.core.idempotency.models import IdempotencyKey
 from src.app.modules.ai.models import AIChatMessage, AIChatSession, AISettings, AITokenUsage  # noqa: F401
 from src.app.modules.api_keys.models import APIKey  # noqa: F401
 from src.app.modules.audit_logs.models import AuditLog  # noqa: F401
@@ -58,6 +59,7 @@ __all__ = [
     "FeatureFlag",
     "FeatureFlagOverride",
     "File",
+    "IdempotencyKey",
     "MagicLink",
     "MFAMethod",
     "Notification",

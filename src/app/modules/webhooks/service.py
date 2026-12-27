@@ -193,6 +193,9 @@ class WebhookService:
         secret: str | None = None,
         signing_secret: str | None = None,
         is_active: bool = True,
+        *,
+        commit: bool = True,
+        invalidate_cache: bool = True,
     ) -> WebhookEndpoint:
         """Create a new webhook endpoint."""
         from src.app.modules.webhooks.utils import validate_url_ssrf
@@ -222,8 +225,12 @@ class WebhookService:
         )
 
         self.db.add(endpoint)
-        await self.db.commit()
-        await self._invalidate_endpoints_cache(tenant_id)
+        if commit:
+            await self.db.commit()
+        else:
+            await self.db.flush()
+        if invalidate_cache:
+            await self._invalidate_endpoints_cache(tenant_id)
         setattr(endpoint, "_plaintext_secret", actual_secret)
         setattr(endpoint, "_plaintext_signing_secret", actual_signing_secret)
 
@@ -435,6 +442,10 @@ class WebhookService:
             ),
         )
         return [], total_result.scalar_one()
+
+    async def invalidate_endpoints_cache(self, tenant_id: UUID | str) -> None:
+        """Public post-commit hook to invalidate active endpoints Redis cache for a tenant."""
+        await self._invalidate_endpoints_cache(tenant_id)
 
     async def _invalidate_endpoints_cache(self, tenant_id: UUID | str) -> None:
         """Invalidate active endpoints Redis cache for a tenant (P2-4)."""

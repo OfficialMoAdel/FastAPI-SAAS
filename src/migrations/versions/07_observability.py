@@ -4,7 +4,7 @@ Revision ID: 07_observability
 Revises: 06_ai_features
 Create Date: 2026-01-30
 
-Tables: audit_logs, rls_audit_log, notifications, email_template_overrides, webhook_endpoints, webhook_deliveries
+Tables: audit_logs, rls_audit_log, notifications, email_template_overrides, webhook_endpoints, webhook_deliveries, outbox_events, idempotency_keys
 """
 
 from collections.abc import Sequence
@@ -334,8 +334,84 @@ def upgrade() -> None:
     )
     op.create_index("idx_outbox_events_tenant_created", "outbox_events", ["tenant_id", "created_at"])
 
+    # ===== IDEMPOTENCY_KEYS (HTTP Idempotency-Key Replay Protection) =====
+    op.create_table(
+        "idempotency_keys",
+        sa.Column(
+            "id",
+            postgresql.UUID(as_uuid=True),
+            nullable=False,
+            server_default=sa.text("gen_random_uuid()"),
+        ),
+        sa.Column("tenant_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column("user_id", sa.Integer(), nullable=False),
+        sa.Column("http_method", sa.String(length=10), nullable=False),
+        sa.Column("route_path", sa.String(length=255), nullable=False),
+        sa.Column("idempotency_key", sa.String(length=255), nullable=False),
+        sa.Column("request_hash", sa.String(length=64), nullable=False),
+        sa.Column(
+            "status",
+            sa.String(length=20),
+            nullable=False,
+            server_default=sa.text("'in_progress'"),
+        ),
+        sa.Column("lock_token", sa.String(length=64), nullable=False),
+        sa.Column(
+            "locked_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.text("current_timestamp(0)"),
+        ),
+        sa.Column("response_status", sa.Integer(), nullable=True),
+        sa.Column("response_body", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column("is_encrypted", sa.Boolean(), nullable=False, server_default=sa.false()),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.text("current_timestamp(0)"),
+        ),
+        sa.Column(
+            "updated_at",
+            sa.DateTime(timezone=True),
+            nullable=True,
+            server_default=sa.text("current_timestamp(0)"),
+        ),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_idempotency_keys")),
+        sa.ForeignKeyConstraint(
+            ["tenant_id"],
+            ["tenants.id"],
+            name=op.f("fk_idempotency_keys_tenant_id"),
+            ondelete="CASCADE",
+        ),
+        sa.ForeignKeyConstraint(
+            ["user_id"],
+            ["users.id"],
+            name=op.f("fk_idempotency_keys_user_id"),
+            ondelete="CASCADE",
+        ),
+        sa.UniqueConstraint(
+            "tenant_id",
+            "user_id",
+            "http_method",
+            "route_path",
+            "idempotency_key",
+            name="uq_idempotency_scope_key",
+        ),
+        sa.CheckConstraint(
+            "status IN ('in_progress', 'completed')",
+            name="ck_idempotency_status",
+        ),
+    )
+    op.create_index("ix_idempotency_keys_expires_at", "idempotency_keys", ["expires_at"])
+    op.create_index("ix_idempotency_keys_tenant_created", "idempotency_keys", ["tenant_id", "created_at"])
+
 
 def downgrade() -> None:
+    op.drop_index("ix_idempotency_keys_tenant_created", table_name="idempotency_keys")
+    op.drop_index("ix_idempotency_keys_expires_at", table_name="idempotency_keys")
+    op.drop_table("idempotency_keys")
     op.drop_table("outbox_events")
     op.drop_table("webhook_deliveries")
     op.drop_table("webhook_endpoints")
