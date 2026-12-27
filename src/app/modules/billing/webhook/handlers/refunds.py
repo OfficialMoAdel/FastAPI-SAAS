@@ -256,19 +256,25 @@ async def handle_charge_refunded(event: StripeEvent) -> None:
 
 
 _REFUND_OWNER_RETRY_MAX_AGE_SECONDS = 1800
-_DELTA_RESIDUAL_MARKER = " [partial-delta-residual]"
+_LEGACY_DELTA_RESIDUAL_MARKER = " [partial-delta-residual]"
 
 
 def _is_residual_delta_row(row: BillingRecord) -> bool:
-    """Return True if an unattributed delta row was partially consumed by an earlier refund."""
-    return isinstance(row.description, str) and _DELTA_RESIDUAL_MARKER in row.description
+    """Return True if an unattributed delta row was partially consumed by an earlier refund.
+
+    Checks the dedicated ``is_partial_delta`` column first, falling back to the legacy
+    description suffix only to preserve reconciliation for pre-existing rows.
+    """
+    return bool(getattr(row, "is_partial_delta", False)) or (
+        isinstance(row.description, str) and _LEGACY_DELTA_RESIDUAL_MARKER in row.description
+    )
 
 
 def _mark_residual_delta_row(row: BillingRecord) -> None:
     """Mark an unattributed delta row as a partially consumed residual fragment."""
-    base = row.description or "Refund delta"
-    if _DELTA_RESIDUAL_MARKER not in base:
-        row.description = f"{base}{_DELTA_RESIDUAL_MARKER}"
+    row.is_partial_delta = True
+    if isinstance(row.description, str) and _LEGACY_DELTA_RESIDUAL_MARKER in row.description:
+        row.description = row.description.replace(_LEGACY_DELTA_RESIDUAL_MARKER, "")
 
 
 def _get_event_created(event: StripeEvent) -> float | None:
@@ -424,6 +430,7 @@ async def handle_refund_updated(event: StripeEvent) -> None:
             primary_row.amount_cents = -amount
             primary_row.currency = currency
             primary_row.description = refund_description
+            primary_row.is_partial_delta = False
             for extra_row in delta_rows[1:]:
                 await db.delete(extra_row)
             try:
@@ -468,8 +475,18 @@ async def handle_refund_updated(event: StripeEvent) -> None:
             # delta — consume them here so the ledger converges to the exact refund total.
             residual_rows = [row for row in delta_rows if _is_residual_delta_row(row)]
             if residual_rows:
+                deleted_residual_ids = [row.id for row in residual_rows]
+                deleted_residual_cents = sum(-row.amount_cents for row in residual_rows)
                 for row in residual_rows:
                     await db.delete(row)
+                _pkg.logger.warning(
+                    "Consumed residual refund delta row(s) during refund.updated reconciliation",
+                    val=refund_id,
+                    payment_intent=stripe_payment_intent_id,
+                    refund_amount_cents=amount,
+                    deleted_residual_ids=deleted_residual_ids,
+                    deleted_residual_cents=deleted_residual_cents,
+                )
 
         billing_record = BillingRecordCreateInternal(
             tenant_id=tenant_id,

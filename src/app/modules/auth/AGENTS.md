@@ -144,6 +144,7 @@ Logout resolves the session id from the access token (`sid` claim → `jti` fall
 - Core service: `service.py::AuthService` (login, refresh, logout; + `get_auth_service` factory)
 - Session seam: `services/tokens.py::TokenIssuer.issue_session` (claims, token pair, refresh cookie, session registration, login audit); JWT machinery: `core/security/jwt_service.py`
 - Errors: `errors.py` (`AuthError`, magic-link tree)
+- SSO origin guard: `services/sso.py::SSOService._configured_public_origin` rejects backslashes, all C0/C1 control characters, and any whitespace in `FRONTEND_URL` before constructing IdP `redirect_uri` values
 - OAuth providers: `providers/base.py` + google/github/microsoft/apple (use `http_client.py`)
 - Auth deps (JWT verification): `src/app/api/deps/auth.py`
 - Models registered for Alembic via `src/app/models/__init__.py`

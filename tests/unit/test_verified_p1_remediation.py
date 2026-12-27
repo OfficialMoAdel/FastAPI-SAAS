@@ -352,13 +352,14 @@ async def test_p1_6_rbac_batch_fallback_deletes_and_repairs_wrongtype_gen_key() 
     gen_key = rbac_deps._get_bitmask_gen_key(7, tid)
     mask_key = rbac_deps._get_bitmask_cache_key(7, tid)
     assert ("del", mask_key) in ops
-    assert ("del", gen_key) in ops
+    # Atomic SET overwrites WRONGTYPE keys without a DEL gap (no absent-key TOCTOU).
+    assert ("del", gen_key) not in ops
     set_ops = [op for op in ops if op[0] == "set" and op[1] == gen_key]
     assert len(set_ops) == 1
     assert int(set_ops[0][2]) > 1  # monotonic int64 token, never resets to "1"
     assert set_ops[0][3] == rbac_deps.PERMISSIONS_CACHE_TTL * 2
-    # DEL must precede SET on gen_key so WRONGTYPE is cleared before recreation
-    assert ops.index(("del", gen_key)) < ops.index(set_ops[0])
+    # SET gen_key must precede DEL mask_key to mirror the happy-path invalidation order.
+    assert ops.index(set_ops[0]) < ops.index(("del", mask_key))
 
 
 # ---------------------------------------------------------------------------

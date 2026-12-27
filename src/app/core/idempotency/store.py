@@ -294,7 +294,8 @@ class IdempotencyStore:
             for _attempt in range(2):
                 current_time = _ensure_utc(now) if now is not None else datetime.now(UTC)
                 new_token = secrets.token_hex(32)
-                new_expires_at = current_time + timedelta(seconds=ttl_seconds)
+                # Never let an in-progress claim expire before its lock timeout window.
+                new_expires_at = current_time + timedelta(seconds=max(ttl_seconds, lock_timeout_seconds))
 
                 inserted_id = await self._try_insert_in_progress(
                     scope=scope,
@@ -530,8 +531,12 @@ class IdempotencyStore:
                 await self.db.commit()
             return True
 
-    async def release(self, *, record_id: UUID, lock_token: str) -> None:
-        """Conditionally delete an uncompleted IN_PROGRESS claim on handler error/cancellation."""
+    async def release(self, *, record_id: UUID, lock_token: str, commit: bool = True) -> None:
+        """Conditionally delete an uncompleted IN_PROGRESS claim on handler error/cancellation.
+
+        Commits by default (mirroring :meth:`complete`); pass ``commit=False`` when the
+        caller manages the enclosing transaction.
+        """
         async with db_circuit_guard():
             stmt = (
                 delete(IdempotencyKey)
@@ -543,27 +548,35 @@ class IdempotencyStore:
                 .execution_options(synchronize_session=False)
             )
             await self.db.execute(stmt)
+            if commit:
+                await self.db.commit()
 
     @staticmethod
     async def purge_expired(
         db: AsyncSession,
         *,
         batch_size: int = 1000,
-        max_batches: int = 50,
+        max_batches: int | None = None,
         max_duration_seconds: float = 40.0,
         now: datetime | None = None,
     ) -> int:
-        """Delete expired rows (both completed and abandoned in_progress) in bounded chunks."""
+        """Delete expired rows (both completed and abandoned in_progress) in bounded chunks.
+
+        Bounded by ``max_duration_seconds`` (default 40s for the 60s ARQ cron timeout) and
+        an optional ``max_batches`` cap. Emits structured warnings when either budget is
+        exhausted while expired rows still remain.
+        """
         effective_batch = max(1, int(batch_size))
-        effective_max_batches = max(1, int(max_batches))
+        effective_max_batches = max(1, int(max_batches)) if max_batches is not None else None
         current_time = _ensure_utc(now) if now is not None else datetime.now(UTC)
         deadline = time.monotonic() + max_duration_seconds if max_duration_seconds > 0 else None
 
         total_removed = 0
         batches_run = 0
+        last_batch_full = False
 
         async with db_circuit_guard():
-            while batches_run < effective_max_batches:
+            while effective_max_batches is None or batches_run < effective_max_batches:
                 if batches_run > 0 and deadline is not None and time.monotonic() >= deadline:
                     logger.warning(
                         "idempotency_purge_time_budget_reached",
@@ -579,6 +592,7 @@ class IdempotencyStore:
                 )
                 batch_ids = list((await db.execute(id_stmt)).scalars().all())
                 if not batch_ids:
+                    last_batch_full = False
                     break
 
                 del_stmt = (
@@ -593,8 +607,26 @@ class IdempotencyStore:
                 rowcount = result.rowcount
                 removed = int(rowcount) if isinstance(rowcount, int) and rowcount >= 0 else len(batch_ids)
                 total_removed += removed
-                if removed == 0 or len(batch_ids) < effective_batch:
+                last_batch_full = len(batch_ids) == effective_batch and removed > 0
+                if not last_batch_full:
                     break
+
+            if (
+                effective_max_batches is not None
+                and batches_run >= effective_max_batches
+                and last_batch_full
+            ):
+                remaining_stmt = (
+                    select(IdempotencyKey.id)
+                    .where(IdempotencyKey.expires_at < current_time)
+                    .limit(1)
+                )
+                if (await db.execute(remaining_stmt)).scalar_one_or_none() is not None:
+                    logger.warning(
+                        "idempotency_purge_batch_cap_reached",
+                        removed=total_removed,
+                        max_batches=effective_max_batches,
+                    )
 
         return total_removed
 
@@ -604,6 +636,4 @@ __all__ = [
     "ClaimState",
     "IdempotencyScope",
     "IdempotencyStore",
-    "_ensure_utc",
-    "_resolve_idempotency_encryptor",
 ]

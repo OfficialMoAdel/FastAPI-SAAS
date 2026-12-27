@@ -8,7 +8,7 @@ import uuid as uuid_pkg
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, false, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -266,6 +266,14 @@ class BillingRecord(Base, kw_only=True):
     stripe_refund_id: Mapped[str | None] = mapped_column(String(255), nullable=True, default=None, index=True)
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default="usd")
     description: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    # Internal reconciliation state for partially consumed unattributed refund delta rows
+    # (never exposed in BillingRecordRead).
+    is_partial_delta: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

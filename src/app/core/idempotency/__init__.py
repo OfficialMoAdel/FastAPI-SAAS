@@ -6,6 +6,7 @@ from src.app.core.idempotency.hashing import (
     derive_external_idempotency_key,
     normalize_route_path,
     validate_idempotency_key,
+    validate_legacy_body_idempotency_key,
 )
 from src.app.core.idempotency.models import IdempotencyKey, IdempotencyStatus
 from src.app.core.idempotency.store import (
@@ -27,4 +28,5 @@ __all__ = [
     "derive_external_idempotency_key",
     "normalize_route_path",
     "validate_idempotency_key",
+    "validate_legacy_body_idempotency_key",
 ]

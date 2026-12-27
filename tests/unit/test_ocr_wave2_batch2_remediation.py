@@ -309,8 +309,8 @@ async def test_wave2_p2_13_batch_rbac_invalidation_isolates_gen_counter_error() 
     with patch("src.app.core.redis_provider.get_redis", return_value=fake_redis):
         await rbac_deps.invalidate_users_permissions_cache_batch([1, 2], tid)
 
-    assert len(deleted_keys) == 4
-    assert any(":gen" in k for k in deleted_keys)
+    assert len(deleted_keys) == 2  # F23: only bitmask keys deleted; gen keys overwritten via atomic SET
+    assert not any(":gen" in k for k in deleted_keys)
     assert len(set_ops) == 2
     assert all(":gen:" in k and int(val) > 0 and ex == rbac_deps.PERMISSIONS_CACHE_TTL * 2 for k, val, ex in set_ops)
     assert len(published) == 2

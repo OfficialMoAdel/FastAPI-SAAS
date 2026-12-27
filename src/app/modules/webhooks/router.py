@@ -6,7 +6,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
 
-from src.app.api.deps import IdempotencyGuard, RequestContextDep, idempotent_guard
+from src.app.api.deps import IdempotencyGuard, RequestContext, RequestContextDep, idempotent_guard
 from src.app.core.pagination import MAX_PER_PAGE, build_paginated_response
 from src.app.core.rbac import Permission, requires_permission
 from src.app.modules.webhooks.models import WebhookDeliveryStatus
@@ -62,7 +62,7 @@ async def list_webhook_endpoints(
 
 async def _create_webhook_response(
     service: WebhookService,
-    ctx: RequestContextDep,
+    ctx: RequestContext,
     request: WebhookEndpointCreate,
     *,
     commit: bool,
@@ -105,7 +105,7 @@ async def create_webhook_endpoint(
     request: WebhookEndpointCreate,
     idem: Annotated[
         IdempotencyGuard,
-        Depends(idempotent_guard(encrypt_response=True, ttl_seconds=900)),
+        Depends(idempotent_guard(encrypt_response=True)),
     ],
 ) -> Any:
     """
@@ -115,18 +115,19 @@ async def create_webhook_endpoint(
     Use this secret to verify webhook signatures on your endpoint.
     """
     service = WebhookService(ctx.db)
+    defer_commit = idem.manages_commit()
     return await idem.execute(
         lambda: _create_webhook_response(
             service,
             ctx,
             request,
-            commit=not idem.active,
-            invalidate_cache=not idem.active,
+            commit=not defer_commit,
+            invalidate_cache=not defer_commit,
         ),
         status_code=status.HTTP_201_CREATED,
         response_model=WebhookEndpointCreateResponse,
         on_committed=(
-            (lambda: service.invalidate_endpoints_cache(ctx.tenant_id)) if idem.active else None
+            (lambda: service.invalidate_endpoints_cache(ctx.tenant_id)) if defer_commit else None
         ),
     )
 

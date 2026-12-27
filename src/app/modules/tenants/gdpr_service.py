@@ -786,7 +786,7 @@ class GDPRService:
     def _record_anonymized_audit_id(
         audit_id: UUID,
         seen_audit_ids: set[UUID] | None,
-        seen_cap_warned: list[bool] | None,
+        seen_cap_warned: list[bool],
     ) -> int:
         """Track cross-chunk audit log deduplication and return the counter increment (0 or 1)."""
         if seen_audit_ids is None:
@@ -795,9 +795,8 @@ class GDPRService:
             return 0
         if len(seen_audit_ids) < _AUDIT_SCRUB_SEEN_IDS_CAP:
             seen_audit_ids.add(audit_id)
-        elif seen_cap_warned is None or not seen_cap_warned[0]:
-            if seen_cap_warned is not None:
-                seen_cap_warned[0] = True
+        elif not seen_cap_warned[0]:
+            seen_cap_warned[0] = True
             logger.warning(
                 "gdpr_audit_scrub_seen_ids_cap_reached",
                 cap=_AUDIT_SCRUB_SEEN_IDS_CAP,
@@ -814,6 +813,7 @@ class GDPRService:
         seen_cap_warned: list[bool] | None = None,
     ) -> int:
         """Execute one keyset-paginated scrub pass for a bounded chunk of user identities."""
+        cap_warned = seen_cap_warned if seen_cap_warned is not None else [False]
         user_ids: set[int] = set()
         global_emails: set[str] = set()
         author_usernames: dict[int, str] = {}
@@ -904,7 +904,7 @@ class GDPRService:
                     audit_logs_anonymized += self._record_anonymized_audit_id(
                         audit_row.id,
                         seen_audit_ids,
-                        seen_cap_warned,
+                        cap_warned,
                     )
             await self.db.flush()
             last_audit_id = audit_rows[-1].id

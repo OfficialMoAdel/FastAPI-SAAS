@@ -31,7 +31,11 @@ from src.app.core.db.scoped import execute_scoped
 from src.app.core.json_utils import json_dumps, json_loads
 from src.app.core.security.encryption import get_encryption
 from src.app.core.tenancy.scope import ExplicitTenant
-from src.app.modules.storage.errors import InvalidCredentialsError, StorageNotConfiguredError
+from src.app.modules.storage.errors import (
+    InvalidCredentialsError,
+    StorageConfigurationError,
+    StorageNotConfiguredError,
+)
 from src.app.modules.storage.models import StorageSettings
 from src.app.modules.storage.schemas import StorageProviderType as SchemaProviderType
 from src.app.modules.storage.schemas import (
@@ -282,13 +286,13 @@ class StorageAdminService:
             # writability before persisting an encrypted tenant-scoped base_path.
             try:
                 default_local_creds = default_local_credentials(tenant_id)
-            except PydanticValidationError as exc:
+            except (PydanticValidationError, OSError, RuntimeError) as exc:
                 logger.error(
-                    "Default local storage credentials failed containment validation",
+                    "Default local storage credentials failed resolution or containment validation",
                     tenant_id=str(tenant_id),
                     error=str(exc),
                 )
-                raise InvalidCredentialsError(
+                raise StorageConfigurationError(
                     f"Failed to resolve default local storage credentials: {exc}"
                 ) from exc
             await self.db.rollback()

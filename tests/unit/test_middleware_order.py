@@ -146,6 +146,7 @@ class TestMiddlewareOrder:
         assert "Idempotency-Key" in cors_kwargs["allow_headers"]
         assert cors_kwargs["expose_headers"] == [
             "X-Request-ID",
+            "Retry-After",
             "Idempotency-Key",
             "Idempotent-Replayed",
         ]

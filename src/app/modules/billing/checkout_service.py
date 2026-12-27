@@ -34,7 +34,9 @@ def validate_portal_return_url(return_url: str, frontend_url: str) -> str:
     if not return_url:
         return return_url
 
-    if "\\" in return_url or any(ch in return_url for ch in ("\r", "\n", "\t")):
+    if "\\" in return_url or any(
+        ord(ch) <= 0x20 or 0x7F <= ord(ch) <= 0x9F or ch.isspace() for ch in return_url
+    ):
         raise ValidationError("Invalid return_url form: Must be relative or match allowed origins.")
 
     normalized_frontend = frontend_url.strip().rstrip("/") if frontend_url else ""

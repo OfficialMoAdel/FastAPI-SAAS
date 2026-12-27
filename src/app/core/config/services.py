@@ -226,3 +226,17 @@ class IdempotencySettings(BaseSettings):
     IDEMPOTENCY_LOCK_TIMEOUT_SECONDS: int = Field(default=60, ge=5, le=600)
     IDEMPOTENCY_MAX_RESPONSE_BYTES: int = Field(default=262144, ge=4096, le=1048576)
     IDEMPOTENCY_CLEANUP_BATCH_SIZE: int = Field(default=1000, ge=100, le=10000)
+
+    @model_validator(mode="after")
+    def _validate_ttl_invariants(self) -> "IdempotencySettings":
+        shortest_ttl = min(self.IDEMPOTENCY_DEFAULT_TTL_SECONDS, self.IDEMPOTENCY_SECRET_TTL_SECONDS)
+        if self.IDEMPOTENCY_LOCK_TIMEOUT_SECONDS > shortest_ttl:
+            raise ValueError(
+                "IDEMPOTENCY_LOCK_TIMEOUT_SECONDS must not exceed the shortest TTL "
+                "(IDEMPOTENCY_DEFAULT_TTL_SECONDS / IDEMPOTENCY_SECRET_TTL_SECONDS)"
+            )
+        if self.IDEMPOTENCY_SECRET_TTL_SECONDS > self.IDEMPOTENCY_DEFAULT_TTL_SECONDS:
+            raise ValueError(
+                "IDEMPOTENCY_SECRET_TTL_SECONDS must not exceed IDEMPOTENCY_DEFAULT_TTL_SECONDS"
+            )
+        return self

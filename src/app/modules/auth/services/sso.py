@@ -66,8 +66,10 @@ class SSOService:
         raw = (settings.app.FRONTEND_URL or "").strip()
         if not raw:
             raise ValidationError("FRONTEND_URL is not configured; cannot build the SSO callback URL")
-        if any(ch in raw for ch in ("\\", "\r", "\n", "\t")):
-            raise ValidationError("FRONTEND_URL must not contain backslashes or control characters")
+        if "\\" in raw or any(ord(ch) <= 0x20 or 0x7F <= ord(ch) <= 0x9F or ch.isspace() for ch in raw):
+            raise ValidationError(
+                "FRONTEND_URL must not contain backslashes, whitespace, or control characters"
+            )
 
         parsed = urlsplit(raw)
         if parsed.scheme not in ("http", "https") or not parsed.netloc or ";" in parsed.netloc:

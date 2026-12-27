@@ -26,9 +26,40 @@ def validate_idempotency_key(key: str) -> str:
     return key
 
 
+def validate_legacy_body_idempotency_key(key: str) -> str:
+    """Validate a legacy body-supplied idempotency key (e.g. ``CheckoutCreate``).
+
+    Permits printable non-canonical characters (such as spaces, ``+``, ``=``, ``/``,
+    ``@``) sent by pre-idempotency clients while still rejecting empty/blank values,
+    lengths over 255 characters, and C0/DEL control characters.
+    """
+    if (
+        not isinstance(key, str)
+        or not key
+        or len(key) > 255
+        or not key.strip()
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in key)
+    ):
+        raise IdempotencyKeyInvalidError("Invalid idempotency_key body format.")
+    return key
+
+
+_MAX_ROUTE_PATH_LEN = 255
+_ROUTE_PATH_PREFIX_LEN = 190  # 190 + 1 ('#') + 64 (sha256 hex) == 255
+
+
 def normalize_route_path(path: str) -> str:
-    """Normalize an HTTP request path while preserving concrete path parameters."""
-    return path.rstrip("/") or "/"
+    """Normalize an HTTP request path while preserving concrete path parameters.
+
+    Paths exceeding 255 characters are deterministically compacted to a 190-char
+    readable prefix plus ``#<sha256>`` (255 chars total) so persisted values can
+    never overflow ``idempotency_keys.route_path`` (``VARCHAR(255)``).
+    """
+    normalized = path.rstrip("/") or "/"
+    if len(normalized) <= _MAX_ROUTE_PATH_LEN:
+        return normalized
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    return f"{normalized[:_ROUTE_PATH_PREFIX_LEN]}#{digest}"
 
 
 def canonical_request_hash(
@@ -94,4 +125,5 @@ __all__ = [
     "derive_external_idempotency_key",
     "normalize_route_path",
     "validate_idempotency_key",
+    "validate_legacy_body_idempotency_key",
 ]

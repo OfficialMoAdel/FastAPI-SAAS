@@ -25,6 +25,16 @@ class StorageNotConfiguredError(StorageError):
     log_error = False
 
 
+class StorageConfigurationError(StorageError):
+    """Raised when platform-owned storage configuration is invalid or unresolvable."""
+
+    http_status = 500
+    response_code = ErrorCode.INTERNAL_ERROR
+    public_message = "Storage service is misconfigured. Please contact support."
+    log_message = "Storage configuration error"
+    log_error = True
+
+
 class InvalidCredentialsError(StorageError):
     """Raised when storage provider credentials fail validation."""
 
@@ -67,6 +77,7 @@ class QuotaExceededError(StorageError):
 
 __all__ = [
     "StorageError",
+    "StorageConfigurationError",
     "StorageNotConfiguredError",
     "InvalidCredentialsError",
     "FileEntityNotFoundError",

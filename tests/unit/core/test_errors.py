@@ -47,6 +47,7 @@ from src.app.modules.storage.errors import (
     InvalidCredentialsError,
     QuotaExceededError,
     StorageBackendError,
+    StorageConfigurationError,
     StorageError,
     StorageNotConfiguredError,
 )
@@ -480,6 +481,7 @@ def test_cache_exception_handler():
     ("exc_class", "expected_status", "expected_code"),
     [
         (StorageError, 500, ErrorCode.INTERNAL_ERROR),
+        (StorageConfigurationError, 500, ErrorCode.INTERNAL_ERROR),
         (StorageNotConfiguredError, 404, ErrorCode.NOT_FOUND),
         (InvalidCredentialsError, 400, ErrorCode.INVALID_INPUT),
         (FileEntityNotFoundError, 404, ErrorCode.NOT_FOUND),

@@ -4,21 +4,26 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
+from functools import lru_cache
 from typing import Annotated, Any
+from uuid import UUID
 
+import orjson
 from fastapi import Header, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import TypeAdapter
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
-from src.app.api.deps.request_context import RequestContextDep
+from src.app.api.deps.request_context import RequestContext, RequestContextDep
 from src.app.core.config import settings
 from src.app.core.idempotency.hashing import (
+    IDEMPOTENCY_KEY_RE,
     canonical_request_hash,
     derive_external_idempotency_key,
     normalize_route_path,
     validate_idempotency_key,
+    validate_legacy_body_idempotency_key,
 )
 from src.app.core.idempotency.store import (
     ClaimState,
@@ -35,15 +40,10 @@ from src.app.shared.exceptions import (
 logger = get_logger(__name__)
 
 _CLEANUP_TIMEOUT_SECONDS = 2.0
-_CLEANUP_ERRORS = (
-    SQLAlchemyError,
-    OSError,
-    TimeoutError,
-    RuntimeError,
-    ValueError,
-    AppException,
-    asyncio.CancelledError,
-)
+# Best-effort cleanup in finally/error paths must absorb any non-fatal Exception
+# so cleanup failures never mask an in-flight domain error as HTTP 500, while
+# excluding BaseException (including asyncio.CancelledError) so cancellation propagates.
+_CLEANUP_ERRORS: tuple[type[Exception], ...] = (Exception,)
 _POST_COMMIT_ERRORS = (
     RedisError,
     SQLAlchemyError,
@@ -58,6 +58,49 @@ _POST_COMMIT_ERRORS = (
 )
 
 
+@lru_cache(maxsize=128)
+def _cached_type_adapter(model: Any) -> TypeAdapter[Any]:
+    return TypeAdapter(model)
+
+
+def _get_type_adapter(model: Any) -> TypeAdapter[Any]:
+    """Return a memoized Pydantic ``TypeAdapter``, falling back for unhashable annotations."""
+    try:
+        return _cached_type_adapter(model)
+    except TypeError:
+        return TypeAdapter(model)
+
+
+def _extract_cacheable_response_payload(result: Response) -> tuple[int, Any]:
+    """Extract ``(status_code, json_payload)`` from a cacheable 2xx ``Response``.
+
+    Supports 204 No Content (empty body) and 2xx JSON responses. Rejects streaming,
+    file, or non-JSON 2xx responses with ``TypeError`` so Pattern A transactions roll
+    back cleanly instead of serving an uncached 200 after a rolled-back DB write.
+    """
+    if isinstance(result, StreamingResponse | FileResponse):
+        raise TypeError(
+            f"IdempotencyGuard cannot wrap {type(result).__name__}; "
+            "return a response model, JSONResponse, or 204 Response."
+        )
+    raw_body = bytes(result.body) if result.body else b""
+    if result.status_code == 204 and not raw_body:
+        return 204, None
+
+    media_type = (result.media_type or "").split(";", 1)[0].strip().lower()
+    is_json = isinstance(result, JSONResponse) or media_type == "application/json" or media_type.endswith("+json")
+    if not is_json:
+        raise TypeError(
+            f"IdempotencyGuard cannot cache non-JSON 2xx Response (media_type={media_type!r})."
+        )
+    if not raw_body:
+        return result.status_code, None
+    try:
+        return result.status_code, orjson.loads(raw_body)
+    except orjson.JSONDecodeError as exc:
+        raise TypeError("IdempotencyGuard cannot cache 2xx JSONResponse with invalid JSON body.") from exc
+
+
 class IdempotencyGuard:
     """Request-scoped idempotency orchestrator reusing ``ctx.db`` exclusively."""
 
@@ -66,7 +109,7 @@ class IdempotencyGuard:
         *,
         request: Request,
         response: Response,
-        ctx: RequestContextDep,
+        ctx: RequestContext,
         header_key: str | None,
         encrypt_response: bool = False,
         ttl_seconds: int | None = None,
@@ -83,10 +126,17 @@ class IdempotencyGuard:
         self._exclude_body_fields = tuple(exclude_body_fields)
         self._store = IdempotencyStore(ctx.db)
 
+    def manages_commit(self, *, override_key: str | None = None) -> bool:
+        """True when :meth:`execute` will own the DB transaction commit for this request."""
+        if not settings.idempotency.IDEMPOTENCY_ENABLED:
+            return False
+        effective_key = override_key if override_key is not None else self._header_key
+        return effective_key is not None
+
     @property
     def active(self) -> bool:
         """True when idempotency is enabled and an Idempotency-Key header was supplied."""
-        return bool(settings.idempotency.IDEMPOTENCY_ENABLED and self._header_key is not None)
+        return self.manages_commit()
 
     def resolve_key(self, *, body_key: str | None = None) -> str | None:
         """Resolve header vs. legacy body key (e.g., ``POST /billing/checkout``).
@@ -118,6 +168,48 @@ class IdempotencyGuard:
             self.ctx.require_tenant()
         return effective
 
+    def resolve_key_with_legacy_fallback(
+        self, *, body_key: str | None = None
+    ) -> tuple[str | None, str | None]:
+        """Resolve ``(replay_key, external_key_seed)`` with backward-compatible legacy body keys.
+
+        Returns ``(None, None)`` when ``IDEMPOTENCY_ENABLED=False`` or no key is supplied.
+        Header-supplied keys always enforce the strict canonical format (400 on invalid or
+        header/body mismatch). Canonical body-only keys receive full HTTP replay caching and
+        external key derivation. Non-canonical printable legacy body keys (e.g. spaces, ``+``,
+        ``=``, ``/``, ``@``) still validate against control characters, require an active
+        tenant, and return ``(None, body_key)`` so external provider keys remain tenant- and
+        actor-isolated without breaking existing clients with HTTP 400.
+        """
+        if not settings.idempotency.IDEMPOTENCY_ENABLED:
+            return None, None
+
+        norm_body_key = None if body_key in (None, "") else body_key
+        if self._header_key is not None:
+            validated_header = validate_idempotency_key(self._header_key)
+            if norm_body_key is not None and norm_body_key != validated_header:
+                raise IdempotencyKeyInvalidError(
+                    "Idempotency-Key header conflicts with body idempotency_key."
+                )
+            self.ctx.require_tenant()
+            return validated_header, validated_header
+
+        if norm_body_key is None:
+            return None, None
+
+        if norm_body_key == norm_body_key.strip() and IDEMPOTENCY_KEY_RE.fullmatch(norm_body_key):
+            self.ctx.require_tenant()
+            return norm_body_key, norm_body_key
+
+        legacy_key = validate_legacy_body_idempotency_key(norm_body_key)
+        self.ctx.require_tenant()
+        logger.warning(
+            "idempotency_legacy_body_key_bypass",
+            tenant_id=str(self.ctx.tenant_id),
+            route_path=normalize_route_path(self.request.url.path),
+        )
+        return None, legacy_key
+
     def derive_external_key(self, *, prefix: str, key: str) -> str:
         """Derive a deterministic, tenant- and actor-isolated external provider key."""
         self.ctx.require_tenant()
@@ -130,15 +222,14 @@ class IdempotencyGuard:
             key=key,
         )
 
-    async def _do_release_claim(self, *, record_id: Any, lock_token: str) -> None:
+    async def _do_release_claim(self, *, record_id: UUID, lock_token: str) -> None:
         await self.ctx.db.rollback()
-        await self._store.release(record_id=record_id, lock_token=lock_token)
-        await self.ctx.db.commit()
+        await self._store.release(record_id=record_id, lock_token=lock_token, commit=True)
 
     async def _best_effort_cleanup(
         self,
         *,
-        record_id: Any,
+        record_id: UUID,
         lock_token: str,
         scope: IdempotencyScope,
     ) -> None:
@@ -210,13 +301,17 @@ class IdempotencyGuard:
             lock_timeout_seconds=settings.idempotency.IDEMPOTENCY_LOCK_TIMEOUT_SECONDS,
         )
         if outcome.state == ClaimState.REPLAY:
+            replay_status = outcome.response_status if outcome.response_status is not None else status_code
+            replay_headers = {
+                "Idempotent-Replayed": "true",
+                "Idempotency-Key": validated_key,
+            }
+            if replay_status == 204 and outcome.response_body is None:
+                return Response(status_code=204, headers=replay_headers)
             return JSONResponse(
                 content=outcome.response_body,
-                status_code=outcome.response_status if outcome.response_status is not None else status_code,
-                headers={
-                    "Idempotent-Replayed": "true",
-                    "Idempotency-Key": validated_key,
-                },
+                status_code=replay_status,
+                headers=replay_headers,
             )
 
         lock_token = outcome.lock_token or ""
@@ -224,23 +319,29 @@ class IdempotencyGuard:
         try:
             result = await action()
 
-            if isinstance(result, Response) and not (200 <= result.status_code < 300):
-                settled = True
-                await self._best_effort_cleanup(
-                    record_id=outcome.record_id,
-                    lock_token=lock_token,
-                    scope=scope,
-                )
-                return result
+            if isinstance(result, Response):
+                if not (200 <= result.status_code < 300):
+                    settled = True
+                    await self._best_effort_cleanup(
+                        record_id=outcome.record_id,
+                        lock_token=lock_token,
+                        scope=scope,
+                    )
+                    return result
 
-            adapter: TypeAdapter[Any] = TypeAdapter(response_model)
-            validated = adapter.validate_python(result, from_attributes=True)
-            serialized = adapter.dump_python(validated, mode="json", by_alias=True)
+                effective_status, serialized = _extract_cacheable_response_payload(result)
+                return_value: Any = result
+            else:
+                adapter = _get_type_adapter(response_model)
+                validated = adapter.validate_python(result, from_attributes=True)
+                serialized = adapter.dump_python(validated, mode="json", by_alias=True)
+                effective_status = status_code
+                return_value = validated
 
             completed = await self._store.complete(
                 record_id=outcome.record_id,
                 lock_token=lock_token,
-                status_code=status_code,
+                status_code=effective_status,
                 body=serialized,
                 encrypt_response=self._encrypt_response,
                 commit=True,
@@ -264,8 +365,11 @@ class IdempotencyGuard:
                     route_path=scope.route_path,
                     status="in_progress",
                 )
-                self.response.headers["Idempotency-Key"] = validated_key
-                return validated
+                if isinstance(return_value, Response):
+                    return_value.headers["Idempotency-Key"] = validated_key
+                else:
+                    self.response.headers["Idempotency-Key"] = validated_key
+                return return_value
         finally:
             if not settled:
                 await self._best_effort_cleanup(
@@ -285,8 +389,11 @@ class IdempotencyGuard:
                     error_type=type(exc).__name__,
                 )
 
-        self.response.headers["Idempotency-Key"] = validated_key
-        return validated
+        if isinstance(return_value, Response):
+            return_value.headers["Idempotency-Key"] = validated_key
+        else:
+            self.response.headers["Idempotency-Key"] = validated_key
+        return return_value
 
 
 def idempotent_guard(

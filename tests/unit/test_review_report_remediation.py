@@ -61,7 +61,7 @@ from src.app.modules.billing.models import BillingRecord
 from src.app.modules.billing.webhook.handlers.refunds import handle_refund_updated
 from src.app.modules.billing.webhook.locks import SubscriptionRef
 from src.app.modules.storage.admin import StorageAdminService
-from src.app.modules.storage.errors import InvalidCredentialsError
+from src.app.modules.storage.errors import StorageConfigurationError
 from src.app.modules.storage.schemas import StorageProviderType as SchemaProviderType
 from src.app.modules.storage.schemas import StorageSettingsUpdate
 from src.app.modules.tenants.gdpr_service import (
@@ -463,7 +463,9 @@ async def test_5_18_storage_empty_bytes_has_credentials_false_and_escape_maps_to
     read_dto = svc.to_read_schema(damaged_row)  # type: ignore[arg-type]
     assert read_dto.has_credentials is False
 
-    # #18: Containment failure in default_local_credentials logs error and raises InvalidCredentialsError.
+    # #18 (refined by P2 F1): Containment failure in default_local_credentials is a
+    # platform misconfiguration (500 StorageConfigurationError with fixed non-leaking
+    # public message), not a tenant-input 400 InvalidCredentialsError.
     storage_root = tmp_path / "storage_root"
     outside = tmp_path / "outside"
     storage_root.mkdir()
@@ -478,10 +480,12 @@ async def test_5_18_storage_empty_bytes_has_credentials_false_and_escape_maps_to
         patch.object(svc, "get_settings_or_raise", AsyncMock(return_value=damaged_row)),
         patch.object(storage_schemas, "_storage_root", return_value=storage_root.resolve()),
         patch("src.app.modules.storage.admin.logger.error") as err_spy,
-        pytest.raises(InvalidCredentialsError, match="default local storage credentials"),
+        pytest.raises(StorageConfigurationError, match="default local storage credentials") as exc_info,
     ):
         await svc.update_settings(tid, StorageSettingsUpdate(provider=SchemaProviderType.LOCAL))
 
+    assert exc_info.value.resolve_http_status() == 500
+    assert str(storage_root) not in exc_info.value.resolve_public_message()
     err_spy.assert_called_once()
 
 

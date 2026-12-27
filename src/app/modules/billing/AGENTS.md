@@ -55,7 +55,8 @@ async def webhook(request: Request):
 Opt-in `Idempotency-Key` replay protection (`src/app/api/deps/idempotency.py` + `src/app/core/idempotency/`) is wired on four mutating `POST` routes:
 
 - `POST /api/v1/billing/plans`, `POST /api/v1/billing/products`, and `POST /api/v1/billing/products/{product_id}/pricing` (Pattern A — atomic DB): `create_plan`, `create_product`, and `add_pricing` accept `commit: bool = True` and forward it directly to `FastCRUD.create(..., commit=commit, schema_to_select=...)` so the domain insert and `idempotency_keys` completion commit atomically in TX2. All three routes inject `RequestContextDep`.
-- `POST /api/v1/billing/checkout` (Pattern B — external Stripe, P1-14 compliant): accepts either the `Idempotency-Key` header or legacy `CheckoutCreate.idempotency_key` body field (`400` on mismatch; empty string `""` treated as omitted; `idempotency_key` excluded from canonical body hash), forwarding a deterministic tenant- and actor-isolated Stripe key `co_<sha256[:48]>`.
+- `POST /api/v1/billing/checkout` (Pattern B — external Stripe, P1-14 compliant): accepts either the `Idempotency-Key` header or legacy `CheckoutCreate.idempotency_key` body field (`400` on mismatch; empty string `""` treated as omitted; `idempotency_key` excluded from canonical body hash), forwarding a deterministic tenant- and actor-isolated Stripe key `co_<sha256[:48]>`. Non-canonical printable legacy body-only keys (e.g. spaces, `+`, `=`, `/`, `@`) bypass HTTP replay caching while still rejecting control characters and deriving the tenant- and actor-isolated Stripe key so existing callers are not broken.
+- Refund delta reconciliation: partially consumed unattributed refund delta rows track state via `BillingRecord.is_partial_delta` (never appended to the public `description` field; `BillingRecordRead` also strips any legacy `[partial-delta-residual]` suffix).
 
 ## Webhook idempotency contract
 

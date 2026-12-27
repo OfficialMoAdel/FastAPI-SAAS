@@ -116,6 +116,7 @@ only object crossing between them).
 - S3 credentials should use IAM roles when possible
 - Upload failures should rollback database transaction
 - Large files require multipart upload (not implemented)
+- Platform-owned local storage root resolution/containment failures (`default_local_credentials`) raise `StorageConfigurationError` (HTTP 500, `INTERNAL_ERROR`, fixed non-leaking `public_message`, `log_error = True`), not client-attributed 400 `InvalidCredentialsError`
 - **`storage_path` is `String(1024)` in the ORM and NOW `String(1024)` in the migration too** (`migrations/versions/05_content_storage.py`), corrected in place by `FastAPI_saas-auz2`. It used to be `String(500)`, and MEASURED on a migrated database (`perf-results/RESULT-20261018-9cmn/`, bead `FastAPI_saas-9cmn`) the column accepted 500 characters, refused 501, and **refused 1024 — the width the ORM declares**. The refusal was an untranslated `asyncpg.StringDataRightTruncationError`, which reached a caller as a 500, not as a validation message. The column was widened, not the model narrowed: 1024 is Azure Blob's maximum blob name, and a key longer than that fails at the storage provider anyway. `mime_type` is the same shape (ORM `String(128)`, column 100) but stays benign and allowlisted, because no MIME type this application writes exceeds 100 characters. `tests/unit/migrations/test_width_parity_storage_and_audit.py` pins the width, so widening the model or re-narrowing the column without changing both fails the test.
 
 ## Pre-PR Checks

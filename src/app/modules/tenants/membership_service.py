@@ -625,12 +625,16 @@ class TenantMembershipService:
         auth_time: float | None = None,
         session_id: str | None = None,
         absolute_exp: float | None = None,
+        iat: float | None = None,
+        exp: float | None = None,
     ) -> dict[str, Any]:
         """Verify active membership in ``target_tenant_id`` and mint a scoped access token."""
         now_ts = datetime.now(UTC).timestamp()
         absolute_exp = resolve_workspace_session_absolute_exp(
             absolute_exp=absolute_exp,
             auth_time=auth_time,
+            iat=iat,
+            exp=exp,
         )
         if absolute_exp is not None and absolute_exp <= now_ts:
             raise UnauthorizedError("Session has reached its maximum duration; please sign in again.")

@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from src.app.modules._base.schemas import BaseCreate, BaseList, BaseRead, BaseUpdate
 
@@ -320,6 +320,13 @@ class BillingRecordRead(BaseRead):
     currency: str
     status: str
     description: str | None
+
+    @field_validator("description")
+    @classmethod
+    def _strip_legacy_residual_marker(cls, value: str | None) -> str | None:
+        if isinstance(value, str) and " [partial-delta-residual]" in value:
+            return value.replace(" [partial-delta-residual]", "")
+        return value
 
 
 # =============================================================================

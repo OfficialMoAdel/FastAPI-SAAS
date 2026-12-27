@@ -142,7 +142,7 @@ Model columns: there is no tenant mixin — a declarative mixin cannot add a col
 - Logger: `core/logger.py::get_logger` + `core/observability/log_sanitizer.py`
 - Exempt paths: `core/middleware_exempt.py::is_path_exempt`
 - Pagination: `core/pagination.py` (keyset pagination is the default for list endpoints)
-- HTTP idempotency: `core/idempotency/` (`models.py`, `hashing.py`, `store.py`) + `settings.idempotency` (`core/config/services.py::IdempotencySettings`)
+- HTTP idempotency: `core/idempotency/` (`models.py`, `hashing.py`, `store.py`) + `settings.idempotency` (`core/config/services.py::IdempotencySettings`, enforcing `LOCK_TIMEOUT <= min(DEFAULT_TTL, SECRET_TTL)` and `SECRET_TTL <= DEFAULT_TTL`; `normalize_route_path` deterministically compacts paths over 255 chars to `prefix[:190]#<sha256>`); CORS exposes `Retry-After` alongside `Idempotency-Key` and `Idempotent-Replayed` (`core/guard/ordering.py`)
 - Worker: `core/worker/main.py` + `functions.py` (includes `cleanup_expired_idempotency_keys_task` daily cron)
 
 ## Common gotchas

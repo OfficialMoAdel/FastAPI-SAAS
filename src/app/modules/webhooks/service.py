@@ -197,7 +197,12 @@ class WebhookService:
         commit: bool = True,
         invalidate_cache: bool = True,
     ) -> WebhookEndpoint:
-        """Create a new webhook endpoint."""
+        """Create a new webhook endpoint.
+
+        When ``commit=False``, the endpoint is only flushed and active-endpoint cache
+        invalidation is deferred so concurrent readers cannot repopulate stale pre-commit
+        entries; callers must invoke :meth:`invalidate_endpoints_cache` after committing.
+        """
         from src.app.modules.webhooks.utils import validate_url_ssrf
 
         # SECURITY FIX: Validate SSRF at create time to prevent persisting bad URLs
@@ -229,7 +234,7 @@ class WebhookService:
             await self.db.commit()
         else:
             await self.db.flush()
-        if invalidate_cache:
+        if invalidate_cache and commit:
             await self._invalidate_endpoints_cache(tenant_id)
         setattr(endpoint, "_plaintext_secret", actual_secret)
         setattr(endpoint, "_plaintext_signing_secret", actual_signing_secret)

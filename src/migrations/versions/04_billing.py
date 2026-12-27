@@ -179,6 +179,7 @@ def upgrade() -> None:
         sa.Column("stripe_invoice_id", sa.String(length=255), nullable=True),
         sa.Column("stripe_refund_id", sa.String(length=255), nullable=True),
         sa.Column("description", sa.Text(), nullable=True),
+        sa.Column("is_partial_delta", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_billing_records")),
         sa.ForeignKeyConstraint(

@@ -24,6 +24,7 @@ from src.app.modules.storage.errors import (
     InvalidCredentialsError,
     QuotaExceededError,
     StorageBackendError,
+    StorageConfigurationError,
     StorageError,
     StorageNotConfiguredError,
 )
@@ -39,6 +40,7 @@ __all__ = [
     "StorageResult",
     # Errors (domain vocabulary)
     "StorageError",
+    "StorageConfigurationError",
     "StorageNotConfiguredError",
     "InvalidCredentialsError",
     "FileEntityNotFoundError",

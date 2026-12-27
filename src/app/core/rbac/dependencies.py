@@ -320,11 +320,13 @@ async def _compute_and_cache_bitmask(
     epoch_before = _bitmask_epoch
     gen_key = _get_bitmask_gen_key(user_id, tenant_id)
     gen_before: str | None = None
+    gen_before_failed = False
     if redis_client is not None:
         try:
             gen_before = _decode_bitmask_gen(await redis_client.get(gen_key))
         except (RedisError, OSError, ValueError, TypeError):
             gen_before = None
+            gen_before_failed = True
 
     # P1-2 (17.1): Explicitly bind PostgreSQL rls_context on the singleflight
     # session so callers without an ambient tenant (or targeting another tenant)
@@ -338,7 +340,9 @@ async def _compute_and_cache_bitmask(
 
     # P1-2 (17.2): Skip L2/L1 write-back if an invalidation landed while our DB
     # join was in flight (prevents resurrecting revoked permissions for 300s).
-    stale = _bitmask_epoch != epoch_before
+    # Also fail closed if the pre-join gen_key read errored (e.g. WRONGTYPE) so
+    # a subsequent missing key (None) can never be mistaken for an unchanged state.
+    stale = _bitmask_epoch != epoch_before or gen_before_failed
     if not stale and redis_client is not None:
         try:
             gen_after = _decode_bitmask_gen(await redis_client.get(gen_key))
@@ -582,7 +586,9 @@ async def invalidate_user_permissions_cache(user_id: int, tenant_id: int | UUID)
                     error=str(gen_err),
                 )
                 try:
-                    await redis_client.delete(gen_key)
+                    # Redis SET atomically overwrites a key of any type, so avoiding a
+                    # preceding DELETE eliminates the absent-key TOCTOU window where a
+                    # concurrent fill could observe gen_after == None.
                     if hasattr(redis_client, "set"):
                         await redis_client.set(
                             gen_key,
@@ -590,6 +596,7 @@ async def invalidate_user_permissions_cache(user_id: int, tenant_id: int | UUID)
                             ex=PERMISSIONS_CACHE_TTL * 2,
                         )
                     else:
+                        await redis_client.delete(gen_key)
                         logger.warning(
                             "Redis client lacks set(); bitmask gen key left absent after WRONGTYPE delete",
                             user_id=user_id,
@@ -697,16 +704,18 @@ async def invalidate_users_permissions_cache_batch(user_ids: list[int], tenant_i
                 for user_id in user_ids:
                     gen_key = _get_bitmask_gen_key(user_id, tenant_id)
                     bitmask_cache_key = _get_bitmask_cache_key(user_id, tenant_id)
-                    del_pipe.delete(bitmask_cache_key)
-                    del_pipe.delete(gen_key)
+                    # Atomic SET overwrites WRONGTYPE keys without a DEL gap and
+                    # precedes bitmask deletion to mirror the happy-path order.
                     if hasattr(del_pipe, "set"):
                         del_pipe.set(gen_key, fallback_gen, ex=PERMISSIONS_CACHE_TTL * 2)
                     else:
+                        del_pipe.delete(gen_key)
                         logger.warning(
                             "Bitmask WRONGTYPE recovery pipeline lacks set(); gen key left absent",
                             user_id=user_id,
                             tenant_id=tenant_id,
                         )
+                    del_pipe.delete(bitmask_cache_key)
                 await del_pipe.execute()
     except Exception as e:
         # P2-1 (17.3): Re-raise Redis delete failures to match the documented

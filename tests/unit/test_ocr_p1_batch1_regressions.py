@@ -217,8 +217,8 @@ class TestP1RbacInvalidationResilience:
 
         deleted_keys = [call.args[0] for call in fake_redis.delete.await_args_list]
         assert _get_bitmask_cache_key(9, tid) in deleted_keys
-        assert _get_bitmask_gen_key(9, tid) in deleted_keys
-        fake_redis.set.assert_awaited_once()
+        assert _get_bitmask_gen_key(9, tid) not in deleted_keys  # F23: atomic SET without DEL gap
+        assert fake_redis.set.await_count == 1 and fake_redis.set.await_args.args[0] == _get_bitmask_gen_key(9, tid)
         pub_mock.assert_awaited_once_with(9, tid)
 
 

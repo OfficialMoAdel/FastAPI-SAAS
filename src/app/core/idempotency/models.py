@@ -85,7 +85,7 @@ class IdempotencyKey(UUIDMixin, TimestampMixin, Base):
         server_default=text("current_timestamp(0)"),
     )
     response_status: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
-    response_body: Mapped[dict[str, Any] | list[Any] | None] = mapped_column(
+    response_body: Mapped[Any] = mapped_column(
         JSON().with_variant(JSONB(), "postgresql"),
         nullable=True,
         default=None,

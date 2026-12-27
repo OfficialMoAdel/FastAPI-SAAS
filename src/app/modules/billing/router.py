@@ -172,7 +172,7 @@ async def create_subscription_plan(
     """Create a new subscription plan (admin only, idempotent when Idempotency-Key is sent)."""
     service = get_subscription_plan_service(ctx.db)
     return await idem.execute(
-        lambda: service.create_plan(data, commit=not idem.active),
+        lambda: service.create_plan(data, commit=not idem.manages_commit()),
         status_code=status.HTTP_201_CREATED,
         response_model=SubscriptionPlanRead,
     )
@@ -257,7 +257,7 @@ async def create_product(
     """Create a new product (admin only, idempotent when Idempotency-Key is sent)."""
     service = get_product_service(ctx.db)
     return await idem.execute(
-        lambda: service.create_product(data, commit=not idem.active),
+        lambda: service.create_product(data, commit=not idem.manages_commit()),
         status_code=status.HTTP_201_CREATED,
         response_model=ProductRead,
     )
@@ -332,7 +332,7 @@ async def add_product_pricing(
     """Add a pricing tier to a product (admin only, idempotent when Idempotency-Key is sent)."""
     service = get_product_service(ctx.db)
     return await idem.execute(
-        lambda: service.add_pricing(product_id, data, commit=not idem.active),
+        lambda: service.add_pricing(product_id, data, commit=not idem.manages_commit()),
         status_code=status.HTTP_201_CREATED,
         response_model=PricingRead,
     )
@@ -448,8 +448,8 @@ async def create_checkout_session(
     ],
 ) -> Any:
     """Create a Stripe checkout session (supports Idempotency-Key header and legacy body field)."""
-    effective_key = idem.resolve_key(body_key=data.idempotency_key)
-    stripe_key = idem.derive_external_key(prefix="co", key=effective_key) if effective_key else None
+    replay_key, external_seed = idem.resolve_key_with_legacy_fallback(body_key=data.idempotency_key)
+    stripe_key = idem.derive_external_key(prefix="co", key=external_seed) if external_seed else None
     effective_data = data.model_copy(update={"idempotency_key": stripe_key}) if stripe_key else data
 
     service = get_checkout_service(ctx.db)
@@ -461,7 +461,7 @@ async def create_checkout_session(
         ),
         status_code=status.HTTP_200_OK,
         response_model=CheckoutSession,
-        override_key=effective_key,
+        override_key=replay_key,
         allow_external_overflow_sentinel=True,
     )
 
