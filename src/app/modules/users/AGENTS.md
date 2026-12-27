@@ -51,6 +51,14 @@ user = await user_service.get_user(username=username, db=db)
 await crud_users.update(db=db, id=user_id, object={"is_deleted": True})
 ```
 
+### DO: Stage user lifecycle events via the transactional outbox
+
+`UserService.create()`, `update()`, and `delete()` all stage their domain events (`user.created`, `user.updated`, `user.deleted`) via `enqueue_outbox_event` inside the **same** database transaction before `commit()`:
+
+- `create()` inserts with `commit=False`, calls `await self.db.flush()` so unique-constraint races roll back before any event is staged, reads back the row, stages `user.created`, commits once atomically, and only then invokes `email_verifier`.
+- `update()` and `delete()` stage `user.updated` / `user.deleted` right before `invalidate_sessions(..., commit=True)`.
+- Direct `event_bus.publish("user.*")` calls bypass transactional atomicity and are rejected by `scripts/checks/cross_module_seams.py`.
+
 ### DO: Pick the auth payload SHAPE the caller actually needs
 
 `UserDirectory` exposes the tier-eager payload in two forms, and they are one

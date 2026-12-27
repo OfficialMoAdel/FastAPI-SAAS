@@ -147,14 +147,34 @@ async def drain_outbox_events_task(ctx: dict) -> str:
 
 @monitor_job("cleanup_published_outbox_events_task")
 async def cleanup_published_outbox_events_task(ctx: dict) -> str:
-    """Periodic ARQ task purging old published transactional outbox rows (P0-7)."""
-    from src.app.core.events.outbox import purge_published_outbox_events
+    """Periodic ARQ task purging aged terminal outbox rows and reporting backlog health."""
+    from src.app.core.events.outbox import (
+        get_outbox_health_snapshot,
+        purge_dead_lettered_outbox_events,
+        purge_published_outbox_events,
+    )
 
-    async with job_bypass_context("Purging published outbox events") as db:
-        removed = await purge_published_outbox_events(db, batch_size=1000)
-    if removed > 0:
-        logger.info("outbox_published_rows_purged", removed=removed)
-    return f"Purged {removed} published outbox events."
+    async with job_bypass_context("Purging terminal outbox events and checking backlog health") as db:
+        removed_published = await purge_published_outbox_events(db, batch_size=1000)
+        removed_dead_lettered = await purge_dead_lettered_outbox_events(db, batch_size=1000)
+        snapshot = await get_outbox_health_snapshot(db)
+    if removed_published > 0:
+        logger.info("outbox_published_rows_purged", removed=removed_published)
+    if removed_dead_lettered > 0:
+        logger.info("outbox_dead_lettered_rows_purged", removed=removed_dead_lettered)
+    if snapshot.dead_lettered_count > 0 or snapshot.stale_pending_count > 0:
+        logger.warning(
+            "outbox_backlog_detected",
+            pending_count=snapshot.pending_count,
+            stale_pending_count=snapshot.stale_pending_count,
+            dead_lettered_count=snapshot.dead_lettered_count,
+            oldest_pending_age_seconds=snapshot.oldest_pending_age_seconds,
+        )
+    return (
+        f"Purged {removed_published} published and {removed_dead_lettered} dead-lettered outbox events "
+        f"(pending={snapshot.pending_count}, stale_pending={snapshot.stale_pending_count}, "
+        f"dead_lettered={snapshot.dead_lettered_count})."
+    )
 
 
 @monitor_job("cleanup_expired_idempotency_keys_task")

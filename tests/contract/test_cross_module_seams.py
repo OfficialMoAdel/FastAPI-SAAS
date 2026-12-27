@@ -481,6 +481,43 @@ class TestBusSurface:
 
         assert asyncio.run(auth_door()) == {"id": 42}
 
+    def test_direct_durable_domain_event_publish_is_rejected(self, tmp_path: Path) -> None:
+        """Durable domain mutations must stage via enqueue_outbox_event, never event_bus.publish*."""
+        import shutil
+
+        app_root = tmp_path / "app"
+        shutil.copytree(REPO / "src" / "app", app_root, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        producer = app_root / "modules" / "billing" / "service.py"
+        producer.write_text(
+            producer.read_text(encoding="utf-8")
+            + textwrap.dedent(
+                """
+                from src.app.core.events import event_bus
+
+
+                async def emit_billing_event() -> None:
+                    await event_bus.publish("billing.subscription.updated", {})
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        violations = gate.check(app_root)
+        non_tx = [v for v in violations if v.kind == "non-transactional-domain-event"]
+        assert non_tx, "direct publish of billing.subscription.updated was not rejected"
+        assert any("billing.subscription.updated" in v.subject for v in non_tx)
+        assert any("modules/billing/service.py" in v.subject for v in non_tx)
+
+    def test_outbox_relay_and_allowlisted_events_are_exempt_from_non_tx_gate(self) -> None:
+        """The relay itself (core/events/outbox.py) and allowlisted auth events stay clean."""
+        direct = gate.scan_direct_bus_publications()
+        for files in direct.values():
+            assert "core/events/outbox.py" not in files
+        for event_name in ("auth.login", "auth.login_issued", "auth.logout", "sso.login", "notification.request"):
+            assert event_name in gate.DIRECT_BUS_EVENT_ALLOWLIST
+        violations = [v for v in gate.check() if v.kind == "non-transactional-domain-event"]
+        assert violations == []
+
 
 class TestRepoIsGreen:
     """The gate must be satisfiable by the tree as it stands."""

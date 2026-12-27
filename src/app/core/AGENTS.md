@@ -89,6 +89,12 @@ await event_bus.publish("user.created", {"user_id": str(user.id)}, priority=Even
 - `NORMAL` → `arq:queue`; `LOW` → `arq:queue_low_priority`, consumed by the second worker (`core/worker/settings.py::LowPriorityWorkerSettings`).
 - Use `settings.events.*`, not the flat `settings.EVENT_BUS_*` form — the flat form resolves only through config-layer delegation and static analysers cannot see it.
 
+### Transactional outbox & notification seam
+
+- Critical domain mutation events (`user.*`, `api_key.*`, `tenant.*`, `billing.*`) must be staged via `enqueue_outbox_event` (`src/app/core/events/outbox.py`) inside the owning database transaction before `commit()`. Direct `event_bus.publish` / `publish_strict` calls for those prefixes fail `scripts/checks/cross_module_seams.py` (`non-transactional-domain-event`) unless explicitly allowlisted in `DIRECT_BUS_EVENT_ALLOWLIST` (e.g., high-frequency auth events).
+- `core/events/notifications.py::request_notification` stages an ACID `OutboxEvent` when `db` is supplied; omitting `db` logs `notification_dispatched_without_outbox` and falls back to `event_bus.publish` for legacy compatibility only.
+- Terminal retention and backlog visibility live in `src/app/core/events/outbox.py`: `get_outbox_health_snapshot` computes aggregate `pending`, `stale_pending`, `dead_lettered`, and oldest pending age in one query; `purge_published_outbox_events` (7d default) and `purge_dead_lettered_outbox_events` (30d default) purge in bounded batches; `core/worker/functions.py::cleanup_published_outbox_events_task` runs both daily and warns with `outbox_backlog_detected` when dead-lettered or stale pending rows exist.
+
 ## Error handling — central translation
 
 Domain exceptions derive from `AppException` (`src/app/shared/exceptions.py`). `core/errors.py` builds the `EXCEPTION_HANDLERS` table and is registered by `src/app/composition.py::create_application`. Services stay HTTP-free; routers don't catch anything.
@@ -143,7 +149,8 @@ Model columns: there is no tenant mixin — a declarative mixin cannot add a col
 - Exempt paths: `core/middleware_exempt.py::is_path_exempt`
 - Pagination: `core/pagination.py` (keyset pagination is the default for list endpoints)
 - HTTP idempotency: `core/idempotency/` (`models.py`, `hashing.py`, `store.py`) + `settings.idempotency` (`core/config/services.py::IdempotencySettings`, enforcing `LOCK_TIMEOUT <= min(DEFAULT_TTL, SECRET_TTL)` and `SECRET_TTL <= DEFAULT_TTL`; `normalize_route_path` deterministically compacts paths over 255 chars to `prefix[:190]#<sha256>`); CORS exposes `Retry-After` alongside `Idempotency-Key` and `Idempotent-Replayed` (`core/guard/ordering.py`)
-- Worker: `core/worker/main.py` + `functions.py` (includes `cleanup_expired_idempotency_keys_task` daily cron)
+- Transactional outbox: `core/events/outbox.py` (`enqueue_outbox_event`, `drain_outbox_batch`, `get_outbox_health_snapshot`, `purge_published_outbox_events`, `purge_dead_lettered_outbox_events`) + `core/events/notifications.py::request_notification`
+- Worker: `core/worker/main.py` + `functions.py` (`drain_outbox_events_task` 10s cron, `cleanup_published_outbox_events_task` daily terminal purge + backlog check, `cleanup_expired_idempotency_keys_task` daily cron)
 
 ## Common gotchas
 

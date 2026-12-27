@@ -385,8 +385,61 @@ def _string_leads(node: ast.expr | None) -> set[str]:
 #: (audit.log, webhook.trigger).
 DEAD_SUBSCRIPTION_CEILING = 2
 
+#: Domain mutation event prefixes that MUST be staged via ``enqueue_outbox_event``
+#: inside the owning DB transaction rather than published directly to ``event_bus``.
+#: Direct publication creates a dual-write gap where a Redis outage or crash drops
+#: committed domain events (or a rollback emits phantom events).
+DURABLE_DOMAIN_EVENT_PREFIXES: tuple[str, ...] = (
+    "user.",
+    "api_key.",
+    "tenant.",
+    "billing.",
+)
 
-def check() -> list[Violation]:
+#: Events explicitly allowed to call ``event_bus.publish`` / ``publish_strict``
+#: directly (high-frequency auth/telemetry paths or legacy fallbacks).
+DIRECT_BUS_EVENT_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "auth.login",
+        "auth.login_issued",
+        "auth.logout",
+        "sso.login",
+        "notification.request",
+    }
+)
+
+
+def scan_direct_bus_publications(app_root: Path | None = None) -> dict[str, set[str]]:
+    """Return ``{event_name: {relative_paths}}`` for direct ``event_bus.publish*`` calls.
+
+    Excludes ``core/events/outbox.py`` because the outbox relay itself is the
+    designated bridge from PostgreSQL to ``event_bus.publish_strict``.
+    """
+    app_root = app_root or (ROOT / "src" / "app")
+    direct: dict[str, set[str]] = {}
+    for path in sorted(app_root.rglob("*.py")):
+        rel = path.relative_to(app_root).as_posix()
+        if rel == "core/events/outbox.py":
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"publish", "publish_strict"}
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and "bus" in ast.unparse(node.func.value).lower()
+            ):
+                direct.setdefault(node.args[0].value, set()).add(rel)
+    return direct
+
+
+def check(app_root: Path | None = None) -> list[Violation]:
     violations: list[Violation] = []
 
     seams, _ = scan_seams()
@@ -409,7 +462,7 @@ def check() -> list[Violation]:
                 )
             )
 
-    registered, published = scan_bus()
+    registered, published = scan_bus(app_root)
     if not published:
         violations.append(
             Violation(
@@ -436,6 +489,22 @@ def check() -> list[Violation]:
                 f"{dead} registered events are never published, ceiling is {DEAD_SUBSCRIPTION_CEILING}",
             )
         )
+
+    direct_publications = scan_direct_bus_publications(app_root)
+    for event_name, files in sorted(direct_publications.items()):
+        if event_name in DIRECT_BUS_EVENT_ALLOWLIST:
+            continue
+        if event_name.startswith(DURABLE_DOMAIN_EVENT_PREFIXES):
+            violations.append(
+                Violation(
+                    "non-transactional-domain-event",
+                    f"{event_name} ({', '.join(sorted(files))})",
+                    (
+                        "critical domain event published directly to event_bus; "
+                        "stage via enqueue_outbox_event inside the DB transaction"
+                    ),
+                )
+            )
     return violations
 
 

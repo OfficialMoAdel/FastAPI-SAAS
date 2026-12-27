@@ -20,7 +20,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, delete, or_, select, text
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, case, delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.exc import IntegrityError
@@ -54,6 +54,8 @@ OUTBOX_DEFAULT_MAX_DURATION_SECONDS = 40.0
 OUTBOX_BASE_RETRY_DELAY_SECONDS = 30
 OUTBOX_MAX_RETRY_DELAY_SECONDS = 3600
 OUTBOX_PUBLISHED_RETENTION_DAYS = 7
+OUTBOX_DEAD_LETTER_RETENTION_DAYS = 30
+OUTBOX_STALE_PENDING_THRESHOLD_SECONDS = 300
 
 # P0-7: Protect live auth/invitation token URLs and secrets persisted inside
 # outbox_events.payload["context"] — encrypted at rest while PENDING, decrypted
@@ -302,6 +304,16 @@ class OutboxDrainResult:
     dead_lettered: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class OutboxHealthSnapshot:
+    """Aggregate backlog and dead-letter health metrics for ``outbox_events``."""
+
+    pending_count: int = 0
+    stale_pending_count: int = 0
+    dead_lettered_count: int = 0
+    oldest_pending_age_seconds: float | None = None
+
+
 def _resolve_outbox_tenant_id(tenant_id: UUID | str | None) -> UUID:
     if isinstance(tenant_id, UUID):
         return tenant_id
@@ -504,20 +516,70 @@ async def drain_outbox_batch(
     )
 
 
-async def purge_published_outbox_events(
+async def get_outbox_health_snapshot(
     db: AsyncSession,
     *,
-    retention_days: int = OUTBOX_PUBLISHED_RETENTION_DAYS,
+    stale_after_seconds: int = OUTBOX_STALE_PENDING_THRESHOLD_SECONDS,
     now: datetime | None = None,
-    batch_size: int = 1000,
-    max_duration_seconds: float = OUTBOX_DEFAULT_MAX_DURATION_SECONDS,
-) -> int:
-    """Delete published outbox rows older than ``retention_days`` in bounded chunks (P0-7 + Wave 2 P2-19)."""
-    if retention_days < 1:
-        raise ValueError("retention_days must be >= 1")
-    effective_batch = max(1, int(batch_size))
+) -> OutboxHealthSnapshot:
+    """Collect single-query aggregate backlog and dead-letter counts for ``outbox_events``."""
+    if stale_after_seconds < 0:
+        raise ValueError("stale_after_seconds must be >= 0")
     current_time = now or datetime.now(UTC)
-    cutoff = current_time - timedelta(days=retention_days)
+    stale_cutoff = current_time - timedelta(seconds=stale_after_seconds)
+
+    stmt = select(
+        func.coalesce(func.sum(case((OutboxEvent.status == OutboxStatus.PENDING.value, 1), else_=0)), 0),
+        func.coalesce(
+            func.sum(
+                case(
+                    (
+                        (OutboxEvent.status == OutboxStatus.PENDING.value)
+                        & (OutboxEvent.next_attempt_at <= stale_cutoff),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        ),
+        func.coalesce(func.sum(case((OutboxEvent.status == OutboxStatus.DEAD_LETTERED.value, 1), else_=0)), 0),
+        func.min(case((OutboxEvent.status == OutboxStatus.PENDING.value, OutboxEvent.created_at), else_=None)),
+    )
+    row = (await db.execute(stmt)).one()
+    pending_count = int(row[0] or 0)
+    stale_pending_count = int(row[1] or 0)
+    dead_lettered_count = int(row[2] or 0)
+    oldest_created = row[3]
+
+    oldest_pending_age_seconds: float | None = None
+    if isinstance(oldest_created, str):
+        oldest_created = datetime.fromisoformat(oldest_created)
+    if isinstance(oldest_created, datetime):
+        if oldest_created.tzinfo is None:
+            oldest_created = oldest_created.replace(tzinfo=UTC)
+        oldest_pending_age_seconds = round(max(0.0, (current_time - oldest_created).total_seconds()), 2)
+
+    return OutboxHealthSnapshot(
+        pending_count=pending_count,
+        stale_pending_count=stale_pending_count,
+        dead_lettered_count=dead_lettered_count,
+        oldest_pending_age_seconds=oldest_pending_age_seconds,
+    )
+
+
+async def _purge_outbox_rows_by_cutoff(
+    db: AsyncSession,
+    *,
+    status: OutboxStatus,
+    cutoff: datetime,
+    batch_size: int,
+    max_duration_seconds: float,
+    use_published_at: bool,
+    log_prefix: str,
+) -> int:
+    """Delete terminal outbox rows matching ``status`` older than ``cutoff`` in bounded chunks."""
+    effective_batch = max(1, int(batch_size))
     deadline = time.monotonic() + max_duration_seconds if max_duration_seconds > 0 else None
 
     total_removed = 0
@@ -525,20 +587,25 @@ async def purge_published_outbox_events(
     while True:
         if batches_run > 0 and deadline is not None and time.monotonic() >= deadline:
             logger.warning(
-                "outbox_purge_time_budget_reached",
+                f"{log_prefix}_time_budget_reached",
                 removed=total_removed,
                 max_duration_seconds=max_duration_seconds,
             )
             break
 
+        age_predicate = (
+            or_(
+                OutboxEvent.published_at < cutoff,
+                (OutboxEvent.published_at.is_(None)) & (OutboxEvent.created_at < cutoff),
+            )
+            if use_published_at
+            else (OutboxEvent.created_at < cutoff)
+        )
         id_stmt = (
             select(OutboxEvent.id)
             .where(
-                OutboxEvent.status == OutboxStatus.PUBLISHED.value,
-                or_(
-                    OutboxEvent.published_at < cutoff,
-                    (OutboxEvent.published_at.is_(None)) & (OutboxEvent.created_at < cutoff),
-                ),
+                OutboxEvent.status == status.value,
+                age_predicate,
             )
             .limit(effective_batch)
         )
@@ -563,7 +630,7 @@ async def purge_published_outbox_events(
         total_removed += removed
         if removed == 0:
             logger.warning(
-                "outbox_purge_zero_rowcount_stopping",
+                f"{log_prefix}_zero_rowcount_stopping",
                 batch_size=len(batch_ids),
                 removed=total_removed,
             )
@@ -573,21 +640,78 @@ async def purge_published_outbox_events(
     return total_removed
 
 
+async def purge_published_outbox_events(
+    db: AsyncSession,
+    *,
+    retention_days: int = OUTBOX_PUBLISHED_RETENTION_DAYS,
+    now: datetime | None = None,
+    batch_size: int = 1000,
+    max_duration_seconds: float = OUTBOX_DEFAULT_MAX_DURATION_SECONDS,
+) -> int:
+    """Delete published outbox rows older than ``retention_days`` in bounded chunks (P0-7 + Wave 2 P2-19)."""
+    if retention_days < 1:
+        raise ValueError("retention_days must be >= 1")
+    current_time = now or datetime.now(UTC)
+    cutoff = current_time - timedelta(days=retention_days)
+    return await _purge_outbox_rows_by_cutoff(
+        db,
+        status=OutboxStatus.PUBLISHED,
+        cutoff=cutoff,
+        batch_size=batch_size,
+        max_duration_seconds=max_duration_seconds,
+        use_published_at=True,
+        log_prefix="outbox_purge",
+    )
+
+
+async def purge_dead_lettered_outbox_events(
+    db: AsyncSession,
+    *,
+    retention_days: int = OUTBOX_DEAD_LETTER_RETENTION_DAYS,
+    now: datetime | None = None,
+    batch_size: int = 1000,
+    max_duration_seconds: float = OUTBOX_DEFAULT_MAX_DURATION_SECONDS,
+) -> int:
+    """Delete dead-lettered outbox rows older than ``retention_days`` in bounded chunks.
+
+    Payloads of dead-lettered rows are scrubbed on transition; bounding retention
+    keeps ``outbox_events`` from growing indefinitely when consumer errors persist.
+    """
+    if retention_days < 1:
+        raise ValueError("retention_days must be >= 1")
+    current_time = now or datetime.now(UTC)
+    cutoff = current_time - timedelta(days=retention_days)
+    return await _purge_outbox_rows_by_cutoff(
+        db,
+        status=OutboxStatus.DEAD_LETTERED,
+        cutoff=cutoff,
+        batch_size=batch_size,
+        max_duration_seconds=max_duration_seconds,
+        use_published_at=False,
+        log_prefix="outbox_dead_letter_purge",
+    )
+
+
 __all__ = [
     "OUTBOX_BASE_RETRY_DELAY_SECONDS",
+    "OUTBOX_DEAD_LETTER_RETENTION_DAYS",
     "OUTBOX_DEFAULT_BATCH_SIZE",
     "OUTBOX_DEFAULT_MAX_ATTEMPTS",
     "OUTBOX_DEFAULT_MAX_DURATION_SECONDS",
     "OUTBOX_MAX_RETRY_DELAY_SECONDS",
     "OUTBOX_PUBLISHED_RETENTION_DAYS",
+    "OUTBOX_STALE_PENDING_THRESHOLD_SECONDS",
     "OutboxDrainResult",
     "OutboxEvent",
-    "OutboxPublisher",
+    "OutboxHealthSnapshot",
     "OutboxStatus",
+    "OutboxPublisher",
     "SYSTEM_TENANT_UUID",
     "drain_outbox_batch",
     "enqueue_outbox_event",
+    "get_outbox_health_snapshot",
     "protect_outbox_payload",
+    "purge_dead_lettered_outbox_events",
     "purge_published_outbox_events",
     "scrub_outbox_payload",
     "unprotect_outbox_payload",

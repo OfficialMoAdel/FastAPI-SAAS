@@ -10,9 +10,12 @@ from urllib.parse import quote
 from uuid import UUID
 
 from src.app.core.events import EventPriority, enqueue_outbox_event, event_bus
+from src.app.core.logger import get_logger
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = get_logger(__name__)
 
 
 def build_frontend_token_url(
@@ -47,8 +50,9 @@ async def request_notification(
 
     When ``db`` is supplied (P4.4.2 / P0-C 42.2), stages an ACID ``OutboxEvent``
     inside the caller's open transaction so the notification cannot be lost if
-    Redis is down or if the transaction rolls back. When ``db`` is omitted,
-    publishes directly to ``event_bus`` for backward compatibility.
+    Redis is down or if the transaction rolls back. Production callers MUST
+    supply ``db``; omitting ``db`` falls back to direct ``event_bus.publish``
+    for legacy compatibility and emits a structured warning.
     """
     payload: dict[str, Any] = {
         "to_email": to_email,
@@ -72,6 +76,11 @@ async def request_notification(
             idempotency_key=idempotency_key,
         )
         return
+    logger.warning(
+        "notification_dispatched_without_outbox",
+        template_name=template_name,
+        tenant_id=payload["tenant_id"],
+    )
     await event_bus.publish("notification.request", payload, priority=effective_priority)
 
 

@@ -126,6 +126,26 @@ class TestRequestNotification:
         assert payload["tenant_id"] == str(tenant_id)
         assert payload["user_id"] == 42
 
+    @pytest.mark.asyncio
+    @patch("src.app.core.events.notifications.logger")
+    @patch("src.app.core.events.notifications.event_bus.publish", new_callable=AsyncMock)
+    async def test_request_notification_without_db_emits_warning(self, mock_publish, mock_logger) -> None:
+        """Omitting db falls back to event_bus and emits notification_dispatched_without_outbox warning."""
+        tenant_id = uuid4()
+        await request_notification(
+            to_email="warn@example.com",
+            template_name="welcome",
+            context={"name": "Bob"},
+            tenant_id=tenant_id,
+        )
+
+        mock_logger.warning.assert_called_once_with(
+            "notification_dispatched_without_outbox",
+            template_name="welcome",
+            tenant_id=str(tenant_id),
+        )
+        mock_publish.assert_awaited_once()
+
 
 class TestHandleNotificationRequestEventOutbox:
     """Tests for handle_notification_request_event transactional outbox handling."""

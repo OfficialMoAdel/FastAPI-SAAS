@@ -278,6 +278,97 @@ class TestUserServiceCreate:
             # Password hash should NOT have been called
             mock_hash.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_create_stages_user_created_outbox_before_commit_and_verifies_after(
+        self, user_service, mock_db, mock_user_create
+    ):
+        """user.created is staged inside the same transaction before commit and email verification runs post-commit."""
+        from src.app.core.events import EventPriority
+
+        tenant_id = uuid.uuid4()
+        order: list[str] = []
+
+        mock_dup_check = MagicMock()
+        mock_dup_check.scalar.return_value = None
+
+        created_user = MagicMock()
+        created_user.id = 101
+        created_user.username = mock_user_create.username
+        created_user.email = mock_user_create.email
+        created_user.tenant_id = tenant_id
+        mock_reread = MagicMock()
+        mock_reread.scalar_one_or_none.return_value = created_user
+        mock_db.execute = AsyncMock(side_effect=[mock_dup_check, mock_reread])
+
+        async def _flush() -> None:
+            order.append("flush")
+
+        async def _commit() -> None:
+            order.append("commit")
+
+        async def _enqueue(db, **kwargs) -> None:
+            assert db is mock_db
+            assert kwargs["event_name"] == "user.created"
+            assert kwargs["tenant_id"] == tenant_id
+            assert kwargs["priority"] == EventPriority.NORMAL
+            assert kwargs["payload"] == {
+                "user_id": 101,
+                "email": mock_user_create.email,
+                "username": mock_user_create.username,
+                "tenant_id": str(tenant_id),
+            }
+            order.append("enqueue")
+
+        async def _verify(email: str) -> None:
+            assert email == mock_user_create.email
+            order.append("verify")
+
+        mock_db.flush = AsyncMock(side_effect=_flush)
+        mock_db.commit = AsyncMock(side_effect=_commit)
+
+        with (
+            patch.object(user_service.crud, "create", new_callable=AsyncMock, return_value=None),
+            patch("src.app.modules.users.service.get_current_tenant", return_value=MagicMock(id=tenant_id)),
+            patch("src.app.modules.users.service.get_password_hash", new_callable=AsyncMock, return_value="hash"),
+            patch(
+                "src.app.modules.users.service.enqueue_outbox_event",
+                new_callable=AsyncMock,
+                side_effect=_enqueue,
+            ) as mock_enqueue,
+        ):
+            result = await user_service.create(mock_user_create, email_verifier=_verify)
+
+        assert result is created_user
+        mock_enqueue.assert_awaited_once()
+        assert order == ["flush", "enqueue", "commit", "verify"]
+
+    @pytest.mark.asyncio
+    async def test_create_integrity_error_rolls_back_without_staging_outbox(
+        self, user_service, mock_db, mock_user_create
+    ):
+        """A unique-constraint race during create rolls back without staging user.created in outbox."""
+        from sqlalchemy.exc import IntegrityError
+
+        mock_dup_check = MagicMock()
+        mock_dup_check.scalar.return_value = None
+        mock_db.execute = AsyncMock(return_value=mock_dup_check)
+        mock_db.flush = AsyncMock(
+            side_effect=IntegrityError("INSERT", {}, Exception("duplicate key uq_user_email_tenant"))
+        )
+
+        with (
+            patch.object(user_service.crud, "create", new_callable=AsyncMock, return_value=None),
+            patch("src.app.modules.users.service.get_current_tenant", return_value=MagicMock(id=uuid.uuid4())),
+            patch("src.app.modules.users.service.get_password_hash", new_callable=AsyncMock, return_value="hash"),
+            patch("src.app.modules.users.service.enqueue_outbox_event", new_callable=AsyncMock) as mock_enqueue,
+        ):
+            with pytest.raises(DuplicateError):
+                await user_service.create(mock_user_create)
+
+        mock_db.rollback.assert_awaited_once()
+        mock_db.commit.assert_not_awaited()
+        mock_enqueue.assert_not_awaited()
+
 
 class TestUserServiceGet:
     """Tests for user retrieval logic.

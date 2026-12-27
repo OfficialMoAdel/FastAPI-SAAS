@@ -57,9 +57,12 @@ from .bus import EventBus, event_bus, reset_event_bus  # noqa: E402,F401
 from .outbox import (  # noqa: E402,F401
     OutboxDrainResult,
     OutboxEvent,
+    OutboxHealthSnapshot,
     OutboxStatus,
     drain_outbox_batch,
     enqueue_outbox_event,
+    get_outbox_health_snapshot,
+    purge_dead_lettered_outbox_events,
     purge_published_outbox_events,
 )
 from .priority import EventPriority  # noqa: E402,F401

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, cast
+from uuid import UUID
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -16,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from src.app.core.db.scoped import execute_scoped
-from src.app.core.events import EventPriority, event_bus
+from src.app.core.events import EventPriority, enqueue_outbox_event
 from src.app.core.logger import get_logger
 from src.app.core.principal import AuthenticatedUser
 from src.app.core.security import get_password_hash
@@ -237,12 +238,11 @@ class UserService:
 
         try:
             # B8/H-7-advisory: FastCRUD.create without schema_to_select returns
-            # None (fastcrud 0.20.1 execution.py), so the old `cast(User, ...)` +
-            # `result.id` deref 500'd every registration. Commit-then-read:
-            # create(commit=False), commit, then read back the real ORM row
-            # for the payload and `-> User` contract.
+            # None (fastcrud 0.20.1 execution.py). Flush inside the open
+            # transaction so unique-constraint races surface before staging the
+            # outbox row and we can read back the ORM row for the payload.
             await self.crud.create(db=self.db, object=user_internal, commit=False)
-            await self.db.commit()
+            await self.db.flush()
             # P2-4 (22.4) + P1 (R1-74): Match BOTH email AND username (plus
             # User.tenant_id when known via user_internal) without adding an
             # impossible ``User.tenant_id.is_(None)`` clause on a NOT NULL column.
@@ -263,18 +263,36 @@ class UserService:
             read_result = await execute_scoped(read_stmt, db=self.db, model=User, scope=scope)
             result: User | None = read_result.scalar_one_or_none()
             if result is None:
-                raise RuntimeError("User row unreadable immediately after successful commit")
+                raise RuntimeError("User row unreadable immediately after flush")
 
-            # SECURITY FIX: publish event ONLY after successful commit.
-            # Capture result data before commit (may expire after flush).
-            user_event_payload = {
-                "user_id": result.id,
-                "email": result.email,
-                "username": result.username,
-                "tenant_id": str(result.tenant_id),
-            }
+            # Stage user.created inside the SAME transaction as the user INSERT
+            # via PostgreSQL transactional outbox (matching update/delete), so a
+            # Redis outage or post-commit crash never drops the event and a
+            # rollback never emits a phantom event.
+            raw_tenant_id = getattr(result, "tenant_id", None)
+            event_tenant_id: UUID | str | None = (
+                raw_tenant_id
+                if isinstance(raw_tenant_id, (UUID, str))
+                else (tenant.id if tenant is not None else None)
+            )
+            if event_tenant_id is not None:
+                user_event_payload = {
+                    "user_id": result.id,
+                    "email": result.email,
+                    "username": result.username,
+                    "tenant_id": str(event_tenant_id),
+                }
+                await enqueue_outbox_event(
+                    self.db,
+                    event_name="user.created",
+                    payload=user_event_payload,
+                    tenant_id=event_tenant_id,
+                    priority=EventPriority.NORMAL,
+                )
 
-            # M22: send verification email on registration.
+            await self.db.commit()
+
+            # M22: send verification email after the user row commits.
             # Decoupled via injected email_verifier (PR-10): routers inject it,
             # UserService no longer imports AuthService directly.
             if email_verifier is not None:
@@ -286,17 +304,6 @@ class UserService:
                         error=str(email_err),
                         user_id=result.id,
                     )
-
-            # Fire-and-forget task publishing the event from async context.
-            # R2-17: `create_safe_task` already installs the ONE failure handler;
-            # a second done-callback here logged every failure twice. The action
-            # name travels through `log_context` instead.
-            from src.app.core.utils.background_task import create_safe_task
-
-            create_safe_task(
-                event_bus.publish("user.created", user_event_payload, priority=EventPriority.NORMAL),
-                log_context={"action": "user.created"},
-            )
 
         except IntegrityError as e:
             # Race: duplicate created between check and insert.
@@ -596,8 +603,6 @@ class UserService:
         # transaction via transactional outbox before commit.
         tenant_id_val = get_user_attr(db_user, "tenant_id")
         if tenant_id_val is not None:
-            from src.app.core.events import EventPriority, enqueue_outbox_event
-
             await enqueue_outbox_event(
                 self.db,
                 event_name="user.updated",
@@ -730,8 +735,6 @@ class UserService:
         # above commits atomically with the seam's bump.
         # P0-C (42.1): Stage user.deleted business webhook event atomically via outbox.
         if user_tenant_id is not None:
-            from src.app.core.events import EventPriority, enqueue_outbox_event
-
             await enqueue_outbox_event(
                 self.db,
                 event_name="user.deleted",
