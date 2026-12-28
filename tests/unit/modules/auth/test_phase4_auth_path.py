@@ -228,13 +228,34 @@ class TestTheRejectedCutsStayRejected:
     """F-13 Cuts 3/4 were measured and rejected. Record the measurements."""
 
     def test_model_validate_is_faster_than_model_construct(self) -> None:
-        payload = _auth_payload()
         import timeit
 
-        validate = min(timeit.repeat(lambda: UserAuthInfo.model_validate(payload), number=2000, repeat=3))
-        construct = min(timeit.repeat(lambda: UserAuthInfo.model_construct(**payload), number=2000, repeat=3))
+        payload = _auth_payload()
+        number = 2000
+        rounds = 9
+
+        # Warm up both code paths so cold caches/allocations do not skew round 0.
+        for _ in range(200):
+            UserAuthInfo.model_validate(payload)
+            UserAuthInfo.model_construct(**payload)
+
+        # Interleave A/B and B/A rounds so a transient host CPU spike cannot
+        # inflate all samples of one arm while leaving the other unaffected.
+        validate_samples: list[float] = []
+        construct_samples: list[float] = []
+        for idx in range(rounds):
+            if idx % 2 == 0:
+                validate_samples.append(timeit.timeit(lambda: UserAuthInfo.model_validate(payload), number=number))
+                construct_samples.append(timeit.timeit(lambda: UserAuthInfo.model_construct(**payload), number=number))
+            else:
+                construct_samples.append(timeit.timeit(lambda: UserAuthInfo.model_construct(**payload), number=number))
+                validate_samples.append(timeit.timeit(lambda: UserAuthInfo.model_validate(payload), number=number))
+
+        validate = min(validate_samples)
+        construct = min(construct_samples)
         assert validate <= construct, (
-            "Cut 3 assumed model_construct was cheaper; if that ever flips, re-open F-13 Cut 3"
+            "Cut 3 assumed model_construct was cheaper; if that ever flips, re-open F-13 Cut 3 "
+            f"(validate={validate / number * 1e6:.2f}us, construct={construct / number * 1e6:.2f}us)"
         )
 
     def test_authenticated_user_cannot_take_the_model_directly(self) -> None:
