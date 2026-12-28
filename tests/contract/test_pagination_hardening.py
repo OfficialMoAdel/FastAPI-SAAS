@@ -204,3 +204,15 @@ async def test_phase4_keyset_endpoints_serve_200_and_reject_bad_cursors_with_422
     )
     assert oversized.status_code == 422
     assert oversized.json()["error"]["code"] == "VALIDATION_ERROR"
+
+
+@pytest.mark.parametrize("path", ["/api/v1/notifications", "/api/v1/notifications/keyset"])
+async def test_notifications_list_endpoints_reject_invalid_status_enum_with_422(
+    async_client: AsyncClient,
+    superuser_token_headers: dict[str, str],
+    path: str,
+) -> None:
+    """F-23 regression: invalid status query values fail validation with 422 instead of 200 empty."""
+    resp = await async_client.get(path, params={"status": "not-a-valid-status"}, headers=superuser_token_headers)
+    assert resp.status_code == 422
+    assert resp.json()["error"]["code"] == "VALIDATION_ERROR"

@@ -202,3 +202,64 @@ def test_get_base_service_factory() -> None:
     service = factory(db)
     assert isinstance(service, BaseService)
     assert service.model is PasskeyCredential
+
+
+async def test_get_multi_and_get_multi_joined_reject_offset_above_max_offset() -> None:
+    """F-18 regression: BaseService.get_multi and get_multi_joined enforce MAX_OFFSET."""
+    import pytest
+
+    from src.app.core.pagination import MAX_OFFSET, MAX_PER_PAGE
+    from src.app.shared.exceptions import UnprocessableRequestError
+
+    service, db = _make_service()
+    db.execute = AsyncMock()
+    overflow_page = (MAX_OFFSET // MAX_PER_PAGE) + 2
+
+    with pytest.raises(UnprocessableRequestError, match="exceeds"):
+        await service.get_multi(page=overflow_page, per_page=MAX_PER_PAGE)
+
+    with pytest.raises(UnprocessableRequestError, match="exceeds"):
+        await service.get_multi(page=overflow_page, per_page=MAX_PER_PAGE, eager_loads=["user"])
+
+    with pytest.raises(UnprocessableRequestError, match="exceeds"):
+        await service.get_multi_joined(page=overflow_page, per_page=MAX_PER_PAGE)
+
+    service.crud.get_multi.assert_not_awaited()
+    service.crud.get_multi_joined.assert_not_awaited()
+    db.execute.assert_not_awaited()
+
+
+async def test_get_multi_eager_loads_applies_deterministic_pk_ordering() -> None:
+    """F-18 regression: eager_loads branch applies PK fallback and PK tie-breaker ordering."""
+    import uuid
+
+    from sqlalchemy.dialects import postgresql
+
+    from src.app.core.tenancy.context import TenantContext, clear_tenant_context, set_current_tenant
+
+    service, db = _make_service()
+    db.execute.return_value = MagicMock()
+    db.execute.return_value.scalars.return_value.unique.return_value.all.return_value = []
+
+    clear_tenant_context()
+    set_current_tenant(
+        TenantContext(tenant_id=uuid.uuid4(), tenant_slug="acme", tenant_name="Acme", is_active=True)
+    )
+    try:
+        await service.get_multi(page=1, per_page=10, eager_loads=["user"])
+        default_stmt = db.execute.await_args.args[0]
+        default_sql = str(default_stmt.compile(dialect=postgresql.dialect()))
+        assert "ORDER BY passkey_credentials.id ASC" in default_sql
+
+        await service.get_multi(
+            page=1,
+            per_page=10,
+            eager_loads=["user"],
+            sort_columns=["created_at"],
+            sort_orders=["desc"],
+        )
+        tied_stmt = db.execute.await_args.args[0]
+        tied_sql = str(tied_stmt.compile(dialect=postgresql.dialect()))
+        assert "ORDER BY passkey_credentials.created_at DESC, passkey_credentials.id DESC" in tied_sql
+    finally:
+        clear_tenant_context()

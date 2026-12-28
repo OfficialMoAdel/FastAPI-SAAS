@@ -579,19 +579,22 @@ class TestIdempotencyGuardAdapter:
                     )
             on_committed.assert_not_awaited()
 
-            # Pattern B lock loss -> returns validated result with Idempotency-Key header
+            # Pattern B lock loss -> returns validated result, invokes on_committed (F-08), sets header
             resp_b = Response()
+            on_committed_b = AsyncMock()
             guard_b = IdempotencyGuard(request=_make_request(), response=resp_b, ctx=ctx, header_key="lost-b")
             with patch.object(guard_b._store, "complete", new=AsyncMock(return_value=False)):
                 result_b = await guard_b.execute(
                     lambda: asyncio.sleep(0, result={"itemId": 2, "name": "B"}),
                     status_code=200,
                     response_model=_AliasedOut,
+                    on_committed=on_committed_b,
                     allow_external_overflow_sentinel=True,
                 )
             assert isinstance(result_b, _AliasedOut)
             assert result_b.item_id == 2
             assert resp_b.headers["Idempotency-Key"] == "lost-b"
+            on_committed_b.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_resolve_key_with_legacy_fallback_all_branches(
@@ -689,3 +692,77 @@ class TestIdempotencyGuardAdapter:
         async with idem_session_factory() as db:
             with pytest.raises(ValueError, match="max_batches"):
                 await IdempotencyStore.purge_expired(db, max_batches=None, max_duration_seconds=0.0)
+
+    @pytest.mark.asyncio
+    async def test_purge_expired_does_not_delete_row_reclaimed_between_select_and_delete(
+        self, idem_session_factory
+    ) -> None:
+        """F-01 regression: _cas_reset_expired reuses the row PK; purge DELETE must re-check expires_at."""
+        t0 = datetime(2026, 12, 27, 10, 0, 0, tzinfo=UTC)
+        t_purge = t0 + timedelta(seconds=120)
+        scope = _make_scope(key="reclaimed-race-key")
+
+        async with idem_session_factory() as seed_db:
+            seed_store = IdempotencyStore(seed_db)
+            initial = await seed_store.acquire(
+                scope,
+                request_hash="1" * 64,
+                ttl_seconds=60,
+                lock_timeout_seconds=60,
+                now=t0,
+            )
+            assert await seed_store.complete(
+                record_id=initial.record_id,
+                lock_token=initial.lock_token or "",
+                status_code=201,
+                body={"v": 1},
+                now=t0,
+            )
+
+        reclaimed_outcome = None
+        async with idem_session_factory() as purge_db:
+            real_execute = purge_db.execute
+            call_count = 0
+
+            async def _execute_with_concurrent_reclaim(stmt, *args, **kwargs):
+                nonlocal call_count, reclaimed_outcome
+                call_count += 1
+                res = await real_execute(stmt, *args, **kwargs)
+                if call_count == 1:
+                    # Immediately after SELECT id returns the expired row, a live request
+                    # reclaims the same row in-place via _cas_reset_expired() before DELETE runs.
+                    async with idem_session_factory() as live_db:
+                        live_store = IdempotencyStore(live_db)
+                        reclaimed_outcome = await live_store.acquire(
+                            scope,
+                            request_hash="2" * 64,
+                            ttl_seconds=300,
+                            lock_timeout_seconds=60,
+                            now=t_purge,
+                        )
+                return res
+
+            purge_db.execute = _execute_with_concurrent_reclaim  # type: ignore[method-assign]
+            removed = await IdempotencyStore.purge_expired(
+                purge_db,
+                batch_size=10,
+                max_batches=5,
+                max_duration_seconds=30.0,
+                now=t_purge,
+            )
+
+        assert reclaimed_outcome is not None
+        assert reclaimed_outcome.state == ClaimState.ACQUIRED
+        assert reclaimed_outcome.record_id == initial.record_id
+        assert removed == 0
+
+        async with idem_session_factory() as verify_db:
+            verify_store = IdempotencyStore(verify_db)
+            completed = await verify_store.complete(
+                record_id=reclaimed_outcome.record_id,
+                lock_token=reclaimed_outcome.lock_token or "",
+                status_code=201,
+                body={"v": 2},
+                now=t_purge,
+            )
+            assert completed is True

@@ -508,14 +508,34 @@ class TestIdempotencyCheckoutPatternB:
             assert "Idempotency-Key" not in r_empty.headers
             assert await _count_rows(sf, IdempotencyKey) == before_rows
 
-            # 6. IDEMPOTENCY_ENABLED=False passes through untouched (no regex rejection, no key rewriting)
+            # 6. IDEMPOTENCY_ENABLED=False skips DB replay caching and strict regex rejection,
+            #    while still isolating caller-supplied Stripe keys by tenant/actor/route (F-02).
+            from src.app.core.idempotency.hashing import derive_external_idempotency_key
+
             monkeypatch.setattr(settings.idempotency, "IDEMPOTENCY_ENABLED", False)
             r_disabled = await client.post(
                 "/api/v1/billing/checkout",
                 json={**base_checkout, "idempotency_key": "legacy key with spaces"},
             )
             assert r_disabled.status_code == 200
-            assert seen_stripe_keys[-1] == "legacy key with spaces"
+            expected_disabled_key = derive_external_idempotency_key(
+                prefix="co",
+                tenant_id=idem_contract_env.ids["tenant_a"],
+                user_id=state["user_id"],
+                http_method="POST",
+                route_path="/api/v1/billing/checkout",
+                key="legacy key with spaces",
+            )
+            assert seen_stripe_keys[-1] == expected_disabled_key
+            assert seen_stripe_keys[-1] != "legacy key with spaces"
+            assert await _count_rows(sf, IdempotencyKey) == before_rows
+
+            r_disabled_blank = await client.post(
+                "/api/v1/billing/checkout",
+                json={**base_checkout, "idempotency_key": "   "},
+            )
+            assert r_disabled_blank.status_code == 200
+            assert seen_stripe_keys[-1] is None
             assert await _count_rows(sf, IdempotencyKey) == before_rows
 
 

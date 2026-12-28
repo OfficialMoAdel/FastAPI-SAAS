@@ -544,3 +544,44 @@ async def test_stream_export_emits_sentinel_on_shutdown_drain(
 
     result.close.assert_awaited_once_with()
 
+
+@pytest.mark.asyncio
+async def test_stream_export_wakes_immediately_while_blocked_on_cursor_during_shutdown(
+    export_service, mock_db, sample_tenant, export_rows
+) -> None:
+    """F-12 regression: shutdown event wakes a blocked server-side cursor mid-fetch."""
+    from src.app.core.shutdown import mark_draining
+
+    first_yielded = asyncio.Event()
+    never_resolves = asyncio.Event()
+    result = mock_export_result(mock_db, export_rows)
+
+    async def slow_cursor() -> AsyncGenerator[SimpleNamespace]:
+        yield export_rows[0]
+        first_yielded.set()
+        await never_resolves.wait()
+        yield export_rows[1]  # pragma: no cover
+
+    result.scalars.side_effect = slow_cursor
+    chunks = await export_service.stream_export(
+        AuditExportCriteria(tenant_id=sample_tenant, format="jsonl"),
+        actor=7,
+    )
+
+    collected: list[bytes] = []
+
+    async def _consume() -> None:
+        async for chunk in chunks:
+            collected.append(chunk)
+
+    consumer = asyncio.create_task(_consume())
+    await asyncio.wait_for(first_yielded.wait(), timeout=1.0)
+    await asyncio.sleep(0.02)
+    mark_draining()
+    await asyncio.wait_for(consumer, timeout=1.0)
+
+    lines = [json.loads(line) for line in b"".join(collected).decode("utf-8").splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert lines[-1] == {"_export_error": True, "reason": "server_shutdown"}
+    result.close.assert_awaited_once_with()
+

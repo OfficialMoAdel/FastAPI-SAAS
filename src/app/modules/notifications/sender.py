@@ -264,7 +264,7 @@ async def list_notifications(
     tenant_id: UUID,
     *,
     user_id: int | None = None,
-    status: str | None = None,
+    status: NotificationStatus | str | None = None,
     start_date: datetime | None = None,
     end_date: datetime | None = None,
     limit: int = 50,
@@ -276,13 +276,13 @@ async def list_notifications(
     query = select(Notification, total_col)
 
     enum_status = None
-    if status:
+    if status is not None and status != "":
         try:
-            enum_status = NotificationStatus(status)
+            enum_status = status if isinstance(status, NotificationStatus) else NotificationStatus(status)
             query = query.where(Notification.status == enum_status)
         except ValueError:
             return 0, []
-    if user_id:
+    if user_id is not None:
         query = query.where(Notification.user_id == user_id)
     if start_date:
         query = query.where(Notification.created_at >= start_date)
@@ -303,7 +303,7 @@ async def list_notifications(
         return 0, []
 
     count_query = select(func.count()).select_from(Notification)
-    if user_id:
+    if user_id is not None:
         count_query = count_query.where(Notification.user_id == user_id)
     if enum_status is not None:
         count_query = count_query.where(Notification.status == enum_status)
@@ -325,7 +325,7 @@ async def list_notifications_keyset(
     tenant_id: UUID,
     *,
     user_id: int | None = None,
-    status: str | None = None,
+    status: NotificationStatus | str | None = None,
     start_date: datetime | None = None,
     end_date: datetime | None = None,
     cursor: str | None = None,
@@ -335,9 +335,9 @@ async def list_notifications_keyset(
     validate_offset_limit(0, limit)
     query = select(Notification)
 
-    if status:
+    if status is not None and status != "":
         try:
-            enum_status = NotificationStatus(status)
+            enum_status = status if isinstance(status, NotificationStatus) else NotificationStatus(status)
             query = query.where(Notification.status == enum_status)
         except ValueError:
             if cursor is not None:
@@ -348,7 +348,7 @@ async def list_notifications_keyset(
                 get_created_at=lambda n: n.created_at,
                 get_id=lambda n: n.id,
             )
-    if user_id:
+    if user_id is not None:
         query = query.where(Notification.user_id == user_id)
     if start_date:
         query = query.where(Notification.created_at >= start_date)

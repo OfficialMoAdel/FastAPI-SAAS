@@ -168,6 +168,34 @@ class BaseService(Generic[T, ReadSchemaT]):
         async with self._guard():
             return await self._read(id)
 
+    def _apply_eager_order_by(
+        self,
+        query: Any,
+        sort_columns: list[str] | None,
+        sort_orders: list[str] | None,
+    ) -> Any:
+        """Apply validated ORDER BY clauses plus deterministic PK tie-breaker/fallback."""
+        pk_cols = _resolve_model_pk_columns(self.model)
+        if sort_columns:
+            if sort_orders and len(sort_orders) != len(sort_columns):
+                raise ValidationError("sort_orders must have the same length as sort_columns")
+            orders = sort_orders if sort_orders else ["asc"] * len(sort_columns)
+            for col, order in zip(sort_columns, orders, strict=True):
+                if not hasattr(self.model, col):
+                    raise ValidationError(f"Unknown sort column '{col}' on {self.model.__name__}")
+                attr = getattr(self.model, col)
+                query = query.order_by(attr.desc() if order == "desc" else attr.asc())
+            tie_order = orders[-1] if orders else "asc"
+            for pk_col in pk_cols:
+                if pk_col not in sort_columns and hasattr(self.model, pk_col):
+                    pk_attr = getattr(self.model, pk_col)
+                    query = query.order_by(pk_attr.desc() if tie_order == "desc" else pk_attr.asc())
+            return query
+        for pk_col in pk_cols:
+            if hasattr(self.model, pk_col):
+                query = query.order_by(getattr(self.model, pk_col).asc())
+        return query
+
     async def get_multi(
         self,
         page: int = 1,
@@ -200,6 +228,7 @@ class BaseService(Generic[T, ReadSchemaT]):
             get_logger(__name__).warning("per_page_clamped", requested=per_page, clamped=MAX_PER_PAGE)
             per_page = MAX_PER_PAGE
         offset = max(0, (page - 1) * per_page)
+        validate_offset_limit(offset, per_page)
         _SENSITIVE_COLS = {"hashed_password", "password", "secret", "api_key"}
         # Normalize BOTH sort kwargs once, before either branch. The input may
         # legally be a bare string (``str | list[str] | None``), and iterating
@@ -242,16 +271,8 @@ class BaseService(Generic[T, ReadSchemaT]):
                     raise ValidationError(f"Unknown filter column '{key}' on {self.model.__name__}")
                 query = query.filter(getattr(self.model, key) == value)
 
-            # Apply sorting via direct SQLAlchemy order_by
-            if sort_columns:
-                if sort_orders and len(sort_orders) != len(sort_columns):
-                    raise ValidationError("sort_orders must have the same length as sort_columns")
-                orders = sort_orders if sort_orders else ["asc"] * len(sort_columns)
-                for col, order in zip(sort_columns, orders, strict=True):
-                    if not hasattr(self.model, col):
-                        raise ValidationError(f"Unknown sort column '{col}' on {self.model.__name__}")
-                    attr = getattr(self.model, col)
-                    query = query.order_by(attr.desc() if order == "desc" else attr.asc())
+            # Apply sorting via direct SQLAlchemy order_by with deterministic PK tie-breaker/fallback
+            query = self._apply_eager_order_by(query, sort_columns, sort_orders)
 
             for relationship in eager_loads:
                 if not hasattr(self.model, relationship):
@@ -332,6 +353,7 @@ class BaseService(Generic[T, ReadSchemaT]):
         if per_page > MAX_PER_PAGE:
             per_page = MAX_PER_PAGE
         offset = max(0, (page - 1) * per_page)
+        validate_offset_limit(offset, per_page)
         async with self._guard():
             result = await self.crud.get_multi_joined(
                 db=self.db,
@@ -444,6 +466,28 @@ class BaseService(Generic[T, ReadSchemaT]):
 _PAGE_TOTAL_LABEL = "__page_total"
 
 
+def _resolve_model_pk_columns(model_cls: Any) -> list[str]:
+    """Return mapped ORM attribute keys for a SQLAlchemy model's primary key columns.
+
+    Inspects ``__table__`` via ``isinstance(..., Table)`` rather than ``hasattr(model, "id")``
+    so MagicMock models in unit tests are left untouched.
+    """
+    table = getattr(model_cls, "__table__", None)
+    if not isinstance(table, Table):
+        return []
+    mapper = getattr(model_cls, "__mapper__", None)
+    pk_cols: list[str] = []
+    for col in table.primary_key.columns:
+        if mapper is not None:
+            try:
+                pk_cols.append(mapper.get_property_by_column(col).key)
+                continue
+            except (UnmappedColumnError, KeyError, AttributeError):
+                pass
+        pk_cols.append(col.key)
+    return pk_cols
+
+
 async def fetch_page_with_total(
     crud: FastCRUD,
     db: AsyncSession,
@@ -484,22 +528,10 @@ async def fetch_page_with_total(
     effective_sort_columns = sort_columns
     effective_sort_orders = sort_orders
     if effective_sort_columns is None:
-        model_cls = getattr(crud, "model", None)
-        table = getattr(model_cls, "__table__", None)
-        if isinstance(table, Table):
-            mapper = getattr(model_cls, "__mapper__", None)
-            pk_cols: list[str] = []
-            for col in table.primary_key.columns:
-                if mapper is not None:
-                    try:
-                        pk_cols.append(mapper.get_property_by_column(col).key)
-                        continue
-                    except (UnmappedColumnError, KeyError, AttributeError):
-                        pass
-                pk_cols.append(col.key)
-            if pk_cols:
-                effective_sort_columns = pk_cols
-                effective_sort_orders = ["asc"] * len(pk_cols)
+        pk_cols = _resolve_model_pk_columns(getattr(crud, "model", None))
+        if pk_cols:
+            effective_sort_columns = pk_cols
+            effective_sort_orders = ["asc"] * len(pk_cols)
     # The isinstance probe is load-bearing polymorphism, not a sniff to kill:
     # test_windowed_pagination pins parity where a plain FastCRUD over a
     # tenant-column table reads UNSCOPED. The CRUD class chooses the contract.

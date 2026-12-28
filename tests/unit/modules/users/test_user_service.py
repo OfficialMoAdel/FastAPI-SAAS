@@ -369,6 +369,83 @@ class TestUserServiceCreate:
         mock_db.commit.assert_not_awaited()
         mock_enqueue.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_create_non_duplicate_errors_roll_back_and_post_commit_verifier_is_isolated(
+        self, user_service, mock_db, mock_user_create
+    ):
+        """F-04 regression: FK/other IntegrityError and outbox errors roll back; post-commit verifier does not."""
+        from sqlalchemy.exc import IntegrityError
+
+        from src.app.shared.exceptions import ServiceUnavailableError
+
+        # 1. Non-unique IntegrityError (e.g. FK violation) rolls back and re-raises IntegrityError.
+        mock_dup_check = MagicMock()
+        mock_dup_check.scalar.return_value = None
+        mock_db.execute = AsyncMock(return_value=mock_dup_check)
+        mock_db.flush = AsyncMock(side_effect=IntegrityError("INSERT", {}, Exception("foreign key violation")))
+        mock_db.rollback = AsyncMock()
+        mock_db.commit = AsyncMock()
+        verifier = AsyncMock()
+
+        with (
+            patch.object(user_service.crud, "create", new_callable=AsyncMock, return_value=None),
+            patch("src.app.modules.users.service.get_current_tenant", return_value=MagicMock(id=uuid.uuid4())),
+            patch("src.app.modules.users.service.get_password_hash", new_callable=AsyncMock, return_value="hash"),
+        ):
+            with pytest.raises(IntegrityError):
+                await user_service.create(mock_user_create, email_verifier=verifier)
+
+        mock_db.rollback.assert_awaited_once()
+        mock_db.commit.assert_not_awaited()
+        verifier.assert_not_awaited()
+
+        # 2. Failure during enqueue_outbox_event (e.g. encryption unavailable) rolls back cleanly.
+        tenant_id = uuid.uuid4()
+        created_user = MagicMock(
+            id=202, username=mock_user_create.username, email=mock_user_create.email, tenant_id=tenant_id
+        )
+        mock_reread = MagicMock()
+        mock_reread.scalar_one_or_none.return_value = created_user
+        mock_db.execute = AsyncMock(side_effect=[mock_dup_check, mock_reread])
+        mock_db.flush = AsyncMock()
+        mock_db.rollback = AsyncMock()
+        mock_db.commit = AsyncMock()
+
+        with (
+            patch.object(user_service.crud, "create", new_callable=AsyncMock, return_value=None),
+            patch("src.app.modules.users.service.get_current_tenant", return_value=MagicMock(id=tenant_id)),
+            patch("src.app.modules.users.service.get_password_hash", new_callable=AsyncMock, return_value="hash"),
+            patch(
+                "src.app.modules.users.service.enqueue_outbox_event",
+                new_callable=AsyncMock,
+                side_effect=ServiceUnavailableError("encryption down"),
+            ),
+        ):
+            with pytest.raises(ServiceUnavailableError):
+                await user_service.create(mock_user_create, email_verifier=verifier)
+
+        mock_db.rollback.assert_awaited_once()
+        mock_db.commit.assert_not_awaited()
+        verifier.assert_not_awaited()
+
+        # 3. Post-commit verifier failure (even IntegrityError) must NOT roll back the committed user.
+        mock_db.execute = AsyncMock(side_effect=[mock_dup_check, mock_reread])
+        mock_db.rollback = AsyncMock()
+        mock_db.commit = AsyncMock()
+        failing_verifier = AsyncMock(side_effect=IntegrityError("VERIFIER", {}, Exception("uq_user_email_tenant")))
+
+        with (
+            patch.object(user_service.crud, "create", new_callable=AsyncMock, return_value=None),
+            patch("src.app.modules.users.service.get_current_tenant", return_value=MagicMock(id=tenant_id)),
+            patch("src.app.modules.users.service.get_password_hash", new_callable=AsyncMock, return_value="hash"),
+            patch("src.app.modules.users.service.enqueue_outbox_event", new_callable=AsyncMock),
+        ):
+            result = await user_service.create(mock_user_create, email_verifier=failing_verifier)
+
+        assert result is created_user
+        mock_db.commit.assert_awaited_once()
+        mock_db.rollback.assert_not_awaited()
+
 
 class TestUserServiceGet:
     """Tests for user retrieval logic.

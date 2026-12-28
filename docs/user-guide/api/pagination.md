@@ -191,7 +191,7 @@ return build_keyset_response(
 * **SQL row-value seek:** `keyset_pagination_clause` emits `(created_at, id) < (:c, :i)` for a single composite B-Tree seek on `(tenant_id, created_at DESC, id DESC)`.
 * **`NOT NULL` requirement:** Both `created_at` and `id` MUST be `nullable=False`; SQL row-value comparison against `NULL` evaluates to `UNKNOWN` and silently drops rows.
 * **Centralized 422 validation:** `cursor_pagination_dependency(id_type=...)` enforces `MAX_CURSOR_LENGTH` (`256`), strict URL-safe base64, ISO timestamp parsing, and `UUID` / signed `int64` coercion before the service runs — malformed or wrong-table cursors return `422`, never `500`.
-* **`has_next` contract:** `next_cursor` is emitted iff `len(items) == limit` (an exact-multiple final page yields one empty follow-up hop; no `total` count is computed).
+* **`has_next` contract:** `paginate_keyset` fetches `limit + 1` rows in the same single index scan and `build_keyset_response` slices to `limit`, so `has_next` / `next_cursor` are exact with zero empty follow-up hop on exact-multiple final pages (and no `total` count is computed).
 
 ---
 

@@ -243,7 +243,13 @@ async def test_f04_f13_f14_f21_backfill_ban_index_behaviors() -> None:
     assert redis_clock.zadd.await_args_list[0].args == (BAN_INDEX_KEY, {"10.0.0.1": 1_700_000_100})
     assert redis_clock.zadd.await_args_list[1].args == (BAN_INDEX_KEY, {"10.0.0.2": 1_700_000_150})
     redis_clock.set.assert_any_await(BAN_INDEX_BACKFILLED_KEY, "1")
-    redis_clock.delete.assert_awaited_once_with(BAN_INDEX_BACKFILL_LOCK_KEY)
+    # F-19: lock release must use ownership-checked Lua (never blind DEL).
+    lock_set_call = redis_clock.set.await_args_list[0]
+    acquired_token = lock_set_call.args[1]
+    redis_clock.delete.assert_not_awaited()
+    redis_clock.evalsha.assert_awaited_once()
+    assert redis_clock.evalsha.await_args.args[2] == BAN_INDEX_BACKFILL_LOCK_KEY
+    assert redis_clock.evalsha.await_args.args[3] == acquired_token
 
     # 4. F13 + F21: Bounds scan iterations, logs truncation warning, does NOT set completion marker
     redis_trunc = AsyncMock()

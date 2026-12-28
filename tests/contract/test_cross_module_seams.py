@@ -508,6 +508,37 @@ class TestBusSurface:
         assert any("billing.subscription.updated" in v.subject for v in non_tx)
         assert any("modules/billing/service.py" in v.subject for v in non_tx)
 
+    def test_keyword_event_name_direct_bus_publish_is_rejected_and_counted(self, tmp_path: Path) -> None:
+        """F-03 regression: keyword event_name= calls must not bypass scan_bus or non-tx gate."""
+        import shutil
+
+        app_root = tmp_path / "app"
+        shutil.copytree(REPO / "src" / "app", app_root, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        producer = app_root / "modules" / "billing" / "_kw_event_probe.py"
+        producer.write_text(
+            textwrap.dedent(
+                """\
+                from src.app.core.events import event_bus
+
+
+                async def emit_kw_events() -> None:
+                    await event_bus.publish(event_name="billing.subscription.updated", payload={})
+                    await event_bus.publish_strict(event_name="user.deleted", payload={})
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        _, published = gate.scan_bus(app_root)
+        assert "billing.subscription.updated" in published
+        assert "user.deleted" in published
+
+        violations = gate.check(app_root)
+        non_tx = [v for v in violations if v.kind == "non-transactional-domain-event"]
+        assert any("billing.subscription.updated" in v.subject for v in non_tx)
+        assert any("user.deleted" in v.subject for v in non_tx)
+        assert any("modules/billing/_kw_event_probe.py" in v.subject for v in non_tx)
+
     def test_outbox_relay_and_allowlisted_events_are_exempt_from_non_tx_gate(self) -> None:
         """The relay itself (core/events/outbox.py) and allowlisted auth events stay clean."""
         direct = gate.scan_direct_bus_publications()

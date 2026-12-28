@@ -221,6 +221,27 @@ async def test_get_notifications(service, mock_db):
 
 
 @pytest.mark.asyncio
+async def test_get_notifications_filters_user_id_zero_in_offset_and_keyset(service, mock_db):
+    """F-23 regression: user_id=0 must still apply WHERE notifications.user_id = 0."""
+    from sqlalchemy.dialects import postgresql
+
+    tid = uuid4()
+    mock_offset_res = MagicMock()
+    mock_offset_res.unique.return_value.all.return_value = []
+    mock_db.execute = AsyncMock(return_value=mock_offset_res)
+    await service.get_notifications(tid, user_id=0)
+    offset_sql = str(mock_db.execute.await_args.args[0].compile(dialect=postgresql.dialect()))
+    assert "notifications.user_id =" in offset_sql
+
+    mock_keyset_res = MagicMock()
+    mock_keyset_res.unique.return_value.scalars.return_value.all.return_value = []
+    mock_db.execute = AsyncMock(return_value=mock_keyset_res)
+    await service.get_notifications_keyset(tid, user_id=0, limit=5)
+    keyset_sql = str(mock_db.execute.await_args.args[0].compile(dialect=postgresql.dialect()))
+    assert "notifications.user_id =" in keyset_sql
+
+
+@pytest.mark.asyncio
 async def test_should_send_notification_disabled(service, mock_db):
     mock_prefs = make_mock_user_prefs(enabled=False)
     mock_result = MagicMock()

@@ -261,7 +261,14 @@ class IdempotencyGuard:
         on_committed: Callable[[], Awaitable[Any]] | None = None,
         allow_external_overflow_sentinel: bool = False,
     ) -> Any:
-        """Execute ``action`` under idempotency protection or replay a cached 2xx response."""
+        """Execute ``action`` under idempotency protection or replay a cached 2xx response.
+
+        Contract note for Pattern B (``allow_external_overflow_sentinel=True``):
+        callers MUST commit any required local DB writes before invoking the external
+        side effect, because fencing-token loss in :meth:`IdempotencyStore.complete`
+        rolls back uncommitted session state while still returning the external result
+        and invoking ``on_committed``.
+        """
         if not settings.idempotency.IDEMPOTENCY_ENABLED:
             return await action()
 
@@ -387,11 +394,6 @@ class IdempotencyGuard:
                     route_path=scope.route_path,
                     status="in_progress",
                 )
-                if isinstance(return_value, Response):
-                    return_value.headers["Idempotency-Key"] = validated_key
-                else:
-                    self.response.headers["Idempotency-Key"] = validated_key
-                return return_value
         finally:
             if not settled:
                 await self._best_effort_cleanup(

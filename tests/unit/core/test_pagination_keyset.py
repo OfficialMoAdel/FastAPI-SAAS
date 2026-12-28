@@ -125,18 +125,21 @@ class TestKeysetClause:
 
             seen: list[int] = []
             cursor: str | None = None
+            hops = 0
             for _ in range(10):
+                hops += 1
                 stmt, _ = paginate_keyset(select(_Item), _Item.created_at, _Item.id, cursor, 2)
                 rows = list(session.scalars(stmt).all())
-                seen.extend(r.id for r in rows)
                 page = build_keyset_response(
                     rows, 2, get_created_at=lambda r: r.created_at, get_id=lambda r: r.id
                 )
+                seen.extend(r.id for r in page["items"])
                 if not page["has_next"]:
                     break
                 cursor = page["next_cursor"]
 
             assert seen == [4, 3, 2, 1, 99]
+            assert hops == 3
 
 
 class TestCursorPaginationDependency:
@@ -203,9 +206,23 @@ class TestPaginateKeyset:
 
 
 class TestBuildKeysetResponse:
-    """The keyset envelope: next_cursor iff the page was full."""
+    """The keyset envelope: lookahead limit+1 makes has_next exact (F-21)."""
 
-    def test_full_page_yields_next_cursor(self) -> None:
+    def test_lookahead_page_yields_next_cursor_and_slices_to_limit(self) -> None:
+        items = [{"id": i, "created_at": _ts(0)} for i in range(11)]
+        resp = build_keyset_response(
+            items,
+            10,
+            get_created_at=lambda r: r["created_at"],
+            get_id=lambda r: r["id"],
+        )
+        assert len(resp["items"]) == 10
+        assert resp["has_next"] is True
+        created_at, row_id = decode_keyset_cursor(resp["next_cursor"])
+        assert (created_at, row_id) == (_ts(0), 9)
+
+    def test_exact_limit_rows_without_lookahead_row_terminates_cleanly(self) -> None:
+        """F-21 regression: exact-multiple final page reports has_next=False and next_cursor=None."""
         items = [{"id": i, "created_at": _ts(0)} for i in range(10)]
         resp = build_keyset_response(
             items,
@@ -213,9 +230,9 @@ class TestBuildKeysetResponse:
             get_created_at=lambda r: r["created_at"],
             get_id=lambda r: r["id"],
         )
-        assert resp["has_next"] is True
-        created_at, row_id = decode_keyset_cursor(resp["next_cursor"])
-        assert (created_at, row_id) == (_ts(0), 9)
+        assert len(resp["items"]) == 10
+        assert resp["has_next"] is False
+        assert resp["next_cursor"] is None
 
     def test_short_page_is_end_of_listing(self) -> None:
         items = [{"id": i, "created_at": _ts(0)} for i in range(3)]

@@ -185,6 +185,21 @@ async def get_export_count(
     )
 
 
+def _assert_not_draining() -> None:
+    """Raise 503 Service Unavailable once graceful shutdown draining has begun."""
+    if is_draining():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Server is shutting down; please retry shortly.",
+            headers={"Retry-After": "5"},
+        )
+
+
+async def reject_when_draining() -> None:
+    """Short-circuit audit export with 503 on the event loop before auth, RBAC, or DB checkout."""
+    _assert_not_draining()
+
+
 @router.get(
     "/export",
     response_model=None,  # M6: StreamingResponse cannot use response_model; see responses parameter below
@@ -196,9 +211,13 @@ async def get_export_count(
                 "application/json": {"schema": {"type": "array", "items": {"type": "object"}}},
                 "application/x-ndjson": {"schema": {"type": "string"}},
             },
-        }
+        },
+        503: {"description": "Server is shutting down; retry shortly"},
     },
-    dependencies=[Depends(requires_permission(Permission.AUDIT_LOGS_DOWNLOAD))],
+    dependencies=[
+        Depends(reject_when_draining),
+        Depends(requires_permission(Permission.AUDIT_LOGS_DOWNLOAD)),
+    ],
 )
 async def export_audit_logs(
     ctx: RequestContextDep,
@@ -211,12 +230,7 @@ async def export_audit_logs(
     end_date: datetime | None = Query(None, description="Filter to date"),
 ) -> StreamingResponse:
     """Export up to 100,000 tenant audit logs; requires AUDIT_LOGS_DOWNLOAD."""
-    if is_draining():
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Server is shutting down; please retry shortly.",
-            headers={"Retry-After": "5"},
-        )
+    _assert_not_draining()
     criteria = AuditExportCriteria(
         tenant_id=ctx.tenant_id,
         format=format,

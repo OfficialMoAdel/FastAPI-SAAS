@@ -60,7 +60,7 @@ class TestKeysetStatementContract:
         stmt = execute.await_args.args[0]
         sql = _compiled(stmt)
         assert "ORDER BY audit_logs.created_at DESC, audit_logs.id DESC" in sql
-        assert "LIMIT 5" in sql
+        assert "LIMIT 6" in sql
         assert "audit_logs.created_at <" not in sql, "page one must not seek"
 
     @pytest.mark.asyncio
@@ -126,6 +126,27 @@ class TestKeysetStatementContract:
 class TestKeysetEnvelope:
     @pytest.mark.asyncio
     async def test_a_full_page_carries_a_next_cursor(self) -> None:
+        rows = [_log(T0), _log(T0.replace(minute=59)), _log(T0.replace(minute=58))]
+        service = AuditLogService(AsyncMock())
+
+        with patch(
+            "src.app.modules.audit_logs.service.execute_scoped",
+            new=AsyncMock(return_value=_result(rows)),
+        ):
+            page = await service.query_logs_keyset(TENANT_ID, limit=2)
+
+        assert page["items"] == rows[:2]
+        assert page["has_next"] is True
+        assert page["limit"] == 2
+        assert page["next_cursor"] is not None
+        # The cursor points at the LAST returned row of the page (index 1), not the lookahead row.
+        decoded_created_at, decoded_id = decode_keyset_cursor(page["next_cursor"])
+        assert decoded_created_at == rows[1].created_at
+        assert str(decoded_id) == str(rows[1].id)
+
+    @pytest.mark.asyncio
+    async def test_exact_limit_rows_without_lookahead_reports_no_next_cursor(self) -> None:
+        """F-21 regression: exact-multiple final page has_next=False without an empty follow-up hop."""
         rows = [_log(T0), _log(T0.replace(minute=59))]
         service = AuditLogService(AsyncMock())
 
@@ -136,15 +157,8 @@ class TestKeysetEnvelope:
             page = await service.query_logs_keyset(TENANT_ID, limit=2)
 
         assert page["items"] == rows
-        assert page["has_next"] is True
-        assert page["limit"] == 2
-        assert page["next_cursor"] is not None
-        # The cursor points at the LAST row of the page. The id comes back as a
-        # string because the cursor is untyped; the seek clause coerces it to
-        # the column's own type.
-        decoded_created_at, decoded_id = decode_keyset_cursor(page["next_cursor"])
-        assert decoded_created_at == rows[-1].created_at
-        assert str(decoded_id) == str(rows[-1].id)
+        assert page["has_next"] is False
+        assert page["next_cursor"] is None
 
     @pytest.mark.asyncio
     async def test_a_short_page_is_the_end_of_the_listing(self) -> None:
@@ -193,3 +207,31 @@ class TestKeysetEnvelope:
                 await service.query_logs_keyset(TENANT_ID, cursor="!!!not-base64!!!", limit=5)
 
         execute.assert_not_awaited()  # a bad cursor must not reach the database
+
+    @pytest.mark.asyncio
+    async def test_query_logs_methods_enforce_pagination_bounds(self) -> None:
+        """F-18 regression: query_logs, query_logs_with_total, and query_logs_keyset validate bounds."""
+        from src.app.core.pagination import MAX_OFFSET, MAX_PER_PAGE
+        from src.app.shared.exceptions import UnprocessableRequestError
+
+        service = AuditLogService(AsyncMock())
+
+        with patch("src.app.modules.audit_logs.service.execute_scoped", new=AsyncMock()) as execute:
+            with pytest.raises(UnprocessableRequestError):
+                await service.query_logs(TENANT_ID, offset=MAX_OFFSET + 1, limit=10)
+            with pytest.raises(UnprocessableRequestError):
+                await service.query_logs(TENANT_ID, offset=-1, limit=10)
+            with pytest.raises(UnprocessableRequestError):
+                await service.query_logs(TENANT_ID, offset=0, limit=MAX_PER_PAGE + 1)
+
+            with pytest.raises(UnprocessableRequestError):
+                await service.query_logs_with_total(TENANT_ID, offset=MAX_OFFSET + 1, limit=10)
+            with pytest.raises(UnprocessableRequestError):
+                await service.query_logs_with_total(TENANT_ID, offset=0, limit=0)
+
+            with pytest.raises(UnprocessableRequestError):
+                await service.query_logs_keyset(TENANT_ID, limit=MAX_PER_PAGE + 1)
+            with pytest.raises(UnprocessableRequestError):
+                await service.query_logs_keyset(TENANT_ID, limit=0)
+
+        execute.assert_not_awaited()

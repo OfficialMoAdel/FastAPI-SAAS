@@ -1113,7 +1113,7 @@ async def backfill_ban_index(
 
     indexed = 0
     scanned = 0
-    lock_acquired = False
+    lock_token: str | None = None
     try:
         if hasattr(client, "get"):
             marker = await client.get(BAN_INDEX_BACKFILLED_KEY)
@@ -1121,16 +1121,16 @@ async def backfill_ban_index(
                 return 0
 
         if hasattr(client, "set"):
-            lock_token = secrets.token_hex(16)
+            candidate_token = secrets.token_hex(16)
             acquired = await client.set(
                 BAN_INDEX_BACKFILL_LOCK_KEY,
-                lock_token,
+                candidate_token,
                 nx=True,
                 ex=_BAN_INDEX_BACKFILL_LOCK_TTL_SECONDS,
             )
             if not acquired:
                 return 0
-            lock_acquired = True
+            lock_token = candidate_token
 
         cursor = 0
         iterations = 0
@@ -1181,11 +1181,18 @@ async def backfill_ban_index(
         logger.warning("auto_ban_index_backfill_failed", error=str(exc), indexed=indexed, scanned=scanned)
         return indexed
     finally:
-        if lock_acquired and hasattr(client, "delete"):
+        if lock_token is not None:
             try:
-                await client.delete(BAN_INDEX_BACKFILL_LOCK_KEY)
-            except (RedisError, OSError):
-                pass
+                from src.app.core.utils.lua_manager import get_lua_manager
+
+                await get_lua_manager().execute(
+                    client,
+                    "lock_release_if_owned",
+                    keys=[BAN_INDEX_BACKFILL_LOCK_KEY],
+                    args=[lock_token],
+                )
+            except (RedisError, OSError, RuntimeError, AttributeError, TypeError) as rel_exc:
+                logger.debug("auto_ban_index_backfill_lock_release_failed", error=str(rel_exc))
 
 
 async def get_banned_ips_page(
@@ -1212,15 +1219,36 @@ async def get_banned_ips_page(
         total = int(await redis_client.zcard(BAN_INDEX_KEY))
 
         if total > 0:
-            raw_members = await redis_client.zrevrange(BAN_INDEX_KEY, offset, offset + limit - 1)
-            ips = [m.decode() if isinstance(m, bytes) else str(m) for m in raw_members]
-            entries, stale_ips = await _fetch_ban_entries(redis_client, ips)
-            if stale_ips:
+            entries: list[dict[str, Any]] = []
+            seen_live_ips: set[str] = set()
+            # Bounded refill after lazy pruning so stale members removed from the requested
+            # slice do not yield a short page while more live bans remain in the ZSET.
+            for _attempt in range(3):
+                need = limit - len(entries)
+                if need <= 0:
+                    break
+                start = offset + len(entries)
+                raw_members = await redis_client.zrevrange(BAN_INDEX_KEY, start, start + need - 1)
+                if not raw_members:
+                    break
+                ips = [m.decode() if isinstance(m, bytes) else str(m) for m in raw_members]
+                batch_entries, stale_ips = await _fetch_ban_entries(redis_client, ips)
+                for entry in batch_entries:
+                    ip_val = entry["ip"]
+                    if ip_val not in seen_live_ips:
+                        seen_live_ips.add(ip_val)
+                        entries.append(entry)
+                if not stale_ips:
+                    break
+                pruned_ok = False
                 try:
                     await redis_client.zrem(BAN_INDEX_KEY, *stale_ips)
+                    pruned_ok = True
                 except (RedisError, OSError, TypeError, AttributeError) as zrem_exc:
                     logger.debug("auto_ban_index_lazy_prune_failed", error=str(zrem_exc))
                 total = max(len(entries), total - len(stale_ips))
+                if not pruned_ok or len(raw_members) < need or offset + len(entries) >= total:
+                    break
             return entries, total
 
         # Upgrade-rollout fallback: index ZSET is empty, perform a strictly
@@ -1248,8 +1276,8 @@ async def get_banned_ips_page(
 
         collected.sort()
         page_ips = collected[offset : offset + limit]
-        entries, _stale = await _fetch_ban_entries(redis_client, page_ips)
-        return entries, len(collected)
+        entries, stale_ips = await _fetch_ban_entries(redis_client, page_ips)
+        return entries, max(len(entries), len(collected) - len(stale_ips))
     except (RedisError, OSError, ValueError, TypeError, AttributeError) as e:
         logger.error("auto_ban_page_list_failed", error=str(e))
         return [], 0

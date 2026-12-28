@@ -372,3 +372,49 @@ async def test_export_audit_logs_rejects_503_before_service_when_draining(mock_s
     assert exc_info.value.status_code == 503
     assert exc_info.value.headers == {"Retry-After": "5"}
     mock_service_cls.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_export_audit_logs_drain_dependency_short_circuits_before_rbac_and_db() -> None:
+    """F-10 regression: /audit-logs/export returns 503 via route dependency before RBAC/DB checkout."""
+    import inspect
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from src.app.api.deps.request_context import get_request_context
+    from src.app.core.db.database import async_get_db
+    from src.app.core.shutdown import mark_draining
+    from src.app.modules.audit_logs.router import reject_when_draining
+    from src.app.modules.audit_logs.router import router as audit_router
+
+    assert inspect.iscoroutinefunction(reject_when_draining)
+
+    mark_draining()
+    db_called = False
+    ctx_called = False
+
+    async def _fail_if_db():
+        nonlocal db_called
+        db_called = True
+        yield AsyncMock()
+
+    async def _fail_if_ctx():
+        nonlocal ctx_called
+        ctx_called = True
+        return MagicMock()
+
+    app = FastAPI()
+    app.include_router(audit_router)
+    app.dependency_overrides[async_get_db] = _fail_if_db
+    app.dependency_overrides[get_request_context] = _fail_if_ctx
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get("/audit-logs/export")
+
+    assert resp.status_code == 503
+    assert resp.headers.get("retry-after") == "5"
+    assert db_called is False
+    assert ctx_called is False
+    openapi = app.openapi()
+    assert "503" in openapi["paths"]["/audit-logs/export"]["get"]["responses"]

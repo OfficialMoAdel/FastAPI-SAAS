@@ -190,3 +190,51 @@ class TestGracefulUvicornServerSignals:
 
         assert is_draining() is True
         super_exit.assert_called_once_with(999, None)
+
+    @pytest.mark.asyncio
+    async def test_first_sigint_does_not_force_exit_when_draining_was_pre_marked(self) -> None:
+        """F-05 regression: pre-existing draining state must not turn first SIGINT into force_exit."""
+        from src.app.core.shutdown import mark_draining
+
+        mark_draining()
+        server = _make_server(drain_delay_seconds=5.0)
+        server._loop = asyncio.get_running_loop()
+        server.started = True
+
+        with patch.object(uvicorn.Server, "handle_exit") as super_exit:
+            server.handle_exit(signal.SIGINT, None)
+            await asyncio.sleep(0)
+            assert server.force_exit is False
+            assert server._exit_timer is not None
+            super_exit.assert_not_called()
+
+            # Second SIGINT on this instance forces exit.
+            server.handle_exit(signal.SIGINT, None)
+            await asyncio.sleep(0)
+            assert server.force_exit is True
+            assert server._exit_timer is None
+            super_exit.assert_called_once_with(signal.SIGINT, None)
+
+    @pytest.mark.asyncio
+    async def test_second_sigterm_after_timer_elapsed_logs_signal_repeated_not_cancelled(self) -> None:
+        """F-05 regression: repeated SIGTERM after drain timer already fired logs signal_repeated."""
+        server = _make_server(drain_delay_seconds=0.02)
+        server._loop = asyncio.get_running_loop()
+        server.started = True
+
+        log_mock = MagicMock()
+        with (
+            patch.object(uvicorn.Server, "handle_exit") as super_exit,
+            patch("src.app.server.get_logger", return_value=log_mock),
+        ):
+            server.handle_exit(signal.SIGTERM, None)
+            await asyncio.sleep(0.05)
+            assert server._exit_timer is None
+
+            server.handle_exit(signal.SIGTERM, None)
+            await asyncio.sleep(0)
+
+        assert super_exit.call_count == 2
+        info_events = [call.args[0] for call in log_mock.info.call_args_list]
+        assert "graceful_shutdown_signal_repeated" in info_events
+        assert "graceful_shutdown_drain_cancelled" not in info_events

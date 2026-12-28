@@ -302,3 +302,73 @@ class TestCompleteStreamShutdownBehavior:
         assert collected[-1] == {"content": "", "done": True, "interrupted": True, "reason": "server_shutdown"}
         assert attempts == 2
         assert sleep_delays == [0.5]
+
+    @pytest.mark.asyncio
+    async def test_pre_first_chunk_drain_and_provider_error_clean_up_orphaned_user_message(self) -> None:
+        """F-11 regression: committed user turn is deleted if streaming fails or drains before first chunk."""
+        req = ChatCompletionRequest(message="hi")
+        turn_with_id = PreparedChatTurn(
+            model="gemma3",
+            temperature=0.7,
+            max_tokens=128,
+            system_prompt=None,
+            history=[{"role": "user", "content": "hi"}],
+            user_message_id=99,
+        )
+
+        # Case 1: Draining before any chunk is yielded cleans up user_message_id=99.
+        mark_draining()
+        provider = MagicMock(provider_name="ollama")
+        service = ChatCompletionService(AsyncMock(), provider=provider)
+        scheduled: list[asyncio.Task[Any]] = []
+        fresh_db = AsyncMock()
+        fake_session_ctx = MagicMock()
+        fake_session_ctx.__aenter__ = AsyncMock(return_value=fresh_db)
+        fake_session_ctx.__aexit__ = AsyncMock(return_value=False)
+        fake_crud = MagicMock()
+        fake_crud.delete = AsyncMock()
+
+        def _capture_task(coro: Any, **_kwargs: Any) -> asyncio.Task[Any]:
+            t = asyncio.create_task(coro)
+            scheduled.append(t)
+            return t
+
+        with (
+            patch("src.app.modules.ai.service.local_session", return_value=fake_session_ctx),
+            patch("src.app.modules.ai.service.crud_chat_messages", fake_crud),
+            patch("src.app.core.utils.background_task.create_safe_task", side_effect=_capture_task),
+        ):
+            chunks = [c async for c in service.complete_stream(1, 7, req, prepared_turn=turn_with_id)]
+            assert chunks == [{"content": "", "done": True, "interrupted": True, "reason": "server_shutdown"}]
+            assert len(scheduled) == 1
+            await asyncio.wait_for(scheduled[0], timeout=1.0)
+
+        fake_crud.delete.assert_awaited_once_with(db=fresh_db, id=99)
+        fresh_db.commit.assert_awaited_once()
+
+        # Case 2: Primary provider error before first chunk (with no fallback) also cleans up user_message_id=99.
+        from src.app.core.shutdown import reset_draining
+
+        reset_draining()
+        scheduled.clear()
+        fake_crud.delete.reset_mock()
+        fresh_db.commit.reset_mock()
+
+        async def _failing_stream(*_args: Any, **_kwargs: Any) -> AsyncGenerator[dict[str, Any]]:
+            raise AIProviderError("provider down", provider="ollama", error_code="provider_down")
+            yield {}  # pragma: no cover
+
+        with (
+            patch.object(service, "_invoke_chat_stream", side_effect=_failing_stream),
+            patch("src.app.modules.ai.service.local_session", return_value=fake_session_ctx),
+            patch("src.app.modules.ai.service.crud_chat_messages", fake_crud),
+            patch("src.app.core.utils.background_task.create_safe_task", side_effect=_capture_task),
+        ):
+            with pytest.raises(Exception, match="provider down"):
+                async for _ in service.complete_stream(1, 7, req, prepared_turn=turn_with_id):
+                    pass
+            assert len(scheduled) == 1
+            await asyncio.wait_for(scheduled[0], timeout=1.0)
+
+        fake_crud.delete.assert_awaited_once_with(db=fresh_db, id=99)
+        fresh_db.commit.assert_awaited_once()

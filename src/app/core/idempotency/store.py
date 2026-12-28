@@ -613,7 +613,10 @@ class IdempotencyStore:
 
                 del_stmt = (
                     delete(IdempotencyKey)
-                    .where(IdempotencyKey.id.in_(batch_ids))
+                    .where(
+                        IdempotencyKey.id.in_(batch_ids),
+                        IdempotencyKey.expires_at < current_time,
+                    )
                     .execution_options(synchronize_session=False)
                 )
                 result = cast(CursorResult[Any], await db.execute(del_stmt))

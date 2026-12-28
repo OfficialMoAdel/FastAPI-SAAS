@@ -322,6 +322,146 @@ class TestLiveTableZeroDowntimeRules:
         )
         assert _blocking_codes(migration_safety.analyze_file(good)) == []
 
+    def test_ms004_flags_volatile_default_on_nullable_add_column(self, tmp_path: Path) -> None:
+        """F-13 regression: PG rewrites the table on volatile defaults even when column is nullable."""
+        bad = _write_migration(
+            tmp_path,
+            "def upgrade() -> None:\n"
+            '    op.add_column(\n'
+            '        "users", sa.Column("trace_id", sa.UUID(), server_default=sa.text("gen_random_uuid()"))\n'
+            "    )\n"
+            '    op.add_column(\n'
+            '        "users", sa.Column("rand_v", sa.Float(), nullable=True, server_default=sa.text("random()"))\n'
+            "    )\n"
+            '    op.execute("ALTER TABLE users ADD COLUMN token uuid DEFAULT gen_random_uuid()")\n',
+            filename="09_ms004_nullable_volatile_bad.py",
+        )
+        analysis = migration_safety.analyze_file(bad)
+        ms004_findings = [f for f in analysis.findings if f.rule_id == "MS004"]
+        assert len(ms004_findings) == 3
+        assert all(f.hot_table for f in ms004_findings)
+
+        safe = _write_migration(
+            tmp_path,
+            "def upgrade() -> None:\n"
+            '    op.add_column(\n'
+            '        "users", sa.Column("flag", sa.Boolean(), nullable=True, server_default=sa.text("false"))\n'
+            "    )\n"
+            '    op.execute("ALTER TABLE users ADD COLUMN tag text DEFAULT \'none\'")\n',
+            filename="09_ms004_nullable_const_good.py",
+        )
+        assert _blocking_codes(migration_safety.analyze_file(safe)) == []
+
+    def test_get_bind_and_connection_aliases_are_audited(self, tmp_path: Path) -> None:
+        """F-14 regression: op.get_bind().execute(), connection aliases, and helper-passed binds are audited."""
+        bad = _write_migration(
+            tmp_path,
+            "def _run_on(db) -> None:\n"
+            '    db.execute(sa.text("DROP TABLE audit_logs"))\n'
+            "def upgrade() -> None:\n"
+            '    op.get_bind().execute(sa.text("DROP TABLE users"))\n'
+            '    op.get_bind().exec_driver_sql("DELETE FROM users")\n'
+            "    conn = op.get_bind()\n"
+            '    conn.execute(sa.text("ALTER TABLE users DROP COLUMN legacy"))\n'
+            '    conn.execute(statement=sa.text("TRUNCATE users"))\n'
+            "    _run_on(conn)\n"
+            "    dyn = get_sql()\n"
+            "    op.get_context().connection.execute(dyn)\n",
+            filename="09_get_bind_bad.py",
+        )
+        codes = _blocking_codes(migration_safety.analyze_file(bad))
+        assert codes.count("MS001") == 3
+        assert codes.count("MS002") == 1
+        assert codes.count("MS006") == 1
+        assert codes.count("MS009") == 1
+
+        safe = _write_migration(
+            tmp_path,
+            "def upgrade() -> None:\n"
+            "    conn = op.get_bind()\n"
+            '    conn.execute(sa.text("SELECT 1"))\n'
+            "    conn = other_client()\n"
+            '    conn.execute("DROP TABLE users")\n',
+            filename="09_get_bind_safe.py",
+        )
+        assert _blocking_codes(migration_safety.analyze_file(safe)) == []
+
+    def test_ms007_inline_constraints_after_check_not_valid_are_flagged(self, tmp_path: Path) -> None:
+        """F-15 regression: .finditer() catches inline REFERENCES/UNIQUE after CHECK (...) NOT VALID."""
+        bad = _write_migration(
+            tmp_path,
+            "def upgrade() -> None:\n"
+            '    op.execute(\n'
+            '        "ALTER TABLE users ADD COLUMN parent_id INT "\n'
+            '        "CHECK (parent_id > 0) NOT VALID REFERENCES users(id)"\n'
+            "    )\n"
+            '    op.execute("ALTER TABLE users ADD COLUMN code TEXT CHECK (length(code) > 0) NOT VALID UNIQUE")\n'
+            '    op.execute(\n'
+            '        "ALTER TABLE users ADD COLUMN score INT "\n'
+            '        "CHECK (score >= 0) CHECK (score < 100) NOT VALID"\n'
+            "    )\n",
+            filename="09_ms007_multi_inline_bad.py",
+        )
+        codes = _blocking_codes(migration_safety.analyze_file(bad))
+        assert codes == ["MS007", "MS007", "MS007"]
+
+        good = _write_migration(
+            tmp_path,
+            "def upgrade() -> None:\n"
+            '    op.execute("ALTER TABLE users ADD COLUMN score INT CHECK (score >= 0) NOT VALID")\n',
+            filename="09_ms007_inline_check_not_valid_good.py",
+        )
+        assert _blocking_codes(migration_safety.analyze_file(good)) == []
+
+    def test_sql_lexer_handles_double_quoted_identifiers_and_escape_strings(self, tmp_path: Path) -> None:
+        """F-16 regression: double-quoted identifiers and E'...' escape strings cannot fool MS001/MS006."""
+        bad = _write_migration(
+            tmp_path,
+            "def upgrade() -> None:\n"
+            '    op.execute(\'UPDATE users SET "where" = \\\'x\\\'\')\n'
+            "    op.execute(\"UPDATE users SET name = E'it\\\\'s; WHERE 1=1'\")\n"
+            '    op.execute(\'CREATE TABLE "a;b" (id INT); DROP TABLE users;\')\n',
+            filename="09_lexer_edge_cases_bad.py",
+        )
+        codes = _blocking_codes(migration_safety.analyze_file(bad))
+        assert codes.count("MS006") == 2
+        assert codes.count("MS001") == 1
+
+    def test_f17_text_kwarg_composite_volatile_and_autocommit_separate_tx_validate(self, tmp_path: Path) -> None:
+        """F-17 regression: sa.text(text=...), composite volatile default, and autocommit tx_epoch."""
+        bad = _write_migration(
+            tmp_path,
+            "def upgrade() -> None:\n"
+            '    op.execute(sa.text(text="DROP TABLE users"))\n'
+            '    op.add_column(\n'
+            '        "users",\n'
+            '        sa.Column(\n'
+            '            "exp",\n'
+            "            sa.DateTime(),\n"
+            '            server_default=sa.func.clock_timestamp() + sa.text("interval \'1 day\'"),\n'
+            "        ),\n"
+            "    )\n"
+            '    op.add_column(\n'
+            '        "users",\n'
+            '        sa.Column("tok", sa.UUID(), server_default=sa.text(text="gen_random_uuid()")),\n'
+            "    )\n",
+            filename="09_f17_bad.py",
+        )
+        codes = _blocking_codes(migration_safety.analyze_file(bad))
+        assert codes.count("MS001") == 1
+        assert codes.count("MS004") == 2
+
+        good = _write_migration(
+            tmp_path,
+            "def upgrade() -> None:\n"
+            "    with op.get_context().autocommit_block():\n"
+            '        op.execute("ALTER TABLE users ADD CONSTRAINT ck_ext CHECK (ext IS NOT NULL) NOT VALID")\n'
+            '        op.execute("ALTER TABLE users VALIDATE CONSTRAINT ck_ext")\n'
+            '    op.alter_column("users", "ext", nullable=False)\n',
+            filename="09_f17_autocommit_good.py",
+        )
+        assert _blocking_codes(migration_safety.analyze_file(good)) == []
+
 
 class TestUnboundedDmlRule:
     @pytest.mark.parametrize(

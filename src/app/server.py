@@ -23,6 +23,7 @@ class GracefulUvicornServer(uvicorn.Server):
         self._drain_delay_seconds = max(0.0, drain_delay_seconds)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._exit_timer: asyncio.TimerHandle | None = None
+        self._signal_seen: bool = False
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         self._loop = asyncio.get_running_loop()
@@ -36,35 +37,43 @@ class GracefulUvicornServer(uvicorn.Server):
 
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
         # Runs inside a POSIX signal frame: stay strictly lock-free and re-entrant.
-        first_transition = mark_draining()
+        # Track first-vs-repeated signal per server instance rather than relying on
+        # mark_draining()'s return value, so pre-set draining state never turns the
+        # first SIGINT into an immediate force_exit.
+        mark_draining()
+        first_signal = not self._signal_seen
+        self._signal_seen = True
         loop = self._loop
         if loop is None or loop.is_closed():
-            if not first_transition and sig == signal.SIGINT:
+            if not first_signal and sig == signal.SIGINT:
                 self.force_exit = True
             super().handle_exit(sig, None)
             return
         try:
-            loop.call_soon_threadsafe(self._on_signal_on_loop, sig, first_transition)
+            loop.call_soon_threadsafe(self._on_signal_on_loop, sig, first_signal)
         except RuntimeError:
-            if not first_transition and sig == signal.SIGINT:
+            if not first_signal and sig == signal.SIGINT:
                 self.force_exit = True
             super().handle_exit(sig, None)
 
-    def _on_signal_on_loop(self, sig: int, first_transition: bool) -> None:
+    def _on_signal_on_loop(self, sig: int, first_signal: bool) -> None:
         log = get_logger(__name__)
         try:
             sig_name = signal.Signals(sig).name
         except ValueError:
             sig_name = f"SIG{sig}"
-        if not first_transition:
+        if not first_signal:
+            had_timer = self._exit_timer is not None
             if self._exit_timer is not None:
                 self._exit_timer.cancel()
                 self._exit_timer = None
             if sig == signal.SIGINT:
                 log.warning("graceful_shutdown_forced", signal=sig_name)
                 self.force_exit = True
-            else:
+            elif had_timer:
                 log.info("graceful_shutdown_drain_cancelled", signal=sig_name)
+            else:
+                log.info("graceful_shutdown_signal_repeated", signal=sig_name)
             super().handle_exit(sig, None)
             return
 

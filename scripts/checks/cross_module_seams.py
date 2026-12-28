@@ -224,7 +224,7 @@ def _defined_names(module_dir: Path) -> set[str]:
     return names
 
 
-def scan_seams() -> tuple[dict[tuple[str, str], set[str]], set[str]]:
+def scan_seams() -> tuple[dict[tuple[str, str], set[str]], dict[str, set[str]]]:
     """Return the live ``(importer, target) -> symbols`` seam map and the
     per-module behaviour-name index."""
     behaviour_names: dict[str, set[str]] = {}
@@ -263,6 +263,22 @@ def scan_seams() -> tuple[dict[tuple[str, str], set[str]], set[str]]:
                 continue
             seams.setdefault((rel.as_posix(), node.module), set()).update(imported)
     return seams, dict(behaviour_names)
+
+
+def _extract_bus_publish_event_name(node: ast.Call) -> str | None:
+    """Return literal event name for ``*bus*.publish*(<name> | event_name=<name>)`` calls."""
+    if not (
+        isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"publish", "publish_strict"}
+        and "bus" in ast.unparse(node.func.value).lower()
+    ):
+        return None
+    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+        return node.args[0].value
+    for kw in node.keywords:
+        if kw.arg == "event_name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+            return kw.value.value
+    return None
 
 
 def scan_bus(app_root: Path | None = None) -> tuple[set[str], set[str]]:
@@ -314,15 +330,9 @@ def scan_bus(app_root: Path | None = None) -> tuple[set[str], set[str]]:
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
-            if (
-                isinstance(node.func, ast.Attribute)
-                and node.func.attr in {"publish", "publish_strict"}
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-                and "bus" in ast.unparse(node.func.value).lower()
-            ):
-                published.add(node.args[0].value)
+            bus_event = _extract_bus_publish_event_name(node)
+            if bus_event is not None:
+                published.add(bus_event)
             elif (
                 (isinstance(node.func, ast.Name) and node.func.id == "enqueue_outbox_event")
                 or (isinstance(node.func, ast.Attribute) and node.func.attr == "enqueue_outbox_event")
@@ -426,16 +436,11 @@ def scan_direct_bus_publications(app_root: Path | None = None) -> dict[str, set[
         except SyntaxError:
             continue
         for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr in {"publish", "publish_strict"}
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-                and "bus" in ast.unparse(node.func.value).lower()
-            ):
-                direct.setdefault(node.args[0].value, set()).add(rel)
+            if not isinstance(node, ast.Call):
+                continue
+            bus_event = _extract_bus_publish_event_name(node)
+            if bus_event is not None:
+                direct.setdefault(bus_event, set()).add(rel)
     return direct
 
 

@@ -176,14 +176,18 @@ def build_keyset_response(
 
     Unlike offset pages, a keyset page carries no ``total`` (counting the
     remaining set is exactly the O(N) cost keyset avoids) and no ``page``
-    number. ``next_cursor`` is present iff the page was full — a short page
-    is the natural end of the listing.
+    number. ``paginate_keyset`` fetches ``limit + 1`` rows in the same index
+    scan so ``has_next`` is exact (``len(items) > limit``) and exact-multiple
+    final pages never trigger an extra empty HTTP hop.
     """
-    has_more = len(items) == limit
+    has_more = len(items) > limit
+    page_items = items[:limit]
     return {
-        "items": items,
+        "items": page_items,
         "next_cursor": (
-            encode_keyset_cursor(get_created_at(items[-1]), get_id(items[-1])) if has_more and items else None
+            encode_keyset_cursor(get_created_at(page_items[-1]), get_id(page_items[-1]))
+            if has_more and page_items
+            else None
         ),
         "has_next": has_more,
         "limit": limit,
@@ -246,7 +250,7 @@ def paginate_keyset(
     if cursor is not None:
         decoded = decode_keyset_cursor(cursor)
         stmt = stmt.where(keyset_pagination_clause(created_at_col, id_col, decoded))
-    stmt = stmt.order_by(created_at_col.desc(), id_col.desc()).limit(limit)
+    stmt = stmt.order_by(created_at_col.desc(), id_col.desc()).limit(limit + 1)
     return stmt, decoded
 
 

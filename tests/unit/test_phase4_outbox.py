@@ -337,3 +337,100 @@ class TestP442TransactionalOutbox:
         assert "2 dead-lettered" in summary
         assert "stale_pending=1" in summary
         assert "dead_lettered=2" in summary
+
+    @pytest.mark.asyncio
+    async def test_outbox_health_snapshot_accepts_naive_now_utc(self, outbox_session) -> None:
+        """F-06 regression: naive datetime `now` is normalized to UTC without TypeError."""
+        session, tenant = outbox_session
+        t0 = datetime(2026, 12, 27, 12, 0, 0, tzinfo=UTC)
+        row = await enqueue_outbox_event(
+            session, event_name="user.created", payload={"user_id": 9}, tenant_id=tenant.id
+        )
+        await session.flush()
+        row.created_at = t0 - timedelta(seconds=120)
+        row.next_attempt_at = t0 - timedelta(seconds=120)
+        await session.commit()
+
+        naive_now = datetime(2026, 12, 27, 12, 0, 0)
+        snapshot = await get_outbox_health_snapshot(session, stale_after_seconds=60, now=naive_now)
+        assert snapshot.pending_count == 1
+        assert snapshot.stale_pending_count == 1
+        assert snapshot.oldest_pending_age_seconds == pytest.approx(120.0, abs=1.0)
+
+    @pytest.mark.asyncio
+    async def test_purge_outbox_does_not_delete_row_requeued_between_select_and_delete(self, outbox_session) -> None:
+        """F-09 regression: DELETE predicate re-checks status so a re-queued row is never purged."""
+        session, tenant = outbox_session
+        now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=UTC)
+        row = await enqueue_outbox_event(
+            session, event_name="user.created", payload={"id": 77}, tenant_id=tenant.id
+        )
+        await session.flush()
+        row.status = OutboxStatus.DEAD_LETTERED.value
+        row.created_at = now - timedelta(days=45)
+        await session.commit()
+
+        real_execute = session.execute
+        call_count = 0
+
+        async def _execute_with_requeue(stmt, *args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            res = await real_execute(stmt, *args, **kwargs)
+            if call_count == 1:
+                row.status = OutboxStatus.PENDING.value
+                await session.flush()
+            return res
+
+        session.execute = _execute_with_requeue  # type: ignore[method-assign]
+        removed = await purge_dead_lettered_outbox_events(session, retention_days=30, now=now, batch_size=10)
+        session.execute = real_execute  # type: ignore[method-assign]
+
+        assert removed == 0
+        await session.refresh(row)
+        assert row.status == OutboxStatus.PENDING.value
+
+    @pytest.mark.asyncio
+    async def test_cleanup_task_skips_dlq_purge_when_total_budget_exhausted(self, outbox_session) -> None:
+        """F-07 regression: when published purge exhausts the 45s budget, DLQ purge is skipped."""
+        from contextlib import asynccontextmanager
+
+        from src.app.core.events.outbox import OutboxHealthSnapshot
+
+        session, _tenant = outbox_session
+
+        @asynccontextmanager
+        async def _fake_bypass(_reason: str):
+            yield session
+
+        snapshot = OutboxHealthSnapshot(pending_count=0, stale_pending_count=0, dead_lettered_count=0)
+        with (
+            patch("src.app.core.worker.functions.job_bypass_context", side_effect=_fake_bypass),
+            patch("src.app.core.worker.functions.time.monotonic", side_effect=[100.0, 146.5]),
+            patch(
+                "src.app.core.events.outbox.purge_published_outbox_events",
+                new_callable=AsyncMock,
+                return_value=10,
+            ),
+            patch(
+                "src.app.core.events.outbox.purge_dead_lettered_outbox_events",
+                new_callable=AsyncMock,
+                return_value=0,
+            ) as mock_dlq_purge,
+            patch(
+                "src.app.core.events.outbox.get_outbox_health_snapshot",
+                new_callable=AsyncMock,
+                return_value=snapshot,
+            ) as mock_snap,
+            patch("src.app.core.worker.functions.logger") as mock_logger,
+        ):
+            summary = await cleanup_published_outbox_events_task({})
+
+        mock_dlq_purge.assert_not_awaited()
+        mock_snap.assert_awaited_once_with(session)
+        mock_logger.warning.assert_any_call(
+            "outbox_dlq_purge_skipped_budget_exhausted",
+            elapsed_seconds=46.5,
+            total_budget_seconds=45.0,
+        )
+        assert "10 published and 0 dead-lettered" in summary

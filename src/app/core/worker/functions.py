@@ -172,12 +172,20 @@ async def cleanup_published_outbox_events_task(ctx: dict) -> str:
             max_duration_seconds=published_budget_seconds,
         )
         elapsed = time.monotonic() - started
-        dlq_budget_seconds = max(5.0, round(total_budget_seconds - elapsed, 3))
-        removed_dead_lettered = await purge_dead_lettered_outbox_events(
-            db,
-            batch_size=1000,
-            max_duration_seconds=dlq_budget_seconds,
-        )
+        remaining_budget_seconds = round(total_budget_seconds - elapsed, 3)
+        if remaining_budget_seconds <= 0.0:
+            removed_dead_lettered = 0
+            logger.warning(
+                "outbox_dlq_purge_skipped_budget_exhausted",
+                elapsed_seconds=round(elapsed, 3),
+                total_budget_seconds=total_budget_seconds,
+            )
+        else:
+            removed_dead_lettered = await purge_dead_lettered_outbox_events(
+                db,
+                batch_size=1000,
+                max_duration_seconds=remaining_budget_seconds,
+            )
         snapshot = await get_outbox_health_snapshot(db)
     if removed_published > 0:
         logger.info("outbox_published_rows_purged", removed=removed_published)

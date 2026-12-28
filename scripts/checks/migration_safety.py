@@ -565,12 +565,28 @@ def _scan_block_comment(raw: str, pos: int) -> int:
     return i
 
 
-def _scan_single_quoted(raw: str, pos: int) -> int:
+def _scan_single_quoted(raw: str, pos: int, *, escape_string: bool = False) -> int:
     i = pos + 1
     n = len(raw)
     while i < n:
+        if escape_string and raw[i] == "\\":
+            i += 2
+            continue
         if raw[i] == "'":
             if i + 1 < n and raw[i + 1] == "'":
+                i += 2
+                continue
+            return i + 1
+        i += 1
+    return n
+
+
+def _scan_double_quoted(raw: str, pos: int) -> int:
+    i = pos + 1
+    n = len(raw)
+    while i < n:
+        if raw[i] == '"':
+            if i + 1 < n and raw[i + 1] == '"':
                 i += 2
                 continue
             return i + 1
@@ -595,6 +611,20 @@ def _split_and_normalize_sql(raw: str) -> list[str]:
         if ch == "/" and i + 1 < n and raw[i + 1] == "*":
             i = _scan_block_comment(raw, i)
             buf.append(" ")
+            continue
+        if ch == '"':
+            end = _scan_double_quoted(raw, i)
+            buf.append(raw[i:end])
+            i = end
+            continue
+        if (
+            ch in ("E", "e")
+            and i + 1 < n
+            and raw[i + 1] == "'"
+            and (i == 0 or not (raw[i - 1].isalnum() or raw[i - 1] == "_"))
+        ):
+            i = _scan_single_quoted(raw, i + 1, escape_string=True)
+            buf.append("''")
             continue
         if ch == "'":
             i = _scan_single_quoted(raw, i)
@@ -691,6 +721,12 @@ def _find_top_level_where_clause(stmt: str) -> str | None:
     n = len(stmt)
     while i < n:
         ch = stmt[i]
+        if ch == '"':
+            i = _scan_double_quoted(stmt, i)
+            continue
+        if ch == "'":
+            i = _scan_single_quoted(stmt, i)
+            continue
         if ch == "(":
             depth += 1
             i += 1
@@ -797,8 +833,10 @@ def _unwrap_sql_text_expr(node: ast.AST, const_env: dict[str, str]) -> str | Non
 
     if isinstance(cur, ast.Call):
         func_name = _call_tail_name(cur.func)
-        if func_name == "text" and cur.args:
-            return _resolve_string_node(cur.args[0], const_env)
+        if func_name == "text":
+            text_arg = cur.args[0] if cur.args else _kwarg(cur, "text")
+            if text_arg is not None:
+                return _resolve_string_node(text_arg, const_env)
     return _resolve_string_node(cur, const_env)
 
 
@@ -902,15 +940,46 @@ def _server_default_is_volatile(node: ast.AST, const_env: dict[str, str]) -> str
     if sql_text is not None:
         match = _VOLATILE_CALL_RE.search(sql_text)
         return match.group(1) if match else None
-    if isinstance(node, ast.Call):
-        func_name = _call_tail_name(node.func)
-        if func_name and func_name.lower() in VOLATILE_FUNCTIONS:
-            return func_name
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            func_name = _call_tail_name(sub.func)
+            if func_name == "text":
+                nested_sql = _unwrap_sql_text_expr(sub, const_env)
+                if nested_sql is not None:
+                    match = _VOLATILE_CALL_RE.search(nested_sql)
+                    if match:
+                        return match.group(1)
+            elif func_name and func_name.lower() in VOLATILE_FUNCTIONS:
+                return func_name
     return None
 
 
 def _is_autocommit_block_expr(node: ast.AST) -> bool:
     return isinstance(node, ast.Call) and _call_tail_name(node.func) == "autocommit_block"
+
+
+def _is_get_bind_expr(node: ast.AST | None, bind_vars: set[str]) -> bool:
+    """Return True when `node` evaluates to an Alembic/SQLAlchemy bind connection."""
+    if node is None:
+        return False
+    if isinstance(node, ast.Name):
+        return node.id in bind_vars
+    if isinstance(node, ast.Call):
+        return (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get_bind"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "op"
+        )
+    if isinstance(node, ast.Attribute) and node.attr == "connection":
+        return (
+            isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Attribute)
+            and node.value.func.attr == "get_context"
+            and isinstance(node.value.func.value, ast.Name)
+            and node.value.func.value.id == "op"
+        )
+    return False
 
 
 def _extract_batch_alter_table(node: ast.AST, const_env: dict[str, str]) -> tuple[str | None, bool]:
@@ -961,11 +1030,14 @@ class _MigrationAnalyzer:
         self.not_valid_constraints: dict[tuple[str, str], tuple[int, str | None]] = {}
         self.validated_not_null_cols: set[tuple[str, str]] = set()
         self.batch_tables: dict[str, str] = {}
+        self.bind_vars: set[str] = set()
 
     def run(self) -> None:
         if "upgrade" in self.funcs:
+            self.bind_vars = set()
             self._walk_stmts(self.funcs["upgrade"].body, mode="upgrade", call_stack={"upgrade"})
         if "downgrade" in self.funcs:
+            self.bind_vars = set()
             self._walk_stmts(self.funcs["downgrade"].body, mode="downgrade", call_stack={"downgrade"})
 
     def _emit(
@@ -1023,11 +1095,31 @@ class _MigrationAnalyzer:
             return
         if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             return
+        if isinstance(stmt, ast.Assign):
+            self._inspect_expr(stmt.value, mode=mode, call_stack=call_stack)
+            is_bind = _is_get_bind_expr(stmt.value, self.bind_vars)
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    if is_bind:
+                        self.bind_vars.add(target.id)
+                    else:
+                        self.bind_vars.discard(target.id)
+            return
+        if isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                self._inspect_expr(stmt.value, mode=mode, call_stack=call_stack)
+            if isinstance(stmt.target, ast.Name):
+                if _is_get_bind_expr(stmt.value, self.bind_vars):
+                    self.bind_vars.add(stmt.target.id)
+                else:
+                    self.bind_vars.discard(stmt.target.id)
+            return
         self._inspect_expr(stmt, mode=mode, call_stack=call_stack)
 
     def _walk_with(self, stmt: ast.With | ast.AsyncWith, *, mode: str, call_stack: set[str]) -> None:
         entered_autocommit = False
         added_batch_vars: list[tuple[str, str | None]] = []
+        added_bind_vars: list[tuple[str, bool]] = []
 
         for item in stmt.items:
             if _is_autocommit_block_expr(item.context_expr):
@@ -1047,6 +1139,10 @@ class _MigrationAnalyzer:
                         prev = self.batch_tables.get(item.optional_vars.id)
                         self.batch_tables[item.optional_vars.id] = norm_table
                         added_batch_vars.append((item.optional_vars.id, prev))
+                elif isinstance(item.optional_vars, ast.Name) and _is_get_bind_expr(item.context_expr, self.bind_vars):
+                    var_name = item.optional_vars.id
+                    added_bind_vars.append((var_name, var_name in self.bind_vars))
+                    self.bind_vars.add(var_name)
 
         prev_autocommit = self.in_autocommit_block
         if entered_autocommit:
@@ -1063,6 +1159,9 @@ class _MigrationAnalyzer:
                     self.batch_tables.pop(var_name, None)
                 else:
                     self.batch_tables[var_name] = prev
+            for var_name, was_present in reversed(added_bind_vars):
+                if not was_present:
+                    self.bind_vars.discard(var_name)
 
     def _inspect_expr(self, node: ast.AST, *, mode: str, call_stack: set[str]) -> None:
         for child in ast.walk(node):
@@ -1074,23 +1173,49 @@ class _MigrationAnalyzer:
         if isinstance(call.func, ast.Name) and call.func.id in self.funcs:
             helper_name = call.func.id
             if helper_name not in call_stack:
+                helper_fn = self.funcs[helper_name]
+                prev_bind_vars = self.bind_vars
+                callee_bind_vars: set[str] = set()
+                pos_params = list(helper_fn.args.posonlyargs) + list(helper_fn.args.args)
+                for idx, arg in enumerate(call.args):
+                    if idx < len(pos_params) and _is_get_bind_expr(arg, prev_bind_vars):
+                        callee_bind_vars.add(pos_params[idx].arg)
+                all_param_names = {p.arg for p in pos_params} | {p.arg for p in helper_fn.args.kwonlyargs}
+                for kw in call.keywords:
+                    if kw.arg and kw.arg in all_param_names and _is_get_bind_expr(kw.value, prev_bind_vars):
+                        callee_bind_vars.add(kw.arg)
                 call_stack.add(helper_name)
+                self.bind_vars = callee_bind_vars
                 try:
-                    self._walk_stmts(self.funcs[helper_name].body, mode=mode, call_stack=call_stack)
+                    self._walk_stmts(helper_fn.body, mode=mode, call_stack=call_stack)
                 finally:
+                    self.bind_vars = prev_bind_vars
                     call_stack.remove(helper_name)
             return
 
-        if not isinstance(call.func, ast.Attribute) or not isinstance(call.func.value, ast.Name):
+        if not isinstance(call.func, ast.Attribute):
+            return
+
+        method = call.func.attr
+        if method in {"execute", "exec_driver_sql"} and _is_get_bind_expr(call.func.value, self.bind_vars):
+            self._check_op_execute(call, mode=mode)
+            if self.in_autocommit_block:
+                self.tx_epoch += 1
+            return
+
+        if not isinstance(call.func.value, ast.Name):
             return
 
         target_name = call.func.value.id
-        method = call.func.attr
 
         if target_name == "op":
             self._dispatch_op_call(call, method, table_override=None, mode=mode)
+            if self.in_autocommit_block:
+                self.tx_epoch += 1
         elif target_name in self.batch_tables:
             self._dispatch_op_call(call, method, table_override=self.batch_tables[target_name], mode=mode)
+            if self.in_autocommit_block:
+                self.tx_epoch += 1
 
     def _dispatch_op_call(
         self,
@@ -1262,8 +1387,9 @@ class _MigrationAnalyzer:
                         tag_hot=True,
                     )
 
-        if nullable_false and not primary_key:
-            if server_default is None or _is_const_none(server_default):
+        if not primary_key:
+            has_default = server_default is not None and not _is_const_none(server_default)
+            if nullable_false and not has_default:
                 self._emit(
                     call,
                     "MS004",
@@ -1271,13 +1397,14 @@ class _MigrationAnalyzer:
                     table=norm_table,
                     tag_hot=True,
                 )
-            else:
+            elif has_default and server_default is not None:
                 volatile_fn = _server_default_is_volatile(server_default, self.const_env)
                 if volatile_fn is not None:
+                    nullability = "nullable=False" if nullable_false else "nullable=True"
                     self._emit(
                         call,
                         "MS004",
-                        f"add_column({table or '?'}, {col_name}, nullable=False) uses "
+                        f"add_column({table or '?'}, {col_name}, {nullability}) uses "
                         f"volatile default `{volatile_fn}()` causing full table rewrite",
                         table=norm_table,
                         tag_hot=True,
@@ -1389,7 +1516,11 @@ class _MigrationAnalyzer:
             self.not_valid_constraints[(norm_table, _unquote_ident(cname))] = (self.tx_epoch, not_null_col)
 
     def _check_op_execute(self, call: ast.Call, *, mode: str) -> None:
-        sql_arg = call.args[0] if call.args else _kwarg(call, "sql")
+        sql_arg = (
+            call.args[0]
+            if call.args
+            else (_kwarg(call, "sql") or _kwarg(call, "sqltext") or _kwarg(call, "statement"))
+        )
         if sql_arg is None:
             return
         raw_sql = _unwrap_sql_text_expr(sql_arg, self.const_env)
@@ -1525,8 +1656,31 @@ class _MigrationAnalyzer:
         if not_null_col is not None:
             self.validated_not_null_cols.add((norm_table, not_null_col))
 
+    @staticmethod
+    def _check_clause_has_not_valid(spec: str, open_paren_pos: int) -> bool:
+        """Return True when the ``CHECK (...)`` starting at ``open_paren_pos`` is followed by ``NOT VALID``."""
+        depth = 0
+        i = open_paren_pos
+        n = len(spec)
+        while i < n:
+            ch = spec[i]
+            if ch == '"':
+                i = _scan_double_quoted(spec, i)
+                continue
+            if ch == "'":
+                i = _scan_single_quoted(spec, i)
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    tail = spec[i + 1 :]
+                    return bool(re.match(r"^\s*(?:NO\s+INHERIT\s+)?NOT\s+VALID\b", tail, re.IGNORECASE))
+            i += 1
+        return False
+
     def _check_raw_add_column(self, call: ast.Call, norm_table: str, col: str, spec: str) -> None:
-        has_not_valid = bool(re.search(r"\bNOT\s+VALID\b", spec, re.IGNORECASE))
         if _MS004_SERIAL_IDENTITY_RE.search(spec):
             self._emit(
                 call,
@@ -1536,9 +1690,10 @@ class _MigrationAnalyzer:
                 table=norm_table,
                 tag_hot=True,
             )
-        elif _MS004_NOT_NULL_RE.search(spec):
-            has_default = bool(re.search(r"\bDEFAULT\b", spec, re.IGNORECASE))
-            if not has_default:
+        else:
+            has_not_null = bool(_MS004_NOT_NULL_RE.search(spec))
+            default_match = re.search(r"\bDEFAULT\b", spec, re.IGNORECASE)
+            if has_not_null and default_match is None:
                 self._emit(
                     call,
                     "MS004",
@@ -1546,28 +1701,29 @@ class _MigrationAnalyzer:
                     table=norm_table,
                     tag_hot=True,
                 )
-            else:
-                vol = _VOLATILE_CALL_RE.search(spec)
+            elif default_match is not None:
+                vol = _VOLATILE_CALL_RE.search(spec[default_match.end() :])
                 if vol:
                     self._emit(
                         call,
                         "MS004",
-                        f"ALTER TABLE {norm_table} ADD COLUMN {col} NOT NULL uses volatile default `{vol.group(1)}()`",
+                        f"ALTER TABLE {norm_table} ADD COLUMN {col} uses volatile default `{vol.group(1)}()` "
+                        "causing full table rewrite",
                         table=norm_table,
                         tag_hot=True,
                     )
 
-        inline = _MS007_INLINE_CONSTRAINT_RE.search(spec)
-        if inline:
+        for inline in _MS007_INLINE_CONSTRAINT_RE.finditer(spec):
             kind = inline.group(0).strip().upper()
-            if not (kind.startswith("CHECK") and has_not_valid):
-                self._emit(
-                    call,
-                    "MS007",
-                    f"ALTER TABLE {norm_table} ADD COLUMN {col} declares inline blocking constraint `{kind}`",
-                    table=norm_table,
-                    tag_hot=True,
-                )
+            if kind.startswith("CHECK") and self._check_clause_has_not_valid(spec, inline.end() - 1):
+                continue
+            self._emit(
+                call,
+                "MS007",
+                f"ALTER TABLE {norm_table} ADD COLUMN {col} declares inline blocking constraint `{kind}`",
+                table=norm_table,
+                tag_hot=True,
+            )
 
     def _check_raw_add_constraint(self, call: ast.Call, norm_table: str, action: str) -> None:
         fk_check = _MS007_ADD_FK_CHECK_RE.match(action)

@@ -565,6 +565,76 @@ class TestGetBannedIPsPage:
             nx=True,
         )
 
+    @pytest.mark.asyncio
+    async def test_backfill_ban_index_releases_lock_via_ownership_token_never_blind_del(self, mock_redis):
+        """F-19 regression: leader lock is released via lock_release_if_owned Lua with the acquired token."""
+        from src.app.core.security.auto_ban import BAN_INDEX_BACKFILL_LOCK_KEY, backfill_ban_index
+
+        mock_redis.get = AsyncMock(return_value=None)
+        mock_redis.set = AsyncMock(return_value=True)
+        mock_redis.scan = AsyncMock(return_value=(0, []))
+        mock_redis.delete = AsyncMock(return_value=1)
+        mock_redis.evalsha = AsyncMock(return_value=1)
+
+        await backfill_ban_index(mock_redis)
+
+        acquired_token = mock_redis.set.await_args_list[0].args[1]
+        mock_redis.delete.assert_not_awaited()
+        mock_redis.evalsha.assert_awaited_once()
+        assert mock_redis.evalsha.await_args.args[2] == BAN_INDEX_BACKFILL_LOCK_KEY
+        assert mock_redis.evalsha.await_args.args[3] == acquired_token
+
+    @pytest.mark.asyncio
+    async def test_zset_page_refills_after_pruning_stale_entries(self, mock_redis):
+        """F-20 regression: stale ZSET members are pruned and the page refills up to limit."""
+        mock_redis.time = AsyncMock(return_value=(1_700_000_000, 0))
+        mock_redis.zremrangebyscore = AsyncMock(return_value=0)
+        mock_redis.zcard = AsyncMock(return_value=3)
+        mock_redis.zrevrange = AsyncMock(
+            side_effect=[
+                [b"10.0.0.1", b"10.0.0.2"],  # 10.0.0.1 is stale
+                [b"10.0.0.3"],  # refill slot after pruning 10.0.0.1
+            ]
+        )
+        mock_redis.get.side_effect = [
+            None,  # 10.0.0.1 ban_key (stale)
+            None,  # 10.0.0.1 count_key
+            b"Live 2",  # 10.0.0.2 ban_key
+            b"2",  # 10.0.0.2 count_key
+            b"Live 3",  # 10.0.0.3 ban_key
+            b"1",  # 10.0.0.3 count_key
+        ]
+        mock_redis.ttl.return_value = 600
+        mock_redis.zrem = AsyncMock(return_value=1)
+
+        with patch("src.app.core.utils.cache.client", mock_redis):
+            entries, total = await get_banned_ips_page(limit=2, offset=0)
+
+        assert total == 2
+        assert [e["ip"] for e in entries] == ["10.0.0.2", "10.0.0.3"]
+        mock_redis.zrem.assert_awaited_once_with(BAN_INDEX_KEY, "10.0.0.1")
+        assert mock_redis.zrevrange.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_fallback_scan_subtracts_stale_entries_from_total(self, mock_redis):
+        """F-20 regression: rollout SCAN fallback excludes expired keys from total count."""
+        mock_redis.time = AsyncMock(return_value=(1_700_000_000, 0))
+        mock_redis.zremrangebyscore = AsyncMock(return_value=0)
+        mock_redis.zcard = AsyncMock(return_value=0)
+        mock_redis.scan.return_value = (
+            0,
+            [b"security:ban:192.168.1.1", b"security:ban:192.168.1.2"],
+        )
+        # 192.168.1.1 expired before GET; 192.168.1.2 is live.
+        mock_redis.get.side_effect = [None, None, b"Active ban", b"1"]
+        mock_redis.ttl.return_value = 300
+
+        with patch("src.app.core.utils.cache.client", mock_redis):
+            entries, total = await get_banned_ips_page(limit=10, offset=0)
+
+        assert total == 1
+        assert [e["ip"] for e in entries] == ["192.168.1.2"]
+
 
 class TestGetViolationStats:
     """Test violation statistics."""

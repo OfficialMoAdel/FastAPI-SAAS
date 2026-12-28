@@ -18,6 +18,7 @@ from src.app.core.pagination import (
 )
 from src.app.core.rbac.dependencies import requires_permission
 from src.app.core.rbac.permissions import Permission
+from src.app.modules.notifications.models import NotificationStatus
 from src.app.modules.notifications.schemas import (
     EmailTemplateOverrideCreate,
     EmailTemplateOverrideResponse,
@@ -99,7 +100,7 @@ async def send_notification(
 )
 async def list_notifications(
     ctx: RequestContextDep,
-    status: str | None = Query(None, description="Filter by status"),
+    status: NotificationStatus | None = Query(None, description="Filter by status"),
     start_date: datetime | None = Query(None, description="Filter from date"),
     end_date: datetime | None = Query(None, description="Filter to date"),
     pagination: PaginationParams = Depends(pagination_dependency(default_per_page=100)),
@@ -134,7 +135,7 @@ async def list_notifications(
 )
 async def list_notifications_keyset(
     ctx: RequestContextDep,
-    status: str | None = Query(None, description="Filter by status"),
+    status: NotificationStatus | None = Query(None, description="Filter by status"),
     start_date: datetime | None = Query(None, description="Filter from date"),
     end_date: datetime | None = Query(None, description="Filter to date"),
     pagination: CursorPaginationParams = Depends(cursor_pagination_dependency(id_type=UUID)),

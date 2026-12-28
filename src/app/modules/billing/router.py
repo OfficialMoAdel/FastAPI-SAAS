@@ -449,8 +449,13 @@ async def create_checkout_session(
 ) -> Any:
     """Create a Stripe checkout session (supports Idempotency-Key header and legacy body field)."""
     replay_key, external_seed = idem.resolve_key_with_legacy_fallback(body_key=data.idempotency_key)
+    if external_seed is None and data.idempotency_key and data.idempotency_key.strip():
+        # F-02: Even when IDEMPOTENCY_ENABLED=False disables DB replay caching, keep
+        # caller-supplied Stripe keys isolated by tenant/actor/route so distinct tenants
+        # sharing the platform Stripe key can never collide on raw client strings.
+        external_seed = data.idempotency_key
     stripe_key = idem.derive_external_key(prefix="co", key=external_seed) if external_seed else None
-    effective_data = data.model_copy(update={"idempotency_key": stripe_key}) if stripe_key else data
+    effective_data = data.model_copy(update={"idempotency_key": stripe_key})
 
     service = get_checkout_service(ctx.db)
     return await idem.execute(

@@ -1,8 +1,9 @@
 """Audit logging service for tracking system actions."""
 
+import asyncio
 import csv
 import io
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import UUID
@@ -17,8 +18,8 @@ from structlog import get_logger
 from src.app.core.db.database import get_db_context
 from src.app.core.db.scoped import execute_scoped, stream_scoped
 from src.app.core.json_utils import json_dumps
-from src.app.core.pagination import build_keyset_response, paginate_keyset
-from src.app.core.shutdown import is_draining
+from src.app.core.pagination import build_keyset_response, paginate_keyset, validate_offset_limit
+from src.app.core.shutdown import get_shutdown_event, is_draining
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.core.utils import cache as redis_cache
 from src.app.core.utils.ip_utils import sanitize_ip_for_db
@@ -36,6 +37,58 @@ EXPORT_MAX_RECORDS = 100_000
 _EXPORT_COLUMNS = (
     "id", "action", "user_id", "entity_type", "entity_id", "details", "ip_address", "user_agent", "created_at",
 )
+
+
+_EXPORT_DRAIN_SENTINEL = object()
+
+
+async def _iter_export_rows_until_draining(
+    rows_iter: AsyncIterator[Any],
+) -> AsyncGenerator[Any]:
+    """Yield streamed DB rows until exhaustion or shutdown drain (wakes mid-fetch)."""
+    shutdown_event = get_shutdown_event()
+
+    async def _next_row() -> Any:
+        return await anext(rows_iter)
+
+    shutdown_task: asyncio.Task[bool] = asyncio.create_task(shutdown_event.wait())
+    try:
+        while True:
+            if is_draining() or shutdown_event.is_set():
+                yield _EXPORT_DRAIN_SENTINEL
+                return
+
+            next_row_task: asyncio.Task[Any] = asyncio.create_task(_next_row())
+            try:
+                done, _ = await asyncio.wait(
+                    {next_row_task, shutdown_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if not next_row_task.done():
+                    next_row_task.cancel()
+                    await asyncio.gather(next_row_task, return_exceptions=True)
+
+            if shutdown_task in done and next_row_task not in done:
+                yield _EXPORT_DRAIN_SENTINEL
+                return
+
+            try:
+                row = next_row_task.result()
+            except StopAsyncIteration:
+                return
+
+            if is_draining():
+                yield _EXPORT_DRAIN_SENTINEL
+                return
+            yield row
+    finally:
+        if not shutdown_task.done():
+            shutdown_task.cancel()
+            await asyncio.gather(shutdown_task, return_exceptions=True)
+        aclose = getattr(rows_iter, "aclose", None)
+        if callable(aclose):
+            await aclose()
 
 
 def _export_record(log: AuditLog) -> dict[str, Any]:
@@ -265,8 +318,8 @@ class AuditLogService:
                 elif export_format == "json":
                     yield b"[\n"
                 first = True
-                async for log in result.scalars():
-                    if is_draining():
+                async for log in _iter_export_rows_until_draining(aiter(result.scalars())):
+                    if log is _EXPORT_DRAIN_SENTINEL:
                         logger.warning(
                             "audit_export_interrupted_by_shutdown",
                             tenant_id=str(effective_tenant),
@@ -391,6 +444,7 @@ class AuditLogService:
             List of audit log entries with eager-loaded user data
         """
         # AuditLogRead does not project nested user fields; avoid unnecessary LEFT OUTER JOIN
+        validate_offset_limit(offset, limit)
         query = _compose_filters(
             select(AuditLog),
             AuditFilter(
@@ -463,6 +517,7 @@ class AuditLogService:
         Raises:
             ValueError: If ``cursor`` is malformed — callers surface 422.
         """
+        validate_offset_limit(0, limit)
         stmt = _compose_filters(
             select(AuditLog),
             AuditFilter(
@@ -510,6 +565,7 @@ class AuditLogService:
         running those concurrently via asyncio.gather on one AsyncSession is
         not safe, so the window function is the correct consolidation.
         """
+        validate_offset_limit(offset, limit)
         total_col = func.count().over().label("total")
         filters = AuditFilter(
             action=action,

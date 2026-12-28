@@ -236,6 +236,7 @@ class UserService:
 
         user_internal = UserCreateInternal(**user_dict)
 
+        committed = False
         try:
             # B8/H-7-advisory: FastCRUD.create without schema_to_select returns
             # None (fastcrud 0.20.1 execution.py). Flush inside the open
@@ -296,28 +297,33 @@ class UserService:
                 )
 
             await self.db.commit()
-
-            # M22: send verification email after the user row commits.
-            # Decoupled via injected email_verifier (PR-10): routers inject it,
-            # UserService no longer imports AuthService directly.
-            if email_verifier is not None:
-                try:
-                    await email_verifier(result.email)
-                except Exception as email_err:
-                    logger.error(
-                        "Failed to send verification email during registration",
-                        error=str(email_err),
-                        user_id=result.id,
-                    )
+            committed = True
 
         except IntegrityError as e:
-            # Race: duplicate created between check and insert.
-            # S-M2: same uniform generic response — the unique constraint name
+            # Race: duplicate created between check and insert, or other FK/constraint violation.
+            # S-M2: uniform generic response for unique collisions — the constraint name
             # would otherwise reveal which field collided.
+            await self.db.rollback()
+            committed = True
             if "uq_user_email_tenant" in str(e) or "uq_user_username_tenant" in str(e):
-                await self.db.rollback()
                 raise DuplicateError("credentials", message="An account with these credentials already exists") from e
             raise
+        finally:
+            if not committed:
+                await self.db.rollback()
+
+        # M22: send verification email after the user row commits.
+        # Decoupled via injected email_verifier (PR-10): routers inject it,
+        # UserService no longer imports AuthService directly.
+        if email_verifier is not None:
+            try:
+                await email_verifier(result.email)
+            except Exception as email_err:
+                logger.error(
+                    "Failed to send verification email during registration",
+                    error=str(email_err),
+                    user_id=result.id,
+                )
 
         return result
 

@@ -472,6 +472,50 @@ class ChatCompletionService:
         """Preflight ownership checks and commit the user message before opening ``StreamingResponse``."""
         return await self._prepare_turn(session_id, user_id, request)
 
+    def _schedule_orphan_user_message_cleanup(
+        self,
+        *,
+        user_message_id: int,
+        tenant_ctx: Any,
+        session_factory: Any,
+        log: Any,
+    ) -> None:
+        """Delete a pre-committed user turn when streaming fails or drains before yielding content."""
+        from contextlib import nullcontext
+
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from src.app.core.tenancy.lifecycle import bound_tenant
+        from src.app.core.utils.background_task import create_safe_task
+        from src.app.shared.exceptions import AppException
+
+        messages_crud = _ai_svc_attr("crud_chat_messages", crud_chat_messages)
+
+        async def _cleanup() -> None:
+            try:
+                scope = bound_tenant(tenant_ctx) if tenant_ctx else nullcontext()
+                with scope:
+                    async with session_factory() as fresh_db:
+                        await messages_crud.delete(db=fresh_db, id=user_message_id)
+                        await fresh_db.commit()
+            except (
+                AppException,
+                SQLAlchemyError,
+                OSError,
+                RuntimeError,
+                TimeoutError,
+                LookupError,
+                ValueError,
+                TypeError,
+            ) as err:
+                log.warning(
+                    "Failed to clean up orphaned streamed chat user message",
+                    id=user_message_id,
+                    error=str(err),
+                )
+
+        create_safe_task(_cleanup(), name="ai_stream_orphan_user_msg_cleanup")
+
     async def complete_stream(
         self,
         session_id: int,
@@ -493,17 +537,21 @@ class ChatCompletionService:
         active_provider_name = str(getattr(self.provider, "provider_name", "unknown"))
         active_model = model
         current_tenant = get_tenant()
+        completed_normally = False
 
         try:
             if is_draining():
                 yield _shutdown_interrupted_chunk()
                 return
+            interrupted = False
             try:
                 async for chunk in _iter_until_draining(
                     self._invoke_chat_stream(
                         self.provider, model, turn.history, turn.temperature, turn.max_tokens, turn.system_prompt
                     )
                 ):
+                    if chunk.get("interrupted"):
+                        interrupted = True
                     content = chunk.get("content", "")
                     if content:
                         response_chunks.append(content)
@@ -528,6 +576,8 @@ class ChatCompletionService:
                                 fb, fb_model, turn.history, turn.temperature, turn.max_tokens, turn.system_prompt
                             )
                         ):
+                            if chunk.get("interrupted"):
+                                interrupted = True
                             content = chunk.get("content", "")
                             if content:
                                 response_chunks.append(content)
@@ -545,6 +595,7 @@ class ChatCompletionService:
                     if isinstance(primary_err, ChatCompletionError):
                         raise primary_err
                     raise ChatCompletionError(err_msg, err_code, model) from primary_err
+            completed_normally = not interrupted
         finally:
             full_response = "".join(response_chunks)
             if full_response:
@@ -639,6 +690,13 @@ class ChatCompletionService:
                         est_prompt_tokens,
                         est_completion_tokens,
                     )
+                )
+            elif not completed_normally and turn.user_message_id is not None:
+                self._schedule_orphan_user_message_cleanup(
+                    user_message_id=turn.user_message_id,
+                    tenant_ctx=current_tenant,
+                    session_factory=session_factory,
+                    log=log,
                 )
 
 

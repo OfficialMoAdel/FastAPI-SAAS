@@ -96,23 +96,17 @@ class TestKeysetOverRealRows:
         assert second["next_cursor"] is None
 
     @pytest.mark.asyncio
-    async def test_a_full_page_with_no_next_row_still_offers_a_cursor(self, db_session) -> None:
-        """Exactly ``limit`` rows: "full" is not "more", and the next hop is empty.
-
-        This is the documented contract (``next_cursor`` iff the page is full),
-        so the client makes ONE extra request that returns nothing rather than
-        the server paying a look-ahead query on every page.
-        """
+    async def test_a_full_page_with_no_next_row_terminates_without_extra_hop(self, db_session) -> None:
+        """F-21: single-query limit+1 lookahead detects exact-multiple final pages immediately."""
         tenant = await _tenant(db_session)
         for _ in range(2):
             await _add_log(db_session, tenant.id, BASE)
 
         service = AuditLogService(db_session)
         first = await service.query_logs_keyset(tenant.id, limit=2)
-        assert first["has_next"] is True
-
-        empty = await service.query_logs_keyset(tenant.id, cursor=first["next_cursor"], limit=2)
-        assert empty == {"items": [], "next_cursor": None, "has_next": False, "limit": 2}
+        assert len(first["items"]) == 2
+        assert first["has_next"] is False
+        assert first["next_cursor"] is None
 
     @pytest.mark.asyncio
     async def test_an_empty_tenant_gets_an_empty_page(self, db_session) -> None:

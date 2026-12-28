@@ -319,6 +319,13 @@ class OutboxHealthSnapshot:
     oldest_pending_age_seconds: float | None = None
 
 
+def _ensure_utc(dt: datetime) -> datetime:
+    """Normalize timestamps to timezone-aware UTC (defensive against naive caller/SQLite values)."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
 def _resolve_outbox_tenant_id(tenant_id: UUID | str | None) -> UUID:
     if isinstance(tenant_id, UUID):
         return tenant_id
@@ -423,7 +430,7 @@ async def drain_outbox_batch(
     stopping cleanly before ``max_duration_seconds`` so ARQ timeouts never
     roll back already-published rows.
     """
-    current_time = now or datetime.now(UTC)
+    current_time = _ensure_utc(now) if now is not None else datetime.now(UTC)
     publish_fn = publisher or _default_publish
     deadline = time.monotonic() + max_duration_seconds if max_duration_seconds > 0 else None
 
@@ -530,7 +537,7 @@ async def get_outbox_health_snapshot(
     """Collect single-query aggregate backlog and dead-letter counts for ``outbox_events``."""
     if stale_after_seconds < 0:
         raise ValueError("stale_after_seconds must be >= 0")
-    current_time = now or datetime.now(UTC)
+    current_time = _ensure_utc(now) if now is not None else datetime.now(UTC)
     stale_cutoff = current_time - timedelta(seconds=stale_after_seconds)
 
     stmt = select(
@@ -620,7 +627,10 @@ async def _purge_outbox_rows_by_cutoff(
 
         del_stmt = (
             delete(OutboxEvent)
-            .where(OutboxEvent.id.in_(batch_ids))
+            .where(
+                OutboxEvent.id.in_(batch_ids),
+                OutboxEvent.status == status.value,
+            )
             .execution_options(synchronize_session=False)
         )
         result = await db.execute(del_stmt)
@@ -657,7 +667,7 @@ async def purge_published_outbox_events(
     """Delete published outbox rows older than ``retention_days`` in bounded chunks (P0-7 + Wave 2 P2-19)."""
     if retention_days < 1:
         raise ValueError("retention_days must be >= 1")
-    current_time = now or datetime.now(UTC)
+    current_time = _ensure_utc(now) if now is not None else datetime.now(UTC)
     cutoff = current_time - timedelta(days=retention_days)
     return await _purge_outbox_rows_by_cutoff(
         db,
@@ -684,7 +694,7 @@ async def purge_dead_lettered_outbox_events(
     """
     if retention_days < 1:
         raise ValueError("retention_days must be >= 1")
-    current_time = now or datetime.now(UTC)
+    current_time = _ensure_utc(now) if now is not None else datetime.now(UTC)
     cutoff = current_time - timedelta(days=retention_days)
     return await _purge_outbox_rows_by_cutoff(
         db,
