@@ -49,6 +49,7 @@ async def _iter_until_draining(
     async def _next_chunk() -> dict[str, Any]:
         return await anext(stream_iter)
 
+    shutdown_task: asyncio.Task[bool] = asyncio.create_task(shutdown_event.wait())
     try:
         while True:
             if shutdown_event.is_set():
@@ -56,22 +57,27 @@ async def _iter_until_draining(
                 return
 
             next_chunk_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(_next_chunk())
-            shutdown_task: asyncio.Task[bool] = asyncio.create_task(shutdown_event.wait())
             try:
                 done, _ = await asyncio.wait(
                     {next_chunk_task, shutdown_task},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
             finally:
-                unfinished = [t for t in (next_chunk_task, shutdown_task) if not t.done()]
-                for task in unfinished:
-                    task.cancel()
-                if unfinished:
-                    await asyncio.gather(*unfinished, return_exceptions=True)
+                if not next_chunk_task.done():
+                    next_chunk_task.cancel()
+                    results = await asyncio.gather(next_chunk_task, return_exceptions=True)
+                    cancel_outcome = results[0]
+                    if (
+                        isinstance(cancel_outcome, Exception)
+                        and not isinstance(cancel_outcome, StopAsyncIteration)
+                    ):
+                        logger.debug(
+                            "ai_stream_chunk_cancelled_with_error",
+                            error_type=type(cancel_outcome).__name__,
+                            error=str(cancel_outcome),
+                        )
 
             if shutdown_task in done and next_chunk_task not in done:
-                if next_chunk_task.done() and not next_chunk_task.cancelled():
-                    next_chunk_task.exception()
                 yield _shutdown_interrupted_chunk()
                 return
 
@@ -83,6 +89,9 @@ async def _iter_until_draining(
             if chunk.get("done"):
                 return
     finally:
+        if not shutdown_task.done():
+            shutdown_task.cancel()
+            await asyncio.gather(shutdown_task, return_exceptions=True)
         aclose = getattr(stream_iter, "aclose", None)
         if callable(aclose):
             await aclose()

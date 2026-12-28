@@ -177,3 +177,16 @@ class TestGracefulUvicornServerSignals:
             assert server.force_exit is True
 
         assert super_exit.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_non_enum_signal_number_still_triggers_super_handle_exit(self) -> None:
+        server = _make_server(drain_delay_seconds=0.0)
+        server._loop = asyncio.get_running_loop()
+        server.started = True
+
+        with patch.object(uvicorn.Server, "handle_exit") as super_exit:
+            server.handle_exit(999, None)
+            await asyncio.sleep(0)
+
+        assert is_draining() is True
+        super_exit.assert_called_once_with(999, None)

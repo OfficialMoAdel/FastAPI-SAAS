@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, BinaryIO, cast
 from uuid import UUID
@@ -27,7 +27,7 @@ from structlog import get_logger
 from src.app.clients.storage.local_storage import LocalStorage
 from src.app.core.config import settings as app_settings
 from src.app.core.db.scoped import execute_scoped
-from src.app.core.pagination import validate_offset_limit
+from src.app.core.pagination import MAX_PER_PAGE, validate_offset_limit
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.modules.storage.admin import ResolvedStorage, StorageAdminService
 from src.app.modules.storage.errors import (
@@ -455,7 +455,7 @@ class StorageService:
         user_id: int | None = None,
         mime_type: str | None = None,
         offset: int = 0,
-        limit: int = 50,
+        limit: int = min(50, MAX_PER_PAGE),
     ) -> dict[str, Any]:
         """List files for a tenant with pagination."""
         validate_offset_limit(offset, limit)
@@ -493,7 +493,7 @@ class StorageService:
                 model=File,
                 scope=ExplicitTenant(tenant_id=tenant_id, reason="legacy-criterion:File"),
             )
-            rows: Any = result.all()
+            rows: Sequence[Any] = result.all()
             files = [row[0] for row in rows]
             if rows:
                 total_count = rows[0][1]

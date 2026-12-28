@@ -1,4 +1,7 @@
 import asyncio
+import logging
+import sys
+import time
 from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Any
@@ -156,9 +159,25 @@ async def cleanup_published_outbox_events_task(ctx: dict) -> str:
         purge_published_outbox_events,
     )
 
+    # Share a 45s wall-clock budget across both purges so the combined run plus
+    # get_outbox_health_snapshot always completes well within the 60s ARQ cron timeout.
+    total_budget_seconds = 45.0
+    published_budget_seconds = 25.0
+    started = time.monotonic()
+
     async with job_bypass_context("Purging terminal outbox events and checking backlog health") as db:
-        removed_published = await purge_published_outbox_events(db, batch_size=1000)
-        removed_dead_lettered = await purge_dead_lettered_outbox_events(db, batch_size=1000)
+        removed_published = await purge_published_outbox_events(
+            db,
+            batch_size=1000,
+            max_duration_seconds=published_budget_seconds,
+        )
+        elapsed = time.monotonic() - started
+        dlq_budget_seconds = max(5.0, round(total_budget_seconds - elapsed, 3))
+        removed_dead_lettered = await purge_dead_lettered_outbox_events(
+            db,
+            batch_size=1000,
+            max_duration_seconds=dlq_budget_seconds,
+        )
         snapshot = await get_outbox_health_snapshot(db)
     if removed_published > 0:
         logger.info("outbox_published_rows_purged", removed=removed_published)
@@ -257,6 +276,10 @@ async def startup(ctx: Worker) -> None:
     # the DEFAULT processor chain — no SanitizingProcessor — by the time this
     # hook ran. Job logs are exactly where tokens/emails/DSNs appear, so the
     # redaction is the whole point.
+    from src.app.core.shutdown import reset_draining
+
+    reset_draining()
+
     missing = assert_all_jobs_registered()
     if missing:
         raise RuntimeError(
@@ -361,6 +384,7 @@ async def shutdown(ctx: Worker) -> None:
     from src.app.core.logger import shutdown_logging
     from src.app.core.redis_provider import shutdown as shutdown_clients
     from src.app.core.security.session_manager import session_manager
+    from src.app.core.shutdown import mark_draining
     from src.app.core.utils.background_task import drain_background_tasks
     from src.app.core.worker.registry import require_feature_collaborators
 
@@ -370,14 +394,43 @@ async def shutdown(ctx: Worker) -> None:
         except Exception as e:  # noqa: BLE001 - teardown must not mask exit
             logger.warning(f"Worker {label} failed", error=str(e))
 
-    def _run_sync_teardown(label: str, fn: Callable[[], Any]) -> None:
+    def _run_sync_teardown(
+        label: str,
+        fn: Callable[[], Any],
+        *,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> None:
         try:
             fn()
         except Exception as e:  # noqa: BLE001 - teardown must not mask exit
-            logger.warning(f"Worker {label} failed", error=str(e))
+            if on_error is not None:
+                on_error(e)
+            else:
+                logger.warning(f"Worker {label} failed", error=str(e))
+
+    def _report_logging_teardown_error(exc: Exception) -> None:
+        msg = f"Worker logging shutdown failed: {exc}"
+        if logging.lastResort is not None:
+            logging.lastResort.handle(
+                logging.LogRecord(
+                    name=__name__,
+                    level=logging.WARNING,
+                    pathname=__file__,
+                    lineno=0,
+                    msg=msg,
+                    args=(),
+                    exc_info=None,
+                )
+            )
+        else:
+            print(msg, file=sys.stderr)
 
     async def _close_webhook_http() -> None:
         await require_feature_collaborators().close_webhook_http_client()
+
+    # 0. Flip the process-wide draining flag so database.py's
+    #    `engine_created_while_draining` guard covers worker teardown too.
+    mark_draining()
 
     # 1. Drain fire-and-forget tasks spawned inside jobs (e.g., webhooks/delivery.py:168)
     #    while DB, Redis, and outbound HTTP clients are still open.
@@ -410,8 +463,9 @@ async def shutdown(ctx: Worker) -> None:
 
     logger.info("Worker end")
 
-    # 6. Flush buffered structlog QueueListener records last
-    shutdown_logging()
+    # 6. Flush buffered structlog QueueListener records last (isolated via stderr/lastResort
+    #    so a logging teardown error never re-enqueues into the stopping QueueHandler or masks exit).
+    _run_sync_teardown("logging shutdown", shutdown_logging, on_error=_report_logging_teardown_error)
 
 
 # Job names the web process enqueues at RUNTIME via enqueue_job (verified

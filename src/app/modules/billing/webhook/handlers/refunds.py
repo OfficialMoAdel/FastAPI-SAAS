@@ -15,7 +15,7 @@ from src.app.core.db.scoped import ScopedResult, execute_scoped
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.modules.billing import webhook as _pkg
 from src.app.modules.billing.lifecycle import extract_invoice_subscription_id
-from src.app.modules.billing.models import BillingRecord
+from src.app.modules.billing.models import LEGACY_DELTA_RESIDUAL_MARKER, BillingRecord
 from src.app.modules.billing.schemas import (
     BillingRecordCreateInternal,
 )
@@ -256,7 +256,7 @@ async def handle_charge_refunded(event: StripeEvent) -> None:
 
 
 _REFUND_OWNER_RETRY_MAX_AGE_SECONDS = 1800
-_LEGACY_DELTA_RESIDUAL_MARKER = " [partial-delta-residual]"
+_LEGACY_DELTA_RESIDUAL_MARKER = LEGACY_DELTA_RESIDUAL_MARKER
 
 
 def _is_residual_delta_row(row: BillingRecord) -> bool:

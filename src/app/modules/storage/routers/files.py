@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep
 from src.app.core.db.database import async_get_db
-from src.app.core.pagination import PaginationParams, pagination_dependency
+from src.app.core.pagination import PaginationParams, build_paginated_response, pagination_dependency
 from src.app.core.rbac.dependencies import requires_permission
 from src.app.core.rbac.permissions import Permission
 from src.app.modules.storage.schemas import (
@@ -130,14 +130,12 @@ async def list_files(
     items = files_data.get("items", [])
     total = files_data.get("total", 0)
 
-    return {
-        "items": items,
-        "total": total,
-        "page": pagination.page,
-        "per_page": pagination.per_page,
-        "has_next": pagination.page * pagination.per_page < total,
-        "has_previous": pagination.page > 1,
-    }
+    return build_paginated_response(
+        items=items,
+        total=total,
+        page=pagination.page,
+        per_page=pagination.per_page,
+    )
 
 
 @router.get("/quota", response_model=QuotaResponse, dependencies=[Depends(requires_permission(Permission.FILES_READ))])

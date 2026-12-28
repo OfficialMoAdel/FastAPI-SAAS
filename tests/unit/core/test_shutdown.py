@@ -211,3 +211,46 @@ class TestSharedDisposeEngines:
         finally:
             db_module._async_engine = orig_main
             db_module._audit_engine = orig_audit
+
+    @pytest.mark.asyncio
+    async def test_dispose_engines_isolates_arbitrary_driver_exception(self) -> None:
+        class _CustomDriverError(Exception):
+            pass
+
+        orig_main = db_module._async_engine
+        orig_audit = db_module._audit_engine
+        orig_session = db_module._local_session
+        fake_main = MagicMock(dispose=AsyncMock(side_effect=_CustomDriverError("driver fail")))
+        fake_audit = MagicMock(dispose=AsyncMock())
+        db_module._async_engine = fake_main
+        db_module._audit_engine = fake_audit
+        db_module._local_session = MagicMock()
+        try:
+            await dispose_engines()
+            fake_main.dispose.assert_awaited_once()
+            fake_audit.dispose.assert_awaited_once()
+            assert db_module._async_engine is None
+            assert db_module._audit_engine is None
+            assert db_module._local_session is None
+        finally:
+            db_module._async_engine = orig_main
+            db_module._audit_engine = orig_audit
+            db_module._local_session = orig_session
+
+    def test_app_settings_rejects_default_per_page_above_max_per_page(self) -> None:
+        from src.app.core.config.app import AppSettings
+
+        with pytest.raises(ValidationError, match="PAGINATION_DEFAULT_PER_PAGE"):
+            AppSettings(PAGINATION_DEFAULT_PER_PAGE=50, PAGINATION_MAX_PER_PAGE=25)
+
+    def test_env_validator_warns_when_shutdown_budgets_exceed_docker_headroom(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.app.core.env_validator import EnvironmentValidator, ValidationSeverity
+
+        monkeypatch.setenv("SHUTDOWN_DRAIN_DELAY_SECONDS", "20")
+        monkeypatch.setenv("SHUTDOWN_BG_TASK_TIMEOUT_SECONDS", "15")
+        warnings = EnvironmentValidator._check_shutdown_budgets()
+        assert len(warnings) == 1
+        assert warnings[0].severity == ValidationSeverity.WARNING
+        assert warnings[0].key == "SHUTDOWN_DRAIN_DELAY_SECONDS"

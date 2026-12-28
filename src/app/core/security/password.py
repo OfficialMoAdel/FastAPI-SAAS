@@ -68,6 +68,12 @@ async def shutdown_bcrypt_executor_bounded(timeout: float = 3.0) -> bool:
     except TimeoutError:
         _jwt_logger.warning("bcrypt_executor_shutdown_timed_out", timeout=timeout)
         executor.shutdown(wait=False, cancel_futures=True)
+    finally:
+        # _get_bcrypt_executor() can lazily rebuild the pool while we awaited; reap it too.
+        leftover = _bcrypt_executor
+        _bcrypt_executor = None
+        if leftover is not None and leftover is not executor:
+            leftover.shutdown(wait=False, cancel_futures=True)
     return True
 
 

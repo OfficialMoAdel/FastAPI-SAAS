@@ -1,6 +1,6 @@
 """Rate limit API router - HTTP handlers delegating to service layer."""
 
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Request, status
 from fastcrud import PaginatedListResponse
@@ -44,8 +44,8 @@ async def write_rate_limit(
 async def read_rate_limits(
     ctx: RequestContextDep,
     tier_name: str,
-    service: RateLimitService = Depends(get_rate_limit_service),
-    pagination: PaginationParams = Depends(pagination_dependency(default_per_page=10)),
+    service: Annotated[RateLimitService, Depends(get_rate_limit_service)],
+    pagination: Annotated[PaginationParams, Depends(pagination_dependency(default_per_page=10))],
 ) -> Any:
     """Get paginated rate limits for a tier (authenticated).
 

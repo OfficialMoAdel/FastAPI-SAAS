@@ -73,6 +73,8 @@ SECURITY_KEY_PATTERNS: tuple[str, ...] = (
     "security:ban:*",
     # auto_ban.py: BAN_COUNT_KEY_PREFIX.
     "security:ban_count:*",
+    # auto_ban.py: BAN_INDEX_KEY (ZSET outside security:ban:*).
+    "security:ban_index*",
     # auto_ban.py: VIOLATIONS_KEY_PREFIX. Also NOT under ``security:ban:*``.
     "security:violations:*",
     # gcra_rate_limit.py:141 — ``f"gcra:{key}"``. Every counter the GCRA engine

@@ -5,6 +5,8 @@ Extracted per PR-09 (Finding #5) from main.py.
 
 from __future__ import annotations
 
+import html
+import json
 from collections.abc import Iterator
 from typing import Any
 
@@ -178,30 +180,71 @@ def build_custom_openapi(app: FastAPI) -> dict[str, Any]:
     return app.openapi_schema
 
 
+def _render_inline_redoc_html(
+    *,
+    spec: dict[str, Any],
+    title: str,
+    redoc_js_url: str = "https://cdn.jsdelivr.net/npm/redoc@2/bundles/redoc.standalone.js",
+    redoc_favicon_url: str = "https://fastapi.tiangolo.com/img/favicon.png",
+) -> HTMLResponse:
+    """Render ReDoc with an embedded OpenAPI spec so superuser-gated staging docs work in browsers."""
+    safe_title = html.escape(title, quote=True)
+    safe_spec = (
+        json.dumps(spec)
+        .replace("</", "<\\/")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+    body = f"""<!DOCTYPE html>
+<html>
+<head>
+<title>{safe_title}</title>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link href="https://fonts.googleapis.com/css?family=Montserrat:300,400,700|Roboto:300,400,700" rel="stylesheet">
+<link rel="shortcut icon" href="{redoc_favicon_url}">
+<style>body {{ margin: 0; padding: 0; }}</style>
+</head>
+<body>
+<noscript>ReDoc requires Javascript to function. Please enable it to browse the documentation.</noscript>
+<div id="redoc-container"></div>
+<script src="{redoc_js_url}"></script>
+<script>Redoc.init({safe_spec}, {{}}, document.getElementById('redoc-container'));</script>
+</body>
+</html>"""
+    return HTMLResponse(body)
+
+
 def mount_docs_routes(application: FastAPI, environment: EnvironmentOption) -> None:
     """Mount Swagger/ReDoc/OpenAPI routes outside production (superuser-gated in staging)."""
     if environment == EnvironmentOption.PRODUCTION:
         return
-    docs_router = (
-        APIRouter()
-        if environment == EnvironmentOption.LOCAL
-        else APIRouter(dependencies=[Depends(get_current_superuser)])
-    )
+    is_local = environment == EnvironmentOption.LOCAL
+    docs_router = APIRouter() if is_local else APIRouter(dependencies=[Depends(get_current_superuser)])
 
     @docs_router.get("/docs", include_in_schema=False)
     async def get_swagger_documentation() -> HTMLResponse:
-        return get_swagger_ui_html(openapi_url="/openapi.json", title="docs")
+        swagger_title = f"{application.title} - Swagger UI"
+        if is_local:
+            return get_swagger_ui_html(openapi_url="/openapi.json", title=swagger_title)
+        # Staging docs are superuser-gated (Bearer JWT); embed the cached schema
+        # inline so Swagger UI does not fail with 401 on an unauthenticated browser XHR.
+        return get_swagger_ui_html(
+            openapi_url="/openapi.json",
+            title=swagger_title,
+            swagger_ui_parameters={"spec": application.openapi()},
+        )
 
     @docs_router.get("/redoc", include_in_schema=False)
     async def get_redoc_documentation() -> HTMLResponse:
-        return get_redoc_html(openapi_url="/openapi.json", title="docs")
+        redoc_title = f"{application.title} - ReDoc"
+        if is_local:
+            return get_redoc_html(openapi_url="/openapi.json", title=redoc_title)
+        return _render_inline_redoc_html(spec=application.openapi(), title=redoc_title)
 
     @docs_router.get("/openapi.json", include_in_schema=False)
     async def openapi() -> dict[str, Any]:
-        out: dict[str, Any] = get_openapi(
-            title=application.title, version=application.version, routes=application.routes
-        )
-        return out
+        return application.openapi()
 
     application.include_router(docs_router)
 

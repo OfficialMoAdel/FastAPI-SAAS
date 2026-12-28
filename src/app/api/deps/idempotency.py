@@ -71,30 +71,37 @@ def _get_type_adapter(model: Any) -> TypeAdapter[Any]:
         return TypeAdapter(model)
 
 
+_EMPTY_RESPONSE_SENTINEL_KEY = "__idem_empty_body__"
+
+
 def _extract_cacheable_response_payload(result: Response) -> tuple[int, Any]:
     """Extract ``(status_code, json_payload)`` from a cacheable 2xx ``Response``.
 
-    Supports 204 No Content (empty body) and 2xx JSON responses. Rejects streaming,
-    file, or non-JSON 2xx responses with ``TypeError`` so Pattern A transactions roll
-    back cleanly instead of serving an uncached 200 after a rolled-back DB write.
+    Supports 204 No Content (always bodyless), bodyless 2xx ``Response`` objects
+    (``media_type=None``), and 2xx JSON responses. Rejects streaming, file, or
+    non-JSON 2xx responses with ``TypeError`` so Pattern A transactions roll back
+    cleanly instead of serving an uncached 200 after a rolled-back DB write.
     """
     if isinstance(result, StreamingResponse | FileResponse):
         raise TypeError(
             f"IdempotencyGuard cannot wrap {type(result).__name__}; "
-            "return a response model, JSONResponse, or 204 Response."
+            "return a response model, JSONResponse, or empty 2xx/204 Response."
         )
-    raw_body = bytes(result.body) if result.body else b""
-    if result.status_code == 204 and not raw_body:
+    if result.status_code == 204:
         return 204, None
 
+    raw_body = bytes(result.body) if result.body else b""
     media_type = (result.media_type or "").split(";", 1)[0].strip().lower()
     is_json = isinstance(result, JSONResponse) or media_type == "application/json" or media_type.endswith("+json")
+    if not raw_body:
+        if is_json:
+            return result.status_code, None
+        if not media_type:
+            return result.status_code, {_EMPTY_RESPONSE_SENTINEL_KEY: True}
     if not is_json:
         raise TypeError(
             f"IdempotencyGuard cannot cache non-JSON 2xx Response (media_type={media_type!r})."
         )
-    if not raw_body:
-        return result.status_code, None
     try:
         return result.status_code, orjson.loads(raw_body)
     except orjson.JSONDecodeError as exc:
@@ -138,59 +145,30 @@ class IdempotencyGuard:
         """True when idempotency is enabled and an Idempotency-Key header was supplied."""
         return self.manages_commit()
 
-    def resolve_key(self, *, body_key: str | None = None) -> str | None:
-        """Resolve header vs. legacy body key (e.g., ``POST /billing/checkout``).
-
-        Returns ``None`` immediately when ``IDEMPOTENCY_ENABLED=False`` so disabled
-        deployments perform zero validation and zero body mutation. Treats empty string
-        ``body_key=""`` as omitted for backward compatibility, validates any non-empty
-        key against the canonical regex, rejects header/body mismatch with ``400``, and
-        enforces active tenant context when a key is present.
-        """
-        if not settings.idempotency.IDEMPOTENCY_ENABLED:
-            return None
-
-        norm_body_key = None if body_key in (None, "") else body_key
-        validated_header = (
-            validate_idempotency_key(self._header_key) if self._header_key is not None else None
-        )
-        validated_body = (
-            validate_idempotency_key(norm_body_key) if norm_body_key is not None else None
-        )
-
-        if validated_header is not None and validated_body is not None and validated_header != validated_body:
-            raise IdempotencyKeyInvalidError(
-                "Idempotency-Key header conflicts with body idempotency_key."
-            )
-
-        effective = validated_header if validated_header is not None else validated_body
-        if effective is not None:
-            self.ctx.require_tenant()
-        return effective
-
-    def resolve_key_with_legacy_fallback(
-        self, *, body_key: str | None = None
+    def _resolve_key_internal(
+        self,
+        *,
+        body_key: str | None = None,
+        allow_legacy_body: bool = False,
     ) -> tuple[str | None, str | None]:
-        """Resolve ``(replay_key, external_key_seed)`` with backward-compatible legacy body keys.
-
-        Returns ``(None, None)`` when ``IDEMPOTENCY_ENABLED=False`` or no key is supplied.
-        Header-supplied keys always enforce the strict canonical format (400 on invalid or
-        header/body mismatch). Canonical body-only keys receive full HTTP replay caching and
-        external key derivation. Non-canonical printable legacy body keys (e.g. spaces, ``+``,
-        ``=``, ``/``, ``@``) still validate against control characters, require an active
-        tenant, and return ``(None, body_key)`` so external provider keys remain tenant- and
-        actor-isolated without breaking existing clients with HTTP 400.
-        """
+        """Shared key-resolution engine for strict and legacy-fallback entry points."""
         if not settings.idempotency.IDEMPOTENCY_ENABLED:
             return None, None
 
         norm_body_key = None if body_key in (None, "") else body_key
         if self._header_key is not None:
             validated_header = validate_idempotency_key(self._header_key)
-            if norm_body_key is not None and norm_body_key != validated_header:
-                raise IdempotencyKeyInvalidError(
-                    "Idempotency-Key header conflicts with body idempotency_key."
-                )
+            if norm_body_key is not None:
+                if not allow_legacy_body:
+                    validated_body = validate_idempotency_key(norm_body_key)
+                    if validated_body != validated_header:
+                        raise IdempotencyKeyInvalidError(
+                            "Idempotency-Key header conflicts with body idempotency_key."
+                        )
+                elif norm_body_key != validated_header:
+                    raise IdempotencyKeyInvalidError(
+                        "Idempotency-Key header conflicts with body idempotency_key."
+                    )
             self.ctx.require_tenant()
             return validated_header, validated_header
 
@@ -201,6 +179,11 @@ class IdempotencyGuard:
             self.ctx.require_tenant()
             return norm_body_key, norm_body_key
 
+        if not allow_legacy_body:
+            validated_body = validate_idempotency_key(norm_body_key)
+            self.ctx.require_tenant()
+            return validated_body, validated_body
+
         legacy_key = validate_legacy_body_idempotency_key(norm_body_key)
         self.ctx.require_tenant()
         logger.warning(
@@ -209,6 +192,26 @@ class IdempotencyGuard:
             route_path=normalize_route_path(self.request.url.path),
         )
         return None, legacy_key
+
+    def resolve_key(self, *, body_key: str | None = None) -> str | None:
+        """Resolve header vs. canonical body key (strict 400 on non-canonical body keys)."""
+        replay_key, _ = self._resolve_key_internal(body_key=body_key, allow_legacy_body=False)
+        return replay_key
+
+    def resolve_key_with_legacy_fallback(
+        self, *, body_key: str | None = None
+    ) -> tuple[str | None, str | None]:
+        """Resolve ``(replay_key, external_key_seed)`` with backward-compatible legacy body keys.
+
+        Returns ``(None, None)`` when ``IDEMPOTENCY_ENABLED=False`` or no key is supplied.
+        Header-supplied keys always enforce the strict canonical format (400 on invalid or
+        header/body mismatch). Canonical body-only keys receive full HTTP replay caching and
+        external key derivation. Non-canonical printable legacy body keys (e.g. spaces, ``+``,
+        ``=``, ``/``, ``@``) still validate against control/non-printable characters, require an
+        active tenant, and return ``(None, body_key)`` so external provider keys remain tenant- and
+        actor-isolated without breaking existing clients with HTTP 400.
+        """
+        return self._resolve_key_internal(body_key=body_key, allow_legacy_body=True)
 
     def derive_external_key(self, *, prefix: str, key: str) -> str:
         """Derive a deterministic, tenant- and actor-isolated external provider key."""
@@ -306,8 +309,13 @@ class IdempotencyGuard:
                 "Idempotent-Replayed": "true",
                 "Idempotency-Key": validated_key,
             }
-            if replay_status == 204 and outcome.response_body is None:
+            if replay_status == 204:
                 return Response(status_code=204, headers=replay_headers)
+            if (
+                isinstance(outcome.response_body, dict)
+                and outcome.response_body == {_EMPTY_RESPONSE_SENTINEL_KEY: True}
+            ):
+                return Response(status_code=replay_status, headers=replay_headers)
             return JSONResponse(
                 content=outcome.response_body,
                 status_code=replay_status,

@@ -331,7 +331,12 @@ async def update_auto_ban_config(
 async def list_banned_ips(
     current_user: Annotated[AuthenticatedUser, Depends(get_current_superuser)],  # noqa: ARG001
     service: SecurityServiceDep,
-    limit: int = Query(100, ge=1, le=MAX_PER_PAGE, description="Maximum banned IPs to return"),
+    limit: int = Query(
+        min(100, MAX_PER_PAGE),
+        ge=1,
+        le=MAX_PER_PAGE,
+        description="Maximum banned IPs to return",
+    ),
     offset: int = Query(0, ge=0, le=MAX_OFFSET, description="Offset into active banned IPs"),
 ) -> BannedIPsResponse:
     """Get a bounded page of currently banned IP addresses.

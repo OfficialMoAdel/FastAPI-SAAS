@@ -72,7 +72,12 @@ async def get_job_status(job_id: str) -> JobStatusResponse:
 @router.get("/dlq", response_model=list[DLQItemResponse])
 async def get_dlq_items(
     # P2 pagination-drift fix: align with the shared MAX_PER_PAGE / MAX_OFFSET caps.
-    limit: int = Query(100, ge=1, le=MAX_PER_PAGE, description="Number of items to retrieve"),
+    limit: int = Query(
+        min(100, MAX_PER_PAGE),
+        ge=1,
+        le=MAX_PER_PAGE,
+        description="Number of items to retrieve",
+    ),
     offset: int = Query(0, ge=0, le=MAX_OFFSET, description="Offset for pagination"),
 ) -> list[DLQItemResponse]:
     """

@@ -31,14 +31,15 @@ def validate_legacy_body_idempotency_key(key: str) -> str:
 
     Permits printable non-canonical characters (such as spaces, ``+``, ``=``, ``/``,
     ``@``) sent by pre-idempotency clients while still rejecting empty/blank values,
-    lengths over 255 characters, and C0/DEL control characters.
+    lengths over 255 characters, and non-printable/control Unicode characters
+    (C0/DEL, C1 controls, line/paragraph separators, and bidi format controls).
     """
     if (
         not isinstance(key, str)
         or not key
         or len(key) > 255
         or not key.strip()
-        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in key)
+        or not key.isprintable()
     ):
         raise IdempotencyKeyInvalidError("Invalid idempotency_key body format.")
     return key

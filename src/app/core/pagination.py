@@ -133,7 +133,7 @@ class PaginationParams:
 def get_pagination_params(
     page: int = Query(default=1, ge=1, description="Page number"),
     per_page: int = Query(
-        default=DEFAULT_PER_PAGE,
+        default=min(DEFAULT_PER_PAGE, MAX_PER_PAGE),
         ge=1,
         le=MAX_PER_PAGE,
         description=f"Items per page (max {MAX_PER_PAGE})",

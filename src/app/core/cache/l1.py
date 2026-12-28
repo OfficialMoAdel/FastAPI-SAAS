@@ -27,6 +27,7 @@ TTL expiry.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Hashable, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Protocol, cast
@@ -352,15 +353,25 @@ def start_all_l1_listeners() -> int:
     return started
 
 
-async def stop_all_l1_listeners() -> int:
-    """Stop every registered L1 listener. Returns the count stopped."""
-    stopped = 0
-    for name, channel in _CHANNELS.items():
+async def stop_all_l1_listeners(per_channel_timeout: float = 2.5) -> int:
+    """Stop every registered L1 listener concurrently with per-channel timeout isolation."""
+    if not _CHANNELS:
+        logger.info("l1_listeners_stopped", count=0)
+        return 0
+
+    async def _stop_one(name: str, channel: InvalidationChannel) -> bool:
         try:
-            await channel.stop()
-            stopped += 1
+            await asyncio.wait_for(channel.stop(), timeout=per_channel_timeout)
+            return True
+        except TimeoutError:
+            logger.warning("l1_listener_stop_timed_out", name=name, timeout=per_channel_timeout)
+            return False
         except Exception as e:  # noqa: BLE001 - teardown must not mask shutdown
             logger.error("l1_listener_stop_failed", name=name, error=str(e))
+            return False
+
+    results = await asyncio.gather(*(_stop_one(name, channel) for name, channel in _CHANNELS.items()))
+    stopped = sum(1 for ok in results if ok)
     logger.info("l1_listeners_stopped", count=stopped)
     return stopped
 

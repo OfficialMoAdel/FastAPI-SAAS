@@ -231,6 +231,22 @@ class AuditLogService:
         )
         export_format = criteria.format
 
+        def _emit_export_sentinel(
+            output: io.StringIO,
+            writer: Any,
+            marker: dict[str, Any],
+            first: bool,
+        ) -> bytes:
+            """Serialize a self-describing truncation/error sentinel row for CSV, JSONL, or JSON exports."""
+            if export_format == "csv":
+                output.seek(0)
+                output.truncate(0)
+                writer.writerow(["", "_export_error", "", "", "", json_dumps(marker, as_str=True), "", "", ""])
+                return output.getvalue().encode("utf-8")
+            if export_format == "jsonl":
+                return json_dumps(marker) + b"\n"
+            return (b"" if first else b",\n") + json_dumps(marker)
+
         async def generate() -> AsyncGenerator[bytes]:
             async with stream_scoped(
                 stmt,
@@ -256,17 +272,7 @@ class AuditLogService:
                             export_format=export_format,
                         )
                         marker = {"_export_error": True, "reason": "server_shutdown"}
-                        if export_format == "csv":
-                            output.seek(0)
-                            output.truncate(0)
-                            writer.writerow(
-                                ["", "_export_error", "", "", "", json_dumps(marker, as_str=True), "", "", ""]
-                            )
-                            yield output.getvalue().encode("utf-8")
-                        elif export_format == "jsonl":
-                            yield json_dumps(marker) + b"\n"
-                        else:
-                            yield (b"" if first else b",\n") + json_dumps(marker)
+                        yield _emit_export_sentinel(output, writer, marker, first)
                         # Deliberately return WITHOUT emitting JSON closing "\n]" so consumers
                         # never mistake a shutdown-interrupted export for a complete snapshot.
                         return
@@ -292,15 +298,7 @@ class AuditLogService:
                             log_action=getattr(log, "action", None),
                         )
                         marker = {"_export_error": True}
-                        if export_format == "csv":
-                            output.seek(0)
-                            output.truncate(0)
-                            writer.writerow(["", "_export_error", "", "", "", '{"_export_error":true}', "", "", ""])
-                            yield output.getvalue().encode("utf-8")
-                        elif export_format == "jsonl":
-                            yield json_dumps(marker) + b"\n"
-                        else:
-                            yield (b"" if first else b",\n") + json_dumps(marker)
+                        yield _emit_export_sentinel(output, writer, marker, first)
                         raise
                     first = False
                 if export_format == "json":
@@ -449,6 +447,7 @@ class AuditLogService:
             user_id: Filter by acting user id.
             action: Filter by action name.
             entity_type: Filter by entity type.
+            entity_id: Filter by entity id.
             start_date: Only rows at/after this timestamp.
             end_date: Only rows at/before this timestamp.
             cursor: Opaque ``next_cursor`` from the previous page, or None for

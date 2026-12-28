@@ -80,6 +80,8 @@ def build_app_container(settings_obj: Settings | Any = settings) -> AppContainer
 def lifespan_factory(
     settings: Settings | Any,
     create_tables_on_start: bool = True,
+    *,
+    include_drain_phases: bool = True,
 ) -> Callable[[FastAPI], _AsyncGeneratorContextManager[Any]]:
     """Create a FastAPI lifespan managing ``AppContainer`` and core startup phases."""
     create_tables_on_start = runtime_setup.resolve_create_tables_on_start(settings, create_tables_on_start)
@@ -131,9 +133,14 @@ def lifespan_factory(
             StartupPhase("rate_policy_gate", _lc._start_rate_policy_gate, None),
             StartupPhase("bypass_recorder_gate", _lc._start_bypass_recorder_gate, None),
             StartupPhase("warm_caches", partial(_lc._start_cache_warmer, initialization_complete), None),
-            StartupPhase("background_tasks", _lc._noop_startup, _drain_background_tasks),
-            StartupPhase("drain_signal", _lc._noop_startup, _lc._mark_draining),
         ]
+        if include_drain_phases:
+            phases.extend(
+                [
+                    StartupPhase("background_tasks", _lc._noop_startup, _drain_background_tasks),
+                    StartupPhase("drain_signal", _lc._noop_startup, _lc._mark_draining),
+                ]
+            )
         with scoped_container(container):
             async with compose_phases(
                 phases,
@@ -168,8 +175,9 @@ def create_application(
         }
     )
     environment = settings.env.ENVIRONMENT
-    if environment != EnvironmentOption.LOCAL:
-        kwargs.update({"docs_url": None, "redoc_url": None, "openapi_url": None})
+    # Always disable FastAPI's built-in docs routes so mount_docs_routes() is the
+    # single owner across LOCAL and STAGING (avoiding shadowed duplicate routes).
+    kwargs.update({"docs_url": None, "redoc_url": None, "openapi_url": None})
     if lifespan is None:
         lifespan = lifespan_factory(settings, create_tables_on_start=create_tables_on_start)
     kwargs.setdefault(
@@ -203,7 +211,11 @@ async def lifespan_with_admin(app: FastAPI) -> AsyncGenerator[None]:
         if settings.env.ENVIRONMENT == EnvironmentOption.PRODUCTION:
             raise RuntimeError("Environment validation failed - refusing to start in production")
 
-    default_lifespan = lifespan_factory(settings, create_tables_on_start=settings.app.CREATE_TABLES_ON_STARTUP)
+    default_lifespan = lifespan_factory(
+        settings,
+        create_tables_on_start=settings.app.CREATE_TABLES_ON_STARTUP,
+        include_drain_phases=False,
+    )
     # P1-1: Drain background tasks before security teardown; stop logging last.
     try:
         async with default_lifespan(app):

@@ -1,8 +1,9 @@
 """R2-03: settings split from core/config.py — app domain."""
 
 from pathlib import Path
+from typing import Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings
 
 # P2-13: default log directory (repo-root/logs); overridable via LOG_DIR.
@@ -111,6 +112,9 @@ class AppSettings(BaseSettings):
     )
 
     # Graceful shutdown & connection draining budgets
+    # Invariant: keep container stop_grace_period / K8s terminationGracePeriodSeconds
+    # >= SHUTDOWN_DRAIN_DELAY_SECONDS + uvicorn --timeout-graceful-shutdown + lifespan teardown
+    # (including SHUTDOWN_BG_TASK_TIMEOUT_SECONDS).
     SHUTDOWN_DRAIN_DELAY_SECONDS: float = Field(
         default=0.0,
         ge=0.0,
@@ -118,12 +122,25 @@ class AppSettings(BaseSettings):
         description=(
             "Delay (seconds) after SIGTERM before GracefulUvicornServer stops accepting connections. "
             "Keep 0.0 in local dev or when Kubernetes preStop handles LB propagation; "
-            "set to 5.0 in Docker/ALB/Nginx deployments running `python -m src.app.server` without preStop."
+            "set to 5.0 in Docker/ALB/Nginx deployments running `python -m src.app.server` without preStop. "
+            "Ensure container stop_grace_period >= drain delay + graceful shutdown timeout + lifespan teardown."
         ),
     )
     SHUTDOWN_BG_TASK_TIMEOUT_SECONDS: float = Field(
         default=5.0,
         ge=0.5,
         le=60.0,
-        description="Max seconds to wait for tracked fire-and-forget background tasks during shutdown.",
+        description=(
+            "Max seconds to wait for tracked fire-and-forget background tasks during web/worker shutdown. "
+            "Must fit within the container stop_grace_period alongside drain delay and HTTP/worker teardown."
+        ),
     )
+
+    @model_validator(mode="after")
+    def _validate_pagination_bounds(self) -> Self:
+        if self.PAGINATION_DEFAULT_PER_PAGE > self.PAGINATION_MAX_PER_PAGE:
+            raise ValueError(
+                f"PAGINATION_DEFAULT_PER_PAGE ({self.PAGINATION_DEFAULT_PER_PAGE}) "
+                f"must be <= PAGINATION_MAX_PER_PAGE ({self.PAGINATION_MAX_PER_PAGE})"
+            )
+        return self

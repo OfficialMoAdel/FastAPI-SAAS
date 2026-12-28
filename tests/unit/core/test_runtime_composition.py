@@ -197,8 +197,6 @@ async def test_lifespan_with_admin_strict_lifo_teardown_order() -> None:
         "drain_bg",
         "security_listeners",
         "stop_observability",
-        "mark_draining",
-        "drain_bg",
         "ai_providers",
         "webhook_http",
         "sso_http",
@@ -316,3 +314,109 @@ async def test_mount_docs_routes_respects_environment() -> None:
         assert (await client.get("/docs")).status_code == 404
         assert (await client.get("/redoc")).status_code == 404
         assert (await client.get("/openapi.json")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_mount_docs_routes_uses_custom_openapi_and_embeds_staging_spec() -> None:
+    from httpx import ASGITransport, AsyncClient
+
+    from src.app.api.deps.auth import get_current_superuser
+    from src.app.api.openapi import setup_custom_openapi
+
+    staging_app = FastAPI(title="StagingAPI", docs_url=None, redoc_url=None, openapi_url=None)
+    setup_custom_openapi(staging_app)
+    mount_docs_routes(staging_app, EnvironmentOption.STAGING)
+    staging_app.dependency_overrides[get_current_superuser] = lambda: MagicMock(is_superuser=True)
+
+    async with AsyncClient(transport=ASGITransport(app=staging_app), base_url="http://test") as client:
+        schema_resp = await client.get("/openapi.json")
+        assert schema_resp.status_code == 200
+        schema_json = schema_resp.json()
+        assert "bearerAuth" in schema_json["components"]["securitySchemes"]
+        assert "ApiKeyAuth" in schema_json["components"]["securitySchemes"]
+
+        swagger_resp = await client.get("/docs")
+        assert swagger_resp.status_code == 200
+        assert "StagingAPI - Swagger UI" in swagger_resp.text
+        assert '"spec":' in swagger_resp.text
+        assert "bearerAuth" in swagger_resp.text
+
+        redoc_resp = await client.get("/redoc")
+        assert redoc_resp.status_code == 200
+        assert "StagingAPI - ReDoc" in redoc_resp.text
+        assert "Redoc.init(" in redoc_resp.text
+        assert "bearerAuth" in redoc_resp.text
+
+
+@pytest.mark.asyncio
+async def test_create_application_does_not_register_duplicate_docs_routes_in_local() -> None:
+    from typing import Any
+
+    from fastapi import APIRouter
+    from httpx import ASGITransport, AsyncClient
+
+    def _collect_paths(routes: list[Any]) -> list[str]:
+        paths: list[str] = []
+        for route in routes:
+            if hasattr(route, "path"):
+                paths.append(route.path)
+            elif hasattr(route, "include_context"):
+                paths.extend(_collect_paths(route.include_context.included_router.routes))
+        return paths
+
+    local_app = composition.create_application(APIRouter(), settings, create_tables_on_start=False)
+    docs_paths = _collect_paths(list(local_app.routes))
+    assert docs_paths.count("/docs") == 1
+    assert docs_paths.count("/redoc") == 1
+    assert docs_paths.count("/openapi.json") == 1
+
+    async with AsyncClient(transport=ASGITransport(app=local_app), base_url="http://test") as client:
+        docs_resp = await client.get("/docs")
+        assert docs_resp.status_code == 200
+        assert f"{settings.app.APP_NAME} - Swagger UI" in docs_resp.text
+
+
+@pytest.mark.asyncio
+async def test_bcrypt_executor_bounded_reaps_rebuilt_pool_during_await() -> None:
+    orig = password_mod._bcrypt_executor
+    rebuilt_shutdown = MagicMock()
+    rebuilt_pool = MagicMock(shutdown=rebuilt_shutdown)
+
+    class _RebuildingExecutor:
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            # Simulate a concurrent background task calling _get_bcrypt_executor() mid-shutdown.
+            password_mod._bcrypt_executor = rebuilt_pool
+
+    password_mod._bcrypt_executor = _RebuildingExecutor()  # type: ignore[assignment]
+    try:
+        assert await password_mod.shutdown_bcrypt_executor_bounded(timeout=1.0) is True
+        assert password_mod._bcrypt_executor is None
+        rebuilt_shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+    finally:
+        password_mod._bcrypt_executor = orig
+
+
+@pytest.mark.asyncio
+async def test_stop_all_l1_listeners_stops_healthy_channels_when_one_hangs() -> None:
+    from src.app.core.cache import l1
+
+    stopped_healthy = False
+
+    class _HangingChannel:
+        async def stop(self) -> None:
+            await asyncio.sleep(10)
+
+    class _FastChannel:
+        async def stop(self) -> None:
+            nonlocal stopped_healthy
+            stopped_healthy = True
+
+    with patch.dict(
+        l1._CHANNELS,
+        {"hanging": _HangingChannel(), "healthy": _FastChannel()},
+        clear=True,
+    ):
+        count = await l1.stop_all_l1_listeners(per_channel_timeout=0.05)
+
+    assert stopped_healthy is True
+    assert count == 1

@@ -57,11 +57,14 @@ target_metadata = Base.metadata
 # default reflection comparator.
 _PG_MANAGED_INDEXES: frozenset[str] = frozenset(
     {
+        "idx_ai_chat_sessions_tenant_user_created",
         "idx_audit_details_gin",
         "idx_audit_logs_tenant_created_id",
         "idx_delivery_tenant_status_created",
         "idx_files_tenant_created",
         "idx_notifications_tenant_created_id",
+        "idx_notifications_tenant_user_created",
+        "idx_outbox_events_dead_lettered_created",
         "idx_user_preferences_preferences_gin",
         "idx_user_preferences_quiet_hours",
         "idx_user_tenant_active",

@@ -289,6 +289,11 @@ class UserService:
                     tenant_id=event_tenant_id,
                     priority=EventPriority.NORMAL,
                 )
+            else:
+                logger.warning(
+                    "user_created_outbox_skipped_missing_tenant",
+                    user_id=result.id,
+                )
 
             await self.db.commit()
 

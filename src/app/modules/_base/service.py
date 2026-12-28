@@ -34,6 +34,7 @@ from fastcrud.crud.validation import validate_pagination_params
 from sqlalchemy import Table, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.exc import UnmappedColumnError
 
 from src.app.core.db.scoped import _CRUD_CACHE, execute_scoped, scoped_crud
 from src.app.core.db.tenant_crud import TenantAwareCRUD
@@ -419,7 +420,7 @@ class BaseService(Generic[T, ReadSchemaT]):
         self,
         *,
         offset: int = 0,
-        limit: int | None = 100,
+        limit: int | None = min(100, MAX_PER_PAGE),
         schema_to_select: Any | None = None,
         sort_columns: str | list[str] | None = None,
         sort_orders: str | list[str] | None = None,
@@ -448,7 +449,7 @@ async def fetch_page_with_total(
     db: AsyncSession,
     *,
     offset: int = 0,
-    limit: int | None = 100,
+    limit: int | None = min(100, MAX_PER_PAGE),
     schema_to_select: Any | None = None,
     sort_columns: str | list[str] | None = None,
     sort_orders: str | list[str] | None = None,
@@ -483,9 +484,19 @@ async def fetch_page_with_total(
     effective_sort_columns = sort_columns
     effective_sort_orders = sort_orders
     if effective_sort_columns is None:
-        table = getattr(getattr(crud, "model", None), "__table__", None)
+        model_cls = getattr(crud, "model", None)
+        table = getattr(model_cls, "__table__", None)
         if isinstance(table, Table):
-            pk_cols = [col.name for col in table.primary_key.columns]
+            mapper = getattr(model_cls, "__mapper__", None)
+            pk_cols: list[str] = []
+            for col in table.primary_key.columns:
+                if mapper is not None:
+                    try:
+                        pk_cols.append(mapper.get_property_by_column(col).key)
+                        continue
+                    except (UnmappedColumnError, KeyError, AttributeError):
+                        pass
+                pk_cols.append(col.key)
             if pk_cols:
                 effective_sort_columns = pk_cols
                 effective_sort_orders = ["asc"] * len(pk_cols)

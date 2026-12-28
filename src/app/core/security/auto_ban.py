@@ -1026,7 +1026,11 @@ async def _fetch_ban_entries(redis_client: Any, ips: list[str]) -> tuple[list[di
         if isinstance(ttl, BaseException):
             ttl_val = 0
         else:
-            ttl_val = int(ttl) if int(ttl) > 0 else 0
+            try:
+                parsed_ttl = int(ttl)
+                ttl_val = parsed_ttl if parsed_ttl > 0 else 0
+            except (TypeError, ValueError):
+                ttl_val = 0
 
         if isinstance(ban_count_str, BaseException):
             ban_count = 1
@@ -1058,7 +1062,75 @@ async def _redis_now_seconds(redis_client: Any) -> int:
     return int(time.time())
 
 
-async def get_banned_ips_page(limit: int = 100, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
+async def backfill_ban_index(redis_client: Any | None = None, *, max_keys: int = 10_000) -> int:
+    """Idempotently backfill pre-existing ``security:ban:{ip}`` keys into ``security:ban_index``.
+
+    Uses ``ZADD NX`` with ``now + remaining_ttl`` so active bans created before the
+    ZSET index rollout remain visible in ``get_banned_ips_page`` even after new bans
+    are recorded, without overwriting fresher scores. Bounded by ``max_keys``.
+    """
+    client = redis_client if redis_client is not None else get_redis()
+    if not client or max_keys < 1:
+        return 0
+
+    try:
+        now_sec = await _redis_now_seconds(client)
+        cursor = 0
+        scanned = 0
+        indexed = 0
+        seen: set[str] = set()
+
+        while scanned < max_keys:
+            cursor, keys = await client.scan(cursor, match="security:ban:*", count=200)
+            batch_ips: list[str] = []
+            batch_keys: list[str] = []
+            for key in keys:
+                key_str = key.decode() if isinstance(key, bytes) else str(key)
+                if key_str.startswith("security:ban_count:"):
+                    continue
+                ip = key_str.removeprefix("security:ban:")
+                if ip and ip not in seen:
+                    seen.add(ip)
+                    batch_ips.append(ip)
+                    batch_keys.append(key_str)
+                    scanned += 1
+                    if scanned >= max_keys:
+                        break
+
+            if batch_keys:
+                ttl_results = await asyncio.gather(
+                    *(client.ttl(k) for k in batch_keys),
+                    return_exceptions=True,
+                )
+                mapping: dict[str, int] = {}
+                for ip, raw_ttl in zip(batch_ips, ttl_results, strict=True):
+                    if isinstance(raw_ttl, BaseException):
+                        continue
+                    try:
+                        parsed_ttl = int(raw_ttl)
+                    except (TypeError, ValueError):
+                        continue
+                    if parsed_ttl > 0:
+                        mapping[ip] = now_sec + parsed_ttl
+                if mapping:
+                    added = await client.zadd(BAN_INDEX_KEY, mapping, nx=True)
+                    indexed += int(added) if isinstance(added, int) else len(mapping)
+
+            if cursor == 0:
+                break
+
+        if indexed > 0:
+            logger.info("auto_ban_index_backfilled", indexed=indexed, scanned=scanned)
+        return indexed
+    except (RedisError, OSError, ValueError, TypeError, AttributeError) as exc:
+        logger.warning("auto_ban_index_backfill_failed", error=str(exc))
+        return 0
+
+
+async def get_banned_ips_page(
+    limit: int = min(100, MAX_PER_PAGE),
+    offset: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
     """Return one deterministic, bounded page of active banned IPs and total active count.
 
     Uses the ``security:ban_index`` ZSET (scored by ``expires_at`` via Redis
@@ -1111,6 +1183,7 @@ async def get_banned_ips_page(limit: int = 100, offset: int = 0) -> tuple[list[d
             if cursor == 0:
                 break
 
+        collected.sort()
         page_ips = collected[offset : offset + limit]
         entries, _stale = await _fetch_ban_entries(redis_client, page_ips)
         return entries, len(collected)

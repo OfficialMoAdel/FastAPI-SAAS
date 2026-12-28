@@ -277,7 +277,11 @@ import count_broad_excepts as counter  # noqa: E402
 #: delete-then-recreate `invalidate_session` try/except block in
 #: `modules/auth/services/tokens.py::rotate_session` with atomic in-place
 #: `session_refresh_in_place`.
-BROAD_EXCEPT_BASELINE = 373
+#: 373 -> 374. Raised deliberately after widening `core/db/database.py::dispose_engines`
+#: from `(ValueError, TypeError, AttributeError, LookupError)` to `Exception` so an
+#: arbitrary driver exception on `main_engine.dispose()` never skips disposing
+#: `audit_engine` during shutdown teardown (A-11).
+BROAD_EXCEPT_BASELINE = 374
 
 #: The files muse 22 triaged. BLE001 is enforced on each (the per-file-ignores
 #: in pyproject.toml no longer blanket-exempt them), so these are also the

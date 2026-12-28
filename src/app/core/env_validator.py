@@ -79,6 +79,9 @@ class EnvironmentValidator:
         # Check AI provider configuration
         results.extend(cls._check_ai_providers())
 
+        # Check graceful shutdown budget alignment
+        results.extend(cls._check_shutdown_budgets())
+
         return results
 
     @classmethod
@@ -320,6 +323,36 @@ class EnvironmentValidator:
                                 message=f"Could not verify Ollama connectivity at {ollama_base_url}",
                             )
                         )
+        return results
+
+    @classmethod
+    def _check_shutdown_budgets(cls) -> list[ValidationResult]:
+        """Warn if configured drain + background-task budgets exceed the default 55s Docker grace window."""
+        from src.app.core.config import settings as _settings
+
+        results: list[ValidationResult] = []
+        raw_drain = os.getenv("SHUTDOWN_DRAIN_DELAY_SECONDS")
+        raw_bg = os.getenv("SHUTDOWN_BG_TASK_TIMEOUT_SECONDS")
+        try:
+            drain_s = float(raw_drain) if raw_drain is not None else float(_settings.app.SHUTDOWN_DRAIN_DELAY_SECONDS)
+            bg_s = float(raw_bg) if raw_bg is not None else float(_settings.app.SHUTDOWN_BG_TASK_TIMEOUT_SECONDS)
+        except ValueError:
+            return results
+
+        # Default web Docker budget: 55s stop_grace_period - 30s uvicorn graceful timeout = 25s headroom
+        # for drain delay + background task drain + pool/OTel teardown.
+        if drain_s + bg_s > 25.0:
+            results.append(
+                ValidationResult(
+                    key="SHUTDOWN_DRAIN_DELAY_SECONDS",
+                    severity=ValidationSeverity.WARNING,
+                    message=(
+                        f"SHUTDOWN_DRAIN_DELAY_SECONDS ({drain_s}s) + SHUTDOWN_BG_TASK_TIMEOUT_SECONDS ({bg_s}s) "
+                        "exceeds 25s; ensure container stop_grace_period / K8s terminationGracePeriodSeconds "
+                        "covers drain + graceful-shutdown timeout + lifespan teardown to avoid premature SIGKILL."
+                    ),
+                )
+            )
         return results
 
     @classmethod

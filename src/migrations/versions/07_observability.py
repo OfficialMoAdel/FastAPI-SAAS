@@ -333,6 +333,12 @@ def upgrade() -> None:
         postgresql_where=sa.text("status = 'published'"),
     )
     op.create_index(
+        "idx_outbox_events_dead_lettered_created",
+        "outbox_events",
+        ["created_at"],
+        postgresql_where=sa.text("status = 'dead_lettered'"),
+    )
+    op.create_index(
         "uq_outbox_events_idempotency_key",
         "outbox_events",
         ["tenant_id", "idempotency_key"],

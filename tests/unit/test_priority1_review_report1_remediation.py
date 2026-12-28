@@ -313,7 +313,19 @@ def test_f25_validate_legacy_body_idempotency_key_allows_printable_and_rejects_c
     assert validate_legacy_body_idempotency_key("legacy key with spaces") == "legacy key with spaces"
     assert validate_legacy_body_idempotency_key("order/42+a=b@acme.com") == "order/42+a=b@acme.com"
 
-    for bad in ("", "   ", "bad\nkey", "bad\rkey", "bad\tkey", "bad\x00key", "bad\x7fkey", "x" * 256):
+    for bad in (
+        "",
+        "   ",
+        "bad\nkey",
+        "bad\rkey",
+        "bad\tkey",
+        "bad\x00key",
+        "bad\x7fkey",
+        "bad\x85key",
+        "bad\u2028key",
+        "bad\u202ekey",
+        "x" * 256,
+    ):
         with pytest.raises(IdempotencyKeyInvalidError):
             validate_legacy_body_idempotency_key(bad)
 

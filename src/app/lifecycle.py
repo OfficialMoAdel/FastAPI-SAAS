@@ -295,10 +295,30 @@ async def _reset_draining() -> None:
 
 
 async def _stop_observability() -> None:
+    import threading
+
     from src.app.core.observability import shutdown_opentelemetry
 
+    # Run OTel flush on a dedicated daemon thread rather than asyncio.to_thread()
+    # (which uses the loop's default executor and gets joined at interpreter exit),
+    # so a hung OTLP exporter genuinely cannot block process termination past 3s.
+    loop = asyncio.get_running_loop()
+    done = asyncio.Event()
+
+    def _run_shutdown() -> None:
+        try:
+            shutdown_opentelemetry()
+        finally:
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(done.set)
+                except RuntimeError:
+                    pass
+
+    thread = threading.Thread(target=_run_shutdown, name="otel-shutdown", daemon=True)
+    thread.start()
     try:
-        await asyncio.wait_for(asyncio.to_thread(shutdown_opentelemetry), timeout=3.0)
+        await asyncio.wait_for(done.wait(), timeout=3.0)
     except TimeoutError:
         logger.warning("observability_shutdown_timed_out", timeout=3.0)
 
@@ -410,6 +430,10 @@ async def _init_rate_limiting_and_security(redis_client: Any) -> None:
         logger.error("Failed to preload Lua scripts", error=str(e))
         if settings.env.ENVIRONMENT == EnvironmentOption.PRODUCTION:
             raise
+
+    from src.app.core.security.auto_ban import backfill_ban_index
+
+    await backfill_ban_index(redis_client)
 
     from src.app.core.cache.l1 import start_all_l1_listeners
 

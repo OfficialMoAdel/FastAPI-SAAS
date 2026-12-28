@@ -11,6 +11,7 @@ from uuid import UUID
 from pydantic import BaseModel, Field, field_validator
 
 from src.app.modules._base.schemas import BaseCreate, BaseList, BaseRead, BaseUpdate
+from src.app.modules.billing.models import LEGACY_DELTA_RESIDUAL_MARKER
 
 # =============================================================================
 # STRIPE SETTINGS SCHEMAS
@@ -324,8 +325,8 @@ class BillingRecordRead(BaseRead):
     @field_validator("description")
     @classmethod
     def _strip_legacy_residual_marker(cls, value: str | None) -> str | None:
-        if isinstance(value, str) and " [partial-delta-residual]" in value:
-            return value.replace(" [partial-delta-residual]", "")
+        if isinstance(value, str) and LEGACY_DELTA_RESIDUAL_MARKER in value:
+            return value.replace(LEGACY_DELTA_RESIDUAL_MARKER, "")
         return value
 
 

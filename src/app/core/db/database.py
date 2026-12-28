@@ -219,7 +219,7 @@ async def dispose_engines() -> None:
             await engine.dispose()
         except (SQLAlchemyError, OSError, RuntimeError, TimeoutError) as exc:
             logger.warning("engine_dispose_failed", engine=label, error=str(exc))
-        except (ValueError, TypeError, AttributeError, LookupError) as exc:
+        except Exception as exc:
             logger.error("engine_dispose_unexpected_error", engine=label, error=str(exc), exc_info=True)
 
 

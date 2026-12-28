@@ -284,6 +284,11 @@ class OutboxEvent(Base, kw_only=True):
             postgresql_where=text("status = 'published'"),
         ),
         Index(
+            "idx_outbox_events_dead_lettered_created",
+            "created_at",
+            postgresql_where=text("status = 'dead_lettered'"),
+        ),
+        Index(
             "uq_outbox_events_idempotency_key",
             "tenant_id",
             "idempotency_key",
@@ -545,7 +550,7 @@ async def get_outbox_health_snapshot(
         ),
         func.coalesce(func.sum(case((OutboxEvent.status == OutboxStatus.DEAD_LETTERED.value, 1), else_=0)), 0),
         func.min(case((OutboxEvent.status == OutboxStatus.PENDING.value, OutboxEvent.created_at), else_=None)),
-    )
+    ).where(OutboxEvent.status.in_((OutboxStatus.PENDING.value, OutboxStatus.DEAD_LETTERED.value)))
     row = (await db.execute(stmt)).one()
     pending_count = int(row[0] or 0)
     stale_pending_count = int(row[1] or 0)
@@ -576,7 +581,6 @@ async def _purge_outbox_rows_by_cutoff(
     batch_size: int,
     max_duration_seconds: float,
     use_published_at: bool,
-    log_prefix: str,
 ) -> int:
     """Delete terminal outbox rows matching ``status`` older than ``cutoff`` in bounded chunks."""
     effective_batch = max(1, int(batch_size))
@@ -587,7 +591,8 @@ async def _purge_outbox_rows_by_cutoff(
     while True:
         if batches_run > 0 and deadline is not None and time.monotonic() >= deadline:
             logger.warning(
-                f"{log_prefix}_time_budget_reached",
+                "outbox_purge_time_budget_reached",
+                status=status.value,
                 removed=total_removed,
                 max_duration_seconds=max_duration_seconds,
             )
@@ -630,7 +635,8 @@ async def _purge_outbox_rows_by_cutoff(
         total_removed += removed
         if removed == 0:
             logger.warning(
-                f"{log_prefix}_zero_rowcount_stopping",
+                "outbox_purge_zero_rowcount_stopping",
+                status=status.value,
                 batch_size=len(batch_ids),
                 removed=total_removed,
             )
@@ -660,7 +666,6 @@ async def purge_published_outbox_events(
         batch_size=batch_size,
         max_duration_seconds=max_duration_seconds,
         use_published_at=True,
-        log_prefix="outbox_purge",
     )
 
 
@@ -688,7 +693,6 @@ async def purge_dead_lettered_outbox_events(
         batch_size=batch_size,
         max_duration_seconds=max_duration_seconds,
         use_published_at=False,
-        log_prefix="outbox_dead_letter_purge",
     )
 
 

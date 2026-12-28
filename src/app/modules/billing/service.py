@@ -95,6 +95,7 @@ from sqlalchemy.orm import selectinload
 from src.app.core.config import settings
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.logger import get_logger
+from src.app.core.pagination import MAX_PER_PAGE
 from src.app.core.security.encryption import get_encryption
 from src.app.core.tenancy.context import (  # noqa: F401 — get_current_tenant re-exported for test patch targets
     get_current_tenant,
@@ -507,7 +508,7 @@ class PricingService(TenantScopedService):
     async def list_prices(
         self,
         page: int = 1,
-        limit: int = 100,
+        limit: int = min(100, MAX_PER_PAGE),
         product_id: int | None = None,
         is_active: bool | None = None,
         tenant_id: int | str | None = None,  # deprecated: ignored - tenant taken from context

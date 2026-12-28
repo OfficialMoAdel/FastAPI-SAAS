@@ -570,6 +570,8 @@ class IdempotencyStore:
         effective_max_batches = max(1, int(max_batches)) if max_batches is not None else None
         current_time = _ensure_utc(now) if now is not None else datetime.now(UTC)
         deadline = time.monotonic() + max_duration_seconds if max_duration_seconds > 0 else None
+        if effective_max_batches is None and deadline is None:
+            raise ValueError("purge_expired requires either max_batches or positive max_duration_seconds")
 
         total_removed = 0
         batches_run = 0

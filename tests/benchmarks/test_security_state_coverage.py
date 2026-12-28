@@ -40,6 +40,7 @@ import pytest
 
 from src.app.core.security.auto_ban import (
     BAN_COUNT_KEY_PREFIX,
+    BAN_INDEX_KEY,
     BAN_KEY_PREFIX,
     VIOLATIONS_KEY_PREFIX,
     _ban_cache_key,
@@ -98,6 +99,7 @@ def _auto_ban_keys() -> set[str]:
     return {
         BAN_KEY_PREFIX.format(ip=ip),
         BAN_COUNT_KEY_PREFIX.format(ip=ip),
+        BAN_INDEX_KEY,
         VIOLATIONS_KEY_PREFIX.format(ip=ip),
     }
 

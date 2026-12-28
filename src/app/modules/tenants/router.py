@@ -8,7 +8,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep, get_current_superuser
 from src.app.core.db.database import async_get_db
-from src.app.core.pagination import MAX_PER_PAGE, PaginationParams, pagination_dependency
+from src.app.core.pagination import (
+    MAX_PER_PAGE,
+    PaginationParams,
+    build_paginated_response,
+    pagination_dependency,
+)
 from src.app.core.principal import AuthContext, get_auth_context
 from src.app.core.rbac.dependencies import has_permission_cached, requires_permission
 from src.app.core.rbac.permissions import Permission
@@ -100,14 +105,12 @@ async def list_tenants(
     )
     data = tenants_data.get("data", [])
     total = tenants_data.get("total_count", 0)
-    return {
-        "items": data,
-        "total": total,
-        "page": pagination.page,
-        "per_page": pagination.per_page,
-        "has_next": pagination.page * pagination.per_page < total,
-        "has_previous": pagination.page > 1,
-    }
+    return build_paginated_response(
+        items=data,
+        total=total,
+        page=pagination.page,
+        per_page=pagination.per_page,
+    )
 
 
 @router.post(

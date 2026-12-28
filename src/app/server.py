@@ -52,7 +52,10 @@ class GracefulUvicornServer(uvicorn.Server):
 
     def _on_signal_on_loop(self, sig: int, first_transition: bool) -> None:
         log = get_logger(__name__)
-        sig_name = signal.Signals(sig).name
+        try:
+            sig_name = signal.Signals(sig).name
+        except ValueError:
+            sig_name = f"SIG{sig}"
         if not first_transition:
             if self._exit_timer is not None:
                 self._exit_timer.cancel()

@@ -50,6 +50,67 @@ class TestAIRouterStreamDrainRejection:
         assert exc_info.value.headers == {"Retry-After": "5"}
         svc_factory.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_chat_completion_non_streaming_rejects_503_when_draining(self) -> None:
+        from src.app.modules.ai.router import chat_completion
+
+        mark_draining()
+        mock_db = AsyncMock()
+        mock_user: Any = SimpleNamespace(id=42)
+        req = ChatCompletionRequest(message="hello")
+
+        with patch("src.app.modules.ai.router.get_chat_completion_service") as svc_factory:
+            with pytest.raises(HTTPException) as exc_info:
+                await chat_completion(
+                    session_id=1,
+                    request=req,
+                    current_user=mock_user,
+                    db=mock_db,
+                )
+
+        assert exc_info.value.status_code == 503
+        assert exc_info.value.headers == {"Retry-After": "5"}
+        svc_factory.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_drain_dependency_short_circuits_before_rate_limiter_and_db(self) -> None:
+        from fastapi import FastAPI
+        from httpx import ASGITransport, AsyncClient
+
+        from src.app.api.deps.ai_rate_limit import check_rate_limit_dependency
+        from src.app.core.db.database import async_get_db
+        from src.app.modules.ai.router import router as ai_router
+
+        mark_draining()
+        rate_limit_called = False
+        db_called = False
+
+        async def _fail_if_called_rate_limit() -> Any:
+            nonlocal rate_limit_called
+            rate_limit_called = True
+            return SimpleNamespace(id=1)
+
+        async def _fail_if_called_db() -> AsyncGenerator[Any]:
+            nonlocal db_called
+            db_called = True
+            yield AsyncMock()
+
+        app = FastAPI()
+        app.include_router(ai_router)
+        app.dependency_overrides[check_rate_limit_dependency] = _fail_if_called_rate_limit
+        app.dependency_overrides[async_get_db] = _fail_if_called_db
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            for path in ("/ai/sessions/1/chat", "/ai/sessions/1/chat/stream"):
+                resp = await client.post(path, json={"message": "hi"})
+                assert resp.status_code == 503
+                assert resp.headers.get("retry-after") == "5"
+
+        assert rate_limit_called is False
+        assert db_called is False
+        openapi = app.openapi()
+        assert "503" in openapi["paths"]["/ai/sessions/{session_id}/chat/stream"]["post"]["responses"]
+
 
 class TestIterUntilDraining:
     @pytest.mark.asyncio

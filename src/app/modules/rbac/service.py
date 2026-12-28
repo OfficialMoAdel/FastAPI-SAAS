@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.app.core.cache.l1 import L1Cache, RawKeyCodec
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.observability.metrics import record_rbac_cache_hit, record_rbac_cache_miss
+from src.app.core.pagination import MAX_PER_PAGE
 from src.app.core.rbac.dependencies import get_user_permissions
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.modules.rbac.crud import crud_associations, crud_permissions, crud_roles
@@ -73,7 +74,7 @@ class RoleService:
                 stacklevel=2,
             )
 
-    async def get_roles(self, skip: int = 0, limit: int = 100) -> Sequence[Role]:
+    async def get_roles(self, skip: int = 0, limit: int = min(100, MAX_PER_PAGE)) -> Sequence[Role]:
         """Get all roles for the current tenant."""
         return await crud_roles.get_roles(self.db, self.tenant_id, skip=skip, limit=limit)
 

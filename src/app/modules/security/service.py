@@ -50,7 +50,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.config import settings
 from src.app.core.guard.ip_rules import ip_filter_service
-from src.app.core.pagination import build_paginated_response
+from src.app.core.pagination import MAX_PER_PAGE, build_paginated_response
 from src.app.core.security import runtime_config
 from src.app.core.security.auto_ban import (
     ban_ip,
@@ -405,7 +405,12 @@ class SecurityService:
     # Auto-ban
     # ========================================================================
 
-    async def list_banned_ips(self, *, limit: int = 100, offset: int = 0) -> BannedIPsResponse:
+    async def list_banned_ips(
+        self,
+        *,
+        limit: int = min(100, MAX_PER_PAGE),
+        offset: int = 0,
+    ) -> BannedIPsResponse:
         """Return a bounded page of currently banned IPs with global active count."""
         banned_raw, total_count = await get_banned_ips_page(limit=limit, offset=offset)
         banned = [

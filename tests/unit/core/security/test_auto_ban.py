@@ -522,6 +522,49 @@ class TestGetBannedIPsPage:
         assert len(entries) == 1
         assert entries[0]["ip"] == "192.168.1.9"
 
+    @pytest.mark.asyncio
+    async def test_non_numeric_ttl_does_not_discard_page(self, mock_redis):
+        mock_redis.time = AsyncMock(return_value=(1_700_000_000, 0))
+        mock_redis.zremrangebyscore = AsyncMock(return_value=0)
+        mock_redis.zcard = AsyncMock(return_value=2)
+        mock_redis.zrevrange = AsyncMock(return_value=[b"10.0.0.2", b"10.0.0.1"])
+        mock_redis.get.side_effect = [b"Escalated", b"2", b"Flood", b"1"]
+        mock_redis.ttl.side_effect = [None, "not-a-number"]
+
+        with patch("src.app.core.utils.cache.client", mock_redis):
+            entries, total = await get_banned_ips_page(limit=10, offset=0)
+
+        assert total == 2
+        assert len(entries) == 2
+        assert all(entry["ttl_seconds"] == 0 for entry in entries)
+
+    @pytest.mark.asyncio
+    async def test_backfill_ban_index_indexes_legacy_bans_with_nx(self, mock_redis):
+        from src.app.core.security.auto_ban import backfill_ban_index
+
+        mock_redis.time = AsyncMock(return_value=(1_700_000_000, 0))
+        mock_redis.scan = AsyncMock(
+            return_value=(
+                0,
+                [
+                    b"security:ban:10.0.0.9",
+                    b"security:ban_count:10.0.0.9",
+                    b"security:ban:10.0.0.8",
+                ],
+            )
+        )
+        mock_redis.ttl.side_effect = [600, -2]
+        mock_redis.zadd = AsyncMock(return_value=1)
+
+        indexed = await backfill_ban_index(mock_redis)
+
+        assert indexed == 1
+        mock_redis.zadd.assert_awaited_once_with(
+            BAN_INDEX_KEY,
+            {"10.0.0.9": 1_700_000_600},
+            nx=True,
+        )
+
 
 class TestGetViolationStats:
     """Test violation statistics."""

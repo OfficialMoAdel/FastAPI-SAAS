@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -371,7 +372,7 @@ class TenantMembershipService:
         count_stmt = select(func.count()).select_from(TenantMembership).where(*predicates)
 
         async def _execute_page() -> tuple[list[TenantMembership], int]:
-            rows: Any = (await self.db.execute(stmt)).all()
+            rows: Sequence[Any] = (await self.db.execute(stmt)).all()
             if rows:
                 return [row[0] for row in rows], int(rows[0][1])
             if offset == 0:

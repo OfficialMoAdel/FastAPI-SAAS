@@ -313,8 +313,18 @@ class TestP442TransactionalOutbox:
         ):
             summary = await cleanup_published_outbox_events_task({})
 
-        mock_pub_purge.assert_awaited_once_with(session, batch_size=1000)
-        mock_dlq_purge.assert_awaited_once_with(session, batch_size=1000)
+        assert mock_pub_purge.await_count == 1
+        pub_args, pub_kwargs = mock_pub_purge.await_args
+        assert pub_args == (session,)
+        assert pub_kwargs["batch_size"] == 1000
+        assert pub_kwargs["max_duration_seconds"] == 25.0
+
+        assert mock_dlq_purge.await_count == 1
+        dlq_args, dlq_kwargs = mock_dlq_purge.await_args
+        assert dlq_args == (session,)
+        assert dlq_kwargs["batch_size"] == 1000
+        assert 5.0 <= dlq_kwargs["max_duration_seconds"] <= 45.0
+        assert pub_kwargs["max_duration_seconds"] + dlq_kwargs["max_duration_seconds"] <= 70.0
         mock_snap.assert_awaited_once_with(session)
         mock_logger.warning.assert_called_once_with(
             "outbox_backlog_detected",

@@ -10,7 +10,6 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from fastcrud.crud.validation import validate_pagination_params
 from pydantic import BaseModel
 from redis.exceptions import RedisError
 from sqlalchemy import func, select
@@ -20,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.app.core.cache import client as _cache_client_mod
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.logger import get_logger
-from src.app.core.pagination import validate_offset_limit
+from src.app.core.pagination import MAX_PER_PAGE, validate_offset_limit
 from src.app.core.security.ownership import require_resource_ownership
 from src.app.core.tenancy.context import get_current_tenant
 from src.app.modules._base.service import BaseService, fetch_page_with_total
@@ -303,7 +302,7 @@ class ChatMessageService(BaseService[AIChatMessage]):
         session_id: int,
         user_id: int,
         page: int = 1,
-        limit: int = 50,
+        limit: int = min(50, MAX_PER_PAGE),
         descending: bool = False,
     ) -> dict[str, Any]:
         """Get deterministically ordered, paginated messages scoped to the session's owner."""
@@ -311,7 +310,6 @@ class ChatMessageService(BaseService[AIChatMessage]):
         await session_svc_cls(self.db).get_session(session_id, user_id)
 
         offset = (page - 1) * limit
-        validate_pagination_params(offset, limit)
         validate_offset_limit(offset, limit)
         owned = select(AIChatSession.id).where(
             AIChatSession.id == AIChatMessage.session_id,

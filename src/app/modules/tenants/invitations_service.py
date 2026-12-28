@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import secrets
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -16,7 +17,11 @@ from src.app.core.db.rls import bypass_rls, rls_context
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.events.notifications import build_frontend_token_url, request_notification
 from src.app.core.logger import get_logger
-from src.app.core.pagination import validate_offset_limit
+from src.app.core.pagination import (
+    DEFAULT_PER_PAGE,
+    build_paginated_response,
+    validate_offset_limit,
+)
 from src.app.core.rbac.dependencies import get_user_permissions
 from src.app.core.security import get_password_hash
 from src.app.core.security.tokens import hash_token
@@ -291,13 +296,17 @@ class TenantInvitationService:
         *,
         tenant_id: UUID,
         page: int = 1,
-        per_page: int = 20,
+        per_page: int = DEFAULT_PER_PAGE,
         pending_only: bool = False,
     ) -> dict[str, Any]:
-        """List paginated invitations scoped to ``tenant_id``."""
+        """List paginated invitations scoped to ``tenant_id`` (single-RTT COUNT(*) OVER())."""
         offset = (page - 1) * per_page
         validate_offset_limit(offset, per_page)
-        base_stmt = select(TenantInvitation).order_by(TenantInvitation.created_at.desc(), TenantInvitation.id.desc())
+        total_col = func.count().over().label("total")
+        windowed_stmt = select(TenantInvitation, total_col).order_by(
+            TenantInvitation.created_at.desc(),
+            TenantInvitation.id.desc(),
+        )
         count_stmt = select(func.count()).select_from(TenantInvitation)
 
         if pending_only:
@@ -307,28 +316,30 @@ class TenantInvitationService:
                 TenantInvitation.revoked_at.is_(None),
                 TenantInvitation.expires_at > now,
             )
-            base_stmt = base_stmt.where(*predicates)
+            windowed_stmt = windowed_stmt.where(*predicates)
             count_stmt = count_stmt.where(*predicates)
 
         scope = ExplicitTenant(tenant_id=tenant_id, reason="invitations:list")
-        total_res = await execute_scoped(count_stmt, db=self.db, model=TenantInvitation, scope=scope)
-        total = int(total_res.scalar() or 0)
-
         rows_res = await execute_scoped(
-            base_stmt.offset(offset).limit(per_page),
+            windowed_stmt.offset(offset).limit(per_page),
             db=self.db,
             model=TenantInvitation,
             scope=scope,
         )
-        items = [_to_read(inv) for inv in rows_res.scalars().all()]
-        return {
-            "items": items,
-            "total": total,
-            "page": page,
-            "per_page": per_page,
-            "has_next": page * per_page < total,
-            "has_previous": page > 1,
-        }
+        rows: Sequence[Any] = rows_res.all()
+        if rows:
+            invitations = [row[0] for row in rows]
+            total = int(rows[0][1])
+        elif offset == 0:
+            invitations = []
+            total = 0
+        else:
+            total_res = await execute_scoped(count_stmt, db=self.db, model=TenantInvitation, scope=scope)
+            invitations = []
+            total = int(total_res.scalar() or 0)
+
+        items = [_to_read(inv) for inv in invitations]
+        return build_paginated_response(items=items, total=total, page=page, per_page=per_page)
 
     async def revoke_invitation(
         self,

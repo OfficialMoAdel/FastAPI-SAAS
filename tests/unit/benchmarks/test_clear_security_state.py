@@ -297,6 +297,7 @@ def test_no_pattern_is_dead():
     concrete = [
         "security:ban:203.0.113.1",
         "security:ban_count:203.0.113.1",
+        "security:ban_index",
         "security:violations:203.0.113.1",
         "gcra:rate_limit:user:203.0.113.1:budget:auth",
         "ratelimit:rate_limit:user:203.0.113.1:budget:auth:1791138000",

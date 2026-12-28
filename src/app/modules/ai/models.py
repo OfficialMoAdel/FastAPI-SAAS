@@ -37,8 +37,10 @@ class AIChatSession(Base):
     )
 
     id: Mapped[int] = mapped_column(autoincrement=True, primary_key=True, init=False)
+    # Single-column ix_ai_chat_sessions_tenant_id is superseded by the leading tenant_id
+    # column of idx_ai_chat_sessions_tenant_user_created above.
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
     )
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
 

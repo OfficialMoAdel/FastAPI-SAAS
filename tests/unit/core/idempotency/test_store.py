@@ -592,3 +592,100 @@ class TestIdempotencyGuardAdapter:
             assert isinstance(result_b, _AliasedOut)
             assert result_b.item_id == 2
             assert resp_b.headers["Idempotency-Key"] == "lost-b"
+
+    @pytest.mark.asyncio
+    async def test_resolve_key_with_legacy_fallback_all_branches(
+        self, idem_session_factory, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async with idem_session_factory() as db:
+            guard = IdempotencyGuard(
+                request=_make_request(),
+                response=Response(),
+                ctx=_make_ctx(db),
+                header_key=None,
+            )
+            assert guard.resolve_key_with_legacy_fallback(body_key=None) == (None, None)
+            assert guard.resolve_key_with_legacy_fallback(body_key="") == (None, None)
+            assert guard.resolve_key_with_legacy_fallback(body_key="canonical-1") == (
+                "canonical-1",
+                "canonical-1",
+            )
+
+            with patch("src.app.api.deps.idempotency.logger.warning") as warn_mock:
+                assert guard.resolve_key_with_legacy_fallback(body_key="legacy key+1@acme") == (
+                    None,
+                    "legacy key+1@acme",
+                )
+            warn_mock.assert_called_once()
+
+            guard_hdr = IdempotencyGuard(
+                request=_make_request(),
+                response=Response(),
+                ctx=_make_ctx(db),
+                header_key="hdr-key",
+            )
+            assert guard_hdr.resolve_key_with_legacy_fallback(body_key="hdr-key") == ("hdr-key", "hdr-key")
+            with pytest.raises(IdempotencyKeyInvalidError):
+                guard_hdr.resolve_key_with_legacy_fallback(body_key="different-key")
+
+            guard_no_tenant = IdempotencyGuard(
+                request=_make_request(),
+                response=Response(),
+                ctx=_make_ctx(db, has_tenant=False),
+                header_key=None,
+            )
+            with pytest.raises(TenantContextError):
+                guard_no_tenant.resolve_key_with_legacy_fallback(body_key="legacy key")
+
+            monkeypatch.setattr(settings.idempotency, "IDEMPOTENCY_ENABLED", False)
+            assert guard_hdr.resolve_key_with_legacy_fallback(body_key="different-key") == (None, None)
+
+    @pytest.mark.asyncio
+    async def test_execute_204_and_bodyless_2xx_response_replay_cleanly(self, idem_session_factory) -> None:
+        tid = uuid4()
+        async with idem_session_factory() as db:
+            ctx = _make_ctx(db, tenant_id=tid)
+
+            # 204 with accidental JSON body must still store/replay as a bodyless 204 Response.
+            guard_204 = IdempotencyGuard(request=_make_request(), response=Response(), ctx=ctx, header_key="k-204")
+            await guard_204.execute(
+                lambda: asyncio.sleep(0, result=JSONResponse(content={"ignored": True}, status_code=204)),
+                status_code=204,
+                response_model=None,
+            )
+            replay_204 = await IdempotencyGuard(
+                request=_make_request(), response=Response(), ctx=ctx, header_key="k-204"
+            ).execute(
+                AsyncMock(side_effect=AssertionError("must replay")),
+                status_code=204,
+                response_model=None,
+            )
+            assert isinstance(replay_204, Response)
+            assert not isinstance(replay_204, JSONResponse)
+            assert replay_204.status_code == 204
+            assert replay_204.body == b""
+
+            # Bodyless 202 Response (media_type=None) must replay as an empty 202 Response, not JSON "null".
+            guard_202 = IdempotencyGuard(request=_make_request(), response=Response(), ctx=ctx, header_key="k-202")
+            await guard_202.execute(
+                lambda: asyncio.sleep(0, result=Response(status_code=202)),
+                status_code=202,
+                response_model=None,
+            )
+            replay_202 = await IdempotencyGuard(
+                request=_make_request(), response=Response(), ctx=ctx, header_key="k-202"
+            ).execute(
+                AsyncMock(side_effect=AssertionError("must replay")),
+                status_code=202,
+                response_model=None,
+            )
+            assert isinstance(replay_202, Response)
+            assert not isinstance(replay_202, JSONResponse)
+            assert replay_202.status_code == 202
+            assert replay_202.body == b""
+
+    @pytest.mark.asyncio
+    async def test_purge_expired_rejects_unbounded_configuration(self, idem_session_factory) -> None:
+        async with idem_session_factory() as db:
+            with pytest.raises(ValueError, match="max_batches"):
+                await IdempotencyStore.purge_expired(db, max_batches=None, max_duration_seconds=0.0)

@@ -295,7 +295,8 @@ async def test_keyset_endpoint_returns_the_envelope(mock_service_cls, mock_ctx):
         ctx=mock_ctx,
         action="test.action",
         user_id=1,
-        entity_type=None,
+        entity_type="user",
+        entity_id="42",
         start_date=None,
         end_date=None,
         pagination=CursorPaginationParams(cursor="prev", limit=1),
@@ -309,6 +310,8 @@ async def test_keyset_endpoint_returns_the_envelope(mock_service_cls, mock_ctx):
     kwargs = service.query_logs_keyset.await_args.kwargs
     assert kwargs["tenant_id"] == mock_ctx.tenant_id
     assert kwargs["action"] == "test.action"
+    assert kwargs["entity_type"] == "user"
+    assert kwargs["entity_id"] == "42"
     assert kwargs["cursor"] == "prev"
     assert kwargs["limit"] == 1
 

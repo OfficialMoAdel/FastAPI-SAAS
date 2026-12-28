@@ -624,6 +624,15 @@ class LuaScriptManager:
 
             local set_res = redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]), 'NX')
             if not set_res then
+                -- Self-heal pre-upgrade bans into ban_index without resetting TTL or clobbering score.
+                if KEYS[4] and KEYS[4] ~= '' and ARGV[4] and ARGV[4] ~= '' then
+                    local rem_ttl = redis.call('TTL', KEYS[1])
+                    if rem_ttl and rem_ttl > 0 then
+                        local __now = redis.call('TIME')
+                        local expires_at = tonumber(__now[1]) + rem_ttl
+                        redis.call('ZADD', KEYS[4], 'NX', expires_at, ARGV[4])
+                    end
+                end
                 return {0, 0}
             end
 

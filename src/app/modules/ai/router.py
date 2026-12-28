@@ -11,7 +11,13 @@ from src.app.api.deps.ai_rate_limit import RateLimitedUser
 from src.app.core.config import settings as app_settings
 from src.app.core.db.database import async_get_db
 from src.app.core.json_utils import json_dumps
-from src.app.core.pagination import PaginationParams, get_pagination_params, pagination_dependency
+from src.app.core.pagination import (
+    MAX_PER_PAGE,
+    PaginationParams,
+    build_paginated_response,
+    get_pagination_params,
+    pagination_dependency,
+)
 from src.app.core.shutdown import is_draining
 from src.app.modules.ai.factory import AIProviderFactory
 from src.app.modules.ai.schemas import (
@@ -85,14 +91,12 @@ async def list_chat_sessions(
     result = await service.get_user_sessions(ctx.user_id, page=pagination.page, limit=pagination.limit)
     data = result.get("data", [])
     total = result.get("total_count", len(data))
-    return {
-        "items": data,
-        "total": total,
-        "page": pagination.page,
-        "per_page": pagination.per_page,
-        "has_next": pagination.page * pagination.per_page < total,
-        "has_previous": pagination.page > 1,
-    }
+    return build_paginated_response(
+        items=data,
+        total=total,
+        page=pagination.page,
+        per_page=pagination.per_page,
+    )
 
 
 @router.get("/sessions/{session_id}", response_model=ChatSessionReadWithMessages)
@@ -107,7 +111,11 @@ async def get_chat_session(
     session = await session_service.get_session(session_id, ctx.user_id)
     # SEC-07: user_id is required so the ownership predicate is part of the
     # query. Omitting it raised TypeError at runtime (500), not a silent leak.
-    messages_result = await message_service.get_session_messages(session_id, ctx.user_id, limit=100)
+    messages_result = await message_service.get_session_messages(
+        session_id,
+        ctx.user_id,
+        limit=min(100, MAX_PER_PAGE),
+    )
     messages = messages_result.get("data", [])
 
     return {**session, "messages": messages}
@@ -157,14 +165,12 @@ async def list_session_messages(
     )
     data = result.get("data", [])
     total = result.get("total_count", len(data))
-    return {
-        "items": data,
-        "total": total,
-        "page": pagination.page,
-        "per_page": pagination.per_page,
-        "has_next": pagination.page * pagination.per_page < total,
-        "has_previous": pagination.page > 1,
-    }
+    return build_paginated_response(
+        items=data,
+        total=total,
+        page=pagination.page,
+        per_page=pagination.per_page,
+    )
 
 
 # =============================================================================
@@ -218,12 +224,23 @@ async def list_available_models(
 # the 60 req/min policy needs to be shared with other modules.
 
 
+def reject_when_draining() -> None:
+    """Short-circuit AI chat endpoints with 503 before rate-limit accounting or DB checkout."""
+    if is_draining():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Server is shutting down; please retry shortly.",
+            headers={"Retry-After": "5"},
+        )
+
+
 @router.post(
     "/sessions/{session_id}/chat",
     response_model=ChatCompletionResponse,
+    dependencies=[Depends(reject_when_draining)],
     responses={
         429: {"model": RateLimitErrorSchema, "description": "Rate limit exceeded"},
-        503: {"model": AIServiceError, "description": "AI service unavailable"},
+        503: {"model": AIServiceError, "description": "AI service unavailable or server draining"},
     },
 )
 async def chat_completion(
@@ -239,6 +256,7 @@ async def chat_completion(
 
     Rate limited to 60 requests per user per minute.
     """
+    reject_when_draining()
     service = get_chat_completion_service(db)
     try:
         return await service.complete(session_id, current_user.id, request)
@@ -248,8 +266,10 @@ async def chat_completion(
 
 @router.post(
     "/sessions/{session_id}/chat/stream",
+    dependencies=[Depends(reject_when_draining)],
     responses={
         429: {"model": RateLimitErrorSchema, "description": "Rate limit exceeded"},
+        503: {"model": AIServiceError, "description": "AI service unavailable or server draining"},
     },
 )
 async def chat_completion_stream(
@@ -266,12 +286,7 @@ async def chat_completion_stream(
 
     Rate limited to 60 requests per user per minute.
     """
-    if is_draining():
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Server is shutting down; please retry shortly.",
-            headers={"Retry-After": "5"},
-        )
+    reject_when_draining()
 
     service = get_chat_completion_service(db)
 

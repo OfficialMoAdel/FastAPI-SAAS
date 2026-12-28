@@ -141,3 +141,30 @@ class TestWorkerShutdownTeardown:
         dispose_mock.assert_awaited_once()
         redis_mock.assert_awaited_once()
         shutdown_log_mock.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_shutdown_marks_draining_and_isolates_logging_shutdown_failure(self) -> None:
+        from src.app.core.shutdown import is_draining, reset_draining
+
+        reset_draining()
+        draining_during_drain = False
+
+        async def _capture_draining(timeout: float = 5.0) -> int:
+            nonlocal draining_during_drain
+            draining_during_drain = is_draining()
+            return 0
+
+        fake_collabs = SimpleNamespace(close_webhook_http_client=AsyncMock())
+        with (
+            patch("src.app.core.utils.background_task.drain_background_tasks", side_effect=_capture_draining),
+            patch("src.app.core.worker.registry.require_feature_collaborators", return_value=fake_collabs),
+            patch("src.app.core.security.session_manager.session_manager.reset_redis_client"),
+            patch("src.app.core.events.reset_event_bus"),
+            patch("src.app.core.db.database.dispose_engines", new=AsyncMock()),
+            patch("src.app.core.redis_provider.shutdown", new=AsyncMock()),
+            patch("src.app.core.logger.shutdown_logging", side_effect=OSError("handler close failed")),
+        ):
+            await worker_shutdown({})  # type: ignore[arg-type]
+
+        assert draining_during_drain is True
+        assert is_draining() is True
