@@ -11,14 +11,15 @@ Migrations are **8 named origin layers** (`01_foundation.py` … `08_enable_rls_
 ## Setup & run
 
 ```bash
-uv run alembic revision --autogenerate -m "Migration description"
-uv run alembic upgrade head
-uv run alembic upgrade +1
-uv run alembic downgrade -1
-uv run alembic downgrade <revision_id>
-uv run alembic history
-uv run alembic current
-uv run alembic upgrade head --sql
+uv run alembic -c src/alembic.ini revision --autogenerate -m "Migration description"
+uv run alembic -c src/alembic.ini upgrade head
+uv run alembic -c src/alembic.ini upgrade +1
+uv run alembic -c src/alembic.ini downgrade -1
+uv run alembic -c src/alembic.ini downgrade <revision_id>
+uv run alembic -c src/alembic.ini history
+uv run alembic -c src/alembic.ini current
+uv run alembic -c src/alembic.ini upgrade head --sql
+uv run python scripts/checks/migration_safety.py
 ```
 
 ## Migration file structure
@@ -75,31 +76,93 @@ op.create_table(
 op.create_index('ix_users_email', 'users', ['email'], unique=True)
 ```
 
-## Column addition
+## Column addition (zero-downtime, `MS004`-safe)
 
-Add nullable columns, then backfill and make non-nullable:
-
-```python
-op.add_column('users', sa.Column('tier_id', sa.Integer(), nullable=True))
-op.execute("UPDATE users SET tier_id = 1 WHERE tier_id IS NULL")
-op.alter_column('users', 'tier_id', nullable=False)
-```
-
-## Foreign key constraints
+Prefer a constant non-volatile `server_default` (O(1) metadata-only on PostgreSQL 11+):
 
 ```python
-op.create_foreign_key(
-    'fk_users_tier_id',
-    'users', 'tiers',
-    ['tier_id'], ['id'],
-    ondelete='SET NULL',
+op.add_column(
+    "users",
+    sa.Column("locale", sa.String(length=16), nullable=False, server_default=sa.text("'en'")),
 )
 ```
 
+When values vary per row and require bounded backfill across releases, split across Expand + Validate revisions:
+
+```python
+# Revision N (Expand): nullable column
+op.add_column("users", sa.Column("external_ref", sa.String(length=128), nullable=True))
+
+# Revision N+1 (after bounded backfill): fast metadata-only NOT VALID check
+op.create_check_constraint(
+    "ck_users_external_ref_nn",
+    "users",
+    "external_ref IS NOT NULL",
+    postgresql_not_valid=True,
+)
+
+# Revision N+2 (retry-safe separate tx validation + metadata-only SET NOT NULL on PG 12+)
+with op.get_context().autocommit_block():
+    op.execute("ALTER TABLE users VALIDATE CONSTRAINT ck_users_external_ref_nn")
+# migration-safety: allow-MS004 reason="Backed by ck_users_external_ref_nn added in rev N+1 and validated above"
+op.alter_column("users", "external_ref", nullable=False)
+op.drop_constraint("ck_users_external_ref_nn", "users", type_="check")
+```
+
+## Foreign key constraints (`MS007`-safe)
+
+Add the constraint `NOT VALID` in one revision, then validate in a separate revision via `autocommit_block()`:
+
+```python
+# Revision N (metadata-only SHARE ROW EXCLUSIVE lock)
+op.create_foreign_key(
+    "fk_users_tier_id",
+    "users",
+    "tiers",
+    ["tier_id"],
+    ["id"],
+    ondelete="SET NULL",
+    postgresql_not_valid=True,
+)
+
+# Revision N+1 (natively idempotent SHARE UPDATE EXCLUSIVE validation)
+with op.get_context().autocommit_block():
+    op.execute("ALTER TABLE users VALIDATE CONSTRAINT fk_users_tier_id")
+```
+
+## Migration safety gate (`scripts/checks/migration_safety.py`)
+
+`scripts/checks/migration_safety.py` enforces 10 zero-DB static rules (`MS001`–`MS010`) in pre-commit, `scripts/checks/run_all.py`, and CI:
+
+- **Origin layers (`01..08`)** are checked for `MS001`, `MS002`, `MS003`, `MS006`, `MS008`, `MS010` (pass `--strict-origin` to apply all 10).
+- **Incremental revisions** (any revision not in `ORIGIN_REVISIONS`) receive all 10 rules; same-migration `created_tables`/`created_indexes` are exempt from live-table lock rules.
+- **Explicit Contract-phase overrides** require an engineering rationale (`>= 12` chars, no placeholder text, never `# noqa` or `# type: ignore`):
+  ```python
+  # migration-safety: allow-MS002 reason="Contract phase: legacy_tier_code stopped reading in PR #389"
+  op.drop_column("users", "legacy_tier_code")
+  ```
+- **Stale, duplicate, or malformed directives fail `MS010`.**
+
+## Lock & statement timeouts (`src/migrations/runtime_guards.py` + `src/migrations/env.py`)
+
+- `src/migrations/env.py` enables `transaction_per_migration=True`, routes `structlog` to `stderr` in offline `--sql` mode when unconfigured, and applies PostgreSQL session timeouts via `src/migrations/runtime_guards.py` (`ALEMBIC_LOCK_TIMEOUT_MS=5000`, `ALEMBIC_STATEMENT_TIMEOUT_MS=30000` in `src/app/core/config/database.py`), committing immediately so SQLAlchemy 2.0 `autobegin` never disables `autocommit_block()`.
+- For long `CREATE INDEX CONCURRENTLY` builds on hot tables, override per-run with `-x statement_timeout_ms=0` (keeping `lock_timeout` active):
+  ```bash
+  uv run alembic -c src/alembic.ini -x statement_timeout_ms=0 upgrade head
+  ```
+
+## Expand-Contract 3-phase runbook
+
+1. **Phase 1 — Expand (Release N)**: Add nullable column / new table, build indexes with `with op.get_context().autocommit_block():` + `postgresql_concurrently=True` (`if_not_exists=True`), add `NOT VALID` constraints, and dual-write in application code.
+2. **Phase 2 — Migrate & Switch (Release N+1)**: Run bounded batch backfills with a selective `WHERE`, validate constraints in a separate transaction/revision, switch application reads to the new schema, and stop writing the old column.
+3. **Phase 3 — Contract (Release N+2)**: Remove old ORM column references first, then drop the deprecated column/table in a subsequent migration using `# migration-safety: allow-MS002 reason="..."` (or `allow-MS001`).
+
 ## Touch points / key files
 
-- Alembic config: `alembic.ini`
+- Alembic config: `src/alembic.ini`
 - Migration environment: `src/migrations/env.py`
+- Runtime timeout guards: `src/migrations/runtime_guards.py`
+- Static safety linter: `scripts/checks/migration_safety.py`
 - Script template: `src/migrations/script.py.mako`
 - Versions: `src/migrations/versions/`
 - Base models: `src/app/core/db/models.py`
@@ -177,8 +240,9 @@ Revision IDs must fit Alembic's `alembic_version.version_num VARCHAR(32)`. Keep 
 ## Pre-PR checks
 
 ```bash
-uv run alembic revision --autogenerate -m "Test migration"
-uv run alembic upgrade head --sql
-uv run alembic upgrade head
-uv run alembic downgrade -1
+uv run python scripts/checks/migration_safety.py
+uv run alembic -c src/alembic.ini revision --autogenerate -m "Test migration"
+uv run alembic -c src/alembic.ini upgrade head --sql
+uv run alembic -c src/alembic.ini upgrade head
+uv run alembic -c src/alembic.ini downgrade -1
 ```

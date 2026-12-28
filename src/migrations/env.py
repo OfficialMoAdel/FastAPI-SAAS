@@ -1,12 +1,20 @@
 import asyncio
+import sys
 from logging.config import fileConfig
 from typing import Any
 
+import structlog
 from alembic import context
 from alembic.operations import ops
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
+
+if context.is_offline_mode() and not structlog.is_configured():
+    # Route import-time circuit-breaker / cache-warmer logs to stderr so `--sql`
+    # stdout remains 100% valid PostgreSQL DDL/DML without clobbering callers
+    # that already ran setup_logging().
+    structlog.configure(logger_factory=structlog.PrintLoggerFactory(file=sys.stderr))
 
 # Canonical model registry (A-M6): one import wires every model into
 # Base.metadata for autogenerate — no per-module discovery loop.
@@ -14,6 +22,11 @@ import src.app.models  # noqa: F401
 from src.app.core.config import settings
 from src.app.core.db.database import Base
 from src.app.core.db.token_blacklist import TokenBlacklist  # noqa: F401
+from src.migrations.runtime_guards import (
+    apply_pg_timeouts,
+    emit_offline_pg_timeouts,
+    resolve_timeout_ms,
+)
 
 # Debug: Print registered tables
 # print("Registered tables:", Base.metadata.tables.keys())
@@ -120,6 +133,13 @@ def _process_revision_directives(ctx: Any, revision: Any, directives: list[Any])
                 op_container.ops = _filter_ops(list(op_container.ops))
 
 
+def _resolved_timeouts() -> tuple[int, int]:
+    x_args = context.get_x_argument(as_dictionary=True)
+    lock_ms = resolve_timeout_ms(x_args, "lock_timeout_ms", settings.postgres.ALEMBIC_LOCK_TIMEOUT_MS)
+    stmt_ms = resolve_timeout_ms(x_args, "statement_timeout_ms", settings.postgres.ALEMBIC_STATEMENT_TIMEOUT_MS)
+    return lock_ms, stmt_ms
+
+
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode.
 
@@ -129,23 +149,29 @@ def run_migrations_offline() -> None:
     Calls to context.execute() here emit the given string to the script output.
     """
     url = _build_database_url()
+    lock_ms, stmt_ms = _resolved_timeouts()
     context.configure(
         url=url,
         target_metadata=target_metadata,
         include_object=_include_object,
         process_revision_directives=_process_revision_directives,
+        transaction_per_migration=True,
     )
+    emit_offline_pg_timeouts(context.execute, lock_ms=lock_ms, stmt_ms=stmt_ms)
 
     with context.begin_transaction():
         context.run_migrations()
 
 
 def do_run_migrations(connection: Connection) -> None:
+    lock_ms, stmt_ms = _resolved_timeouts()
+    apply_pg_timeouts(connection, lock_ms=lock_ms, stmt_ms=stmt_ms)
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
         include_object=_include_object,
         process_revision_directives=_process_revision_directives,
+        transaction_per_migration=True,
     )
 
     with context.begin_transaction():

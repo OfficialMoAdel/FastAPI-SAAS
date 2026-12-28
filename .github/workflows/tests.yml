@@ -88,6 +88,64 @@ jobs:
       - name: Run migration graph gate
         run: uv run python scripts/checks/migration_graph.py
 
+      # Checks Alembic migrations for destructive DDL, lock hazards, unbounded DML, and stale overrides (MS001–MS010).
+      - name: Run migration safety gate
+        run: uv run python scripts/checks/migration_safety.py --format github
+
+      # Verifies offline SQL generation stays clean (no stdout log noise) and publishes changed revision SQL on PRs.
+      - name: Verify offline migration SQL (--sql)
+        env:
+          ENVIRONMENT: local
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          SECRET_KEY: "12345678901234567890123456789012"
+          ADMIN_PASSWORD: "OfflineSqlCheck1!"
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          uv run alembic -c src/alembic.ini upgrade head --sql > /tmp/alembic_upgrade.sql
+          test -s /tmp/alembic_upgrade.sql
+          # Guard against structlog/print stdout contamination in offline SQL
+          head -n 1 /tmp/alembic_upgrade.sql | grep -Eq '^(SET |BEGIN;|--)'
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
+            git fetch --no-tags --depth=1 origin "${PR_BASE_SHA}"
+            CHANGED=$(git diff --name-only --diff-filter=ACMR "${PR_BASE_SHA}" HEAD -- 'src/migrations/versions/*.py')
+            if [ -n "${CHANGED}" ]; then
+              uv run python - "${CHANGED}" /tmp/alembic_upgrade.sql "${GITHUB_STEP_SUMMARY}" <<'PY'
+          import ast, pathlib, re, sys
+
+          changed_paths = [pathlib.Path(p) for p in sys.argv[1].splitlines() if p.strip() and not p.endswith("__init__.py")]
+          sql_text = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+          summary_path = pathlib.Path(sys.argv[3])
+
+          changed_revs: list[str] = []
+          for p in changed_paths:
+              if not p.is_file():
+                  continue
+              tree = ast.parse(p.read_text(encoding="utf-8"))
+              for node in tree.body:
+                  if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                      targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                      if any(isinstance(t, ast.Name) and t.id == "revision" for t in targets) and node.value:
+                          val = ast.literal_eval(node.value)
+                          if isinstance(val, str):
+                              changed_revs.append(val)
+
+          # Split offline SQL by Alembic's `-- Running upgrade ... -> <rev>` markers
+          sections = re.split(r"(?m)(?=^-- Running upgrade )", sql_text)
+          matched = [s for s in sections if any(f"-> {rev}\n" in s or f"-> {rev}\r\n" in s for rev in changed_revs)]
+          preview = "\n".join(matched).strip() if matched else "\n".join(sql_text.splitlines()[-250:])
+          if len(preview) > 30_000:
+              preview = preview[:30_000] + "\n-- ... truncated (exceeds 30KB Step Summary budget) ..."
+
+          with summary_path.open("a", encoding="utf-8") as fh:
+              fh.write("## Alembic Offline SQL Preview\n\n")
+              fh.write("Changed migration files:\n```text\n" + "\n".join(str(p) for p in changed_paths) + "\n```\n\n")
+              fh.write("<details><summary>Generated SQL for changed revision(s)</summary>\n\n```sql\n")
+              fh.write(preview + "\n```\n</details>\n")
+          PY
+            fi
+          fi
+
       # Validates operator script imports resolve (sj09.6).
       - name: Run operator script import gate
         run: uv run python scripts/checks/script_imports.py

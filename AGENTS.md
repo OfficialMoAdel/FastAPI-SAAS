@@ -18,6 +18,7 @@ uv run python scripts/checks/log_templates.py
 uv run python scripts/checks/comment_grease.py
 uv run python scripts/checks/mutation_response_models.py
 uv run python scripts/checks/doc_paths.py
+uv run python scripts/checks/migration_safety.py
 ```
 
 ## Module generator

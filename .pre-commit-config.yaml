@@ -74,3 +74,10 @@ repos:
       types_or: [python]
       pass_filenames: false
       args: [--no-error-summary]
+    - id: migration-safety
+      name: migration safety linter (src/migrations/versions)
+      entry: uv run python scripts/checks/migration_safety.py
+      language: system
+      files: ^src/migrations/versions/(?!__init__\.py$).*\.py$
+      types: [python]
+      pass_filenames: true

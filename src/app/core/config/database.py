@@ -23,6 +23,24 @@ class DatabaseConfigMixin(BaseModel):
     DB_STATEMENT_CACHE_SIZE: int = Field(default=100, ge=0, description="Size of asyncpg statement cache")
     # DB_POOL_SIZE must be declared AFTER DB_WORKERS, DB_MAX_OVERFLOW, POSTGRES_MAX_CONNECTIONS
     DB_POOL_SIZE: int = Field(default=20, ge=5, le=200, description="Base pool size (calculated as workers × 10)")
+    ALEMBIC_LOCK_TIMEOUT_MS: int = Field(
+        default=5000,
+        ge=0,
+        le=60000,
+        description=(
+            "PostgreSQL lock_timeout in milliseconds during Alembic migrations "
+            "(0 disables). Prevents DDL from queuing behind slow queries and blocking live traffic."
+        ),
+    )
+    ALEMBIC_STATEMENT_TIMEOUT_MS: int = Field(
+        default=30000,
+        ge=0,
+        le=3_600_000,
+        description=(
+            "PostgreSQL statement_timeout in milliseconds during Alembic migrations "
+            "(0 disables). Override with `-x statement_timeout_ms=0` for long CONCURRENTLY index builds."
+        ),
+    )
 
     @field_validator("DB_POOL_SIZE", mode="after")
     @classmethod

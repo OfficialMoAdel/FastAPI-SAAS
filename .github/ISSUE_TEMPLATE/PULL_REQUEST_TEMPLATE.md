@@ -19,6 +19,7 @@ Describe the tests you added or modified to cover your changes, if applicable.
       changing a public class or function name. "A module" is any directory
       with its own `AGENTS.md`; the full list is in "Documentation Ownership"
       in the root [AGENTS.md](../../AGENTS.md).
+- [ ] If modifying `src/migrations/versions/`, I verified `scripts/checks/migration_safety.py`, reviewed the generated `--sql` output, and followed Expand-Contract for any destructive change.
 
 ## Additional Notes
 Include any additional information that you think is important for reviewers to know.
