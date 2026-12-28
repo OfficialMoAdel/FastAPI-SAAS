@@ -1,7 +1,7 @@
 """Audit Logs API Router."""
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -40,6 +40,7 @@ async def list_audit_logs(
     action: str | None = Query(None, description="Filter by action"),
     user_id: int | None = Query(None, description="Filter by user ID"),
     entity_type: str | None = Query(None, description="Filter by entity type"),
+    entity_id: Annotated[str | None, Query(description="Filter by entity ID")] = None,
     start_date: datetime | None = Query(None, description="Filter from date"),
     end_date: datetime | None = Query(None, description="Filter to date"),
     pagination: PaginationParams = Depends(get_pagination_params),
@@ -51,6 +52,7 @@ async def list_audit_logs(
     - Action type
     - User ID
     - Entity type
+    - Entity ID
     - Date range
 
     Returns paginated results with total count.
@@ -66,6 +68,7 @@ async def list_audit_logs(
         user_id=user_id,
         action=action,
         entity_type=entity_type,
+        entity_id=entity_id,
         start_date=start_date,
         end_date=end_date,
         limit=pagination.limit,
@@ -154,6 +157,7 @@ async def get_export_count(
     action: str | None = Query(None, description="Filter by action"),
     user_id: int | None = Query(None, description="Filter by user ID"),
     entity_type: str | None = Query(None, description="Filter by entity type"),
+    entity_id: Annotated[str | None, Query(description="Filter by entity ID")] = None,
     start_date: datetime | None = Query(None, description="Filter from date"),
     end_date: datetime | None = Query(None, description="Filter to date"),
 ) -> Any:
@@ -164,7 +168,14 @@ async def get_export_count(
     """
     # A13: filter composition + counting moved to service layer
     service = AuditLogService(ctx.db)
-    f = AuditFilter(action=action, user_id=user_id, entity_type=entity_type, start_date=start_date, end_date=end_date)
+    f = AuditFilter(
+        action=action,
+        user_id=user_id,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        start_date=start_date,
+        end_date=end_date,
+    )
     count = await service.export_count(ctx.tenant_id, f)
 
     return ExportCountResponse(
@@ -195,6 +206,7 @@ async def export_audit_logs(
     action: str | None = Query(None, description="Filter by action"),
     user_id: int | None = Query(None, description="Filter by user ID"),
     entity_type: str | None = Query(None, description="Filter by entity type"),
+    entity_id: Annotated[str | None, Query(description="Filter by entity ID")] = None,
     start_date: datetime | None = Query(None, description="Filter from date"),
     end_date: datetime | None = Query(None, description="Filter to date"),
 ) -> StreamingResponse:
@@ -211,6 +223,7 @@ async def export_audit_logs(
         action=action,
         user_id=user_id,
         entity_type=entity_type,
+        entity_id=entity_id,
         start_date=start_date,
         end_date=end_date,
     )

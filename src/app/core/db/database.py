@@ -220,6 +220,9 @@ async def dispose_engines() -> None:
         except (SQLAlchemyError, OSError, RuntimeError, TimeoutError) as exc:
             logger.warning("engine_dispose_failed", engine=label, error=str(exc))
         except Exception as exc:
+            # Intentional broad catch: teardown must never propagate an arbitrary driver
+            # exception from main_engine.dispose() so audit_engine still gets disposed
+            # (asyncio.CancelledError is a BaseException and continues to propagate).
             logger.error("engine_dispose_unexpected_error", engine=label, error=str(exc), exc_info=True)
 
 

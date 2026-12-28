@@ -3,6 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Final
+
+# Default web container shutdown budget constants (single source of truth shared by
+# src/app/server.py and src/app/core/env_validator.py; matches docker-compose.yml).
+DEFAULT_CONTAINER_STOP_GRACE_SECONDS: Final[float] = 55.0
+DEFAULT_UVICORN_GRACEFUL_TIMEOUT_SECONDS: Final[int] = 30
+DEFAULT_SHUTDOWN_HEADROOM_SECONDS: Final[float] = (
+    DEFAULT_CONTAINER_STOP_GRACE_SECONDS - DEFAULT_UVICORN_GRACEFUL_TIMEOUT_SECONDS
+)
 
 _draining: bool = False
 _event_state: tuple[asyncio.Event, asyncio.AbstractEventLoop] | None = None
@@ -72,6 +81,9 @@ def reset_draining() -> None:
 
 
 __all__ = [
+    "DEFAULT_CONTAINER_STOP_GRACE_SECONDS",
+    "DEFAULT_SHUTDOWN_HEADROOM_SECONDS",
+    "DEFAULT_UVICORN_GRACEFUL_TIMEOUT_SECONDS",
     "get_shutdown_event",
     "is_draining",
     "mark_draining",

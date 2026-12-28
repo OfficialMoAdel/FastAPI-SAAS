@@ -56,7 +56,7 @@ Opt-in `Idempotency-Key` replay protection (`src/app/api/deps/idempotency.py` + 
 
 - `POST /api/v1/billing/plans`, `POST /api/v1/billing/products`, and `POST /api/v1/billing/products/{product_id}/pricing` (Pattern A — atomic DB): `create_plan`, `create_product`, and `add_pricing` accept `commit: bool = True` and forward it directly to `FastCRUD.create(..., commit=commit, schema_to_select=...)` so the domain insert and `idempotency_keys` completion commit atomically in TX2. All three routes inject `RequestContextDep`.
 - `POST /api/v1/billing/checkout` (Pattern B — external Stripe, P1-14 compliant): accepts either the `Idempotency-Key` header or legacy `CheckoutCreate.idempotency_key` body field (`400` on mismatch; empty string `""` treated as omitted; `idempotency_key` excluded from canonical body hash), forwarding a deterministic tenant- and actor-isolated Stripe key `co_<sha256[:48]>`. Non-canonical printable legacy body-only keys (e.g. spaces, `+`, `=`, `/`, `@`) bypass HTTP replay caching while still rejecting control characters and deriving the tenant- and actor-isolated Stripe key so existing callers are not broken.
-- Refund delta reconciliation: partially consumed unattributed refund delta rows track state via `BillingRecord.is_partial_delta` (never appended to the public `description` field; `BillingRecordRead` also strips any legacy `[partial-delta-residual]` suffix).
+- Refund delta reconciliation: partially consumed unattributed refund delta rows track state via `BillingRecord.is_partial_delta` (never appended to the public `description` field; `BillingRecordRead` also strips any legacy `[partial-delta-residual]` suffix). The shared `LEGACY_DELTA_RESIDUAL_MARKER: Final[str]` constant lives in dependency-free `src/app/modules/billing/constants.py` (re-exported from `src/app/modules/billing/models.py` for compatibility) so `schemas.py` stays decoupled from SQLAlchemy ORM models.
 
 ## Webhook idempotency contract
 
@@ -125,6 +125,7 @@ src/app/modules/billing/
 │   ├── locks.py              # Subscription lookup + per-subscription row lock
 │   └── handlers/             # Modular event processors (checkout, subscriptions, invoices, refunds)
 ├── crud.py                   # TenantAwareCRUD repositories
+├── constants.py              # Dependency-free constants (LEGACY_DELTA_RESIDUAL_MARKER)
 ├── models.py                 # SQLAlchemy models (UserSubscription, Product, Pricing, BillingRecord)
 ├── schemas.py                # Pydantic DTOs
 └── exceptions.py             # Billing domain exceptions

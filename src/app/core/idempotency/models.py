@@ -90,6 +90,8 @@ class IdempotencyKey(UUIDMixin, TimestampMixin, Base):
         nullable=True,
         default=None,
     )
+    response_media_type: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
+    has_response_body: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
     is_encrypted: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,

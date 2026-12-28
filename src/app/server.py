@@ -12,7 +12,7 @@ import uvicorn
 
 from src.app.core.config import settings
 from src.app.core.logger import get_logger
-from src.app.core.shutdown import mark_draining
+from src.app.core.shutdown import DEFAULT_UVICORN_GRACEFUL_TIMEOUT_SECONDS, mark_draining
 
 
 class GracefulUvicornServer(uvicorn.Server):
@@ -98,7 +98,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run FastAPI SaaS with graceful drain support.")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--timeout-graceful-shutdown", type=int, default=30)
+    parser.add_argument(
+        "--timeout-graceful-shutdown",
+        type=int,
+        default=DEFAULT_UVICORN_GRACEFUL_TIMEOUT_SECONDS,
+    )
     parser.add_argument(
         "--drain-delay-seconds",
         type=float,

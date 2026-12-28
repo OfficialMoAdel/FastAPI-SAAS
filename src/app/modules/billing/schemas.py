@@ -11,7 +11,7 @@ from uuid import UUID
 from pydantic import BaseModel, Field, field_validator
 
 from src.app.modules._base.schemas import BaseCreate, BaseList, BaseRead, BaseUpdate
-from src.app.modules.billing.models import LEGACY_DELTA_RESIDUAL_MARKER
+from src.app.modules.billing.constants import LEGACY_DELTA_RESIDUAL_MARKER
 
 # =============================================================================
 # STRIPE SETTINGS SCHEMAS

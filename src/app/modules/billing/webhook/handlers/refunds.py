@@ -14,8 +14,9 @@ from src.app.clients.billing import StripeEvent
 from src.app.core.db.scoped import ScopedResult, execute_scoped
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.modules.billing import webhook as _pkg
+from src.app.modules.billing.constants import LEGACY_DELTA_RESIDUAL_MARKER
 from src.app.modules.billing.lifecycle import extract_invoice_subscription_id
-from src.app.modules.billing.models import LEGACY_DELTA_RESIDUAL_MARKER, BillingRecord
+from src.app.modules.billing.models import BillingRecord
 from src.app.modules.billing.schemas import (
     BillingRecordCreateInternal,
 )
@@ -256,7 +257,6 @@ async def handle_charge_refunded(event: StripeEvent) -> None:
 
 
 _REFUND_OWNER_RETRY_MAX_AGE_SECONDS = 1800
-_LEGACY_DELTA_RESIDUAL_MARKER = LEGACY_DELTA_RESIDUAL_MARKER
 
 
 def _is_residual_delta_row(row: BillingRecord) -> bool:
@@ -266,15 +266,15 @@ def _is_residual_delta_row(row: BillingRecord) -> bool:
     description suffix only to preserve reconciliation for pre-existing rows.
     """
     return bool(getattr(row, "is_partial_delta", False)) or (
-        isinstance(row.description, str) and _LEGACY_DELTA_RESIDUAL_MARKER in row.description
+        isinstance(row.description, str) and LEGACY_DELTA_RESIDUAL_MARKER in row.description
     )
 
 
 def _mark_residual_delta_row(row: BillingRecord) -> None:
     """Mark an unattributed delta row as a partially consumed residual fragment."""
     row.is_partial_delta = True
-    if isinstance(row.description, str) and _LEGACY_DELTA_RESIDUAL_MARKER in row.description:
-        row.description = row.description.replace(_LEGACY_DELTA_RESIDUAL_MARKER, "")
+    if isinstance(row.description, str) and LEGACY_DELTA_RESIDUAL_MARKER in row.description:
+        row.description = row.description.replace(LEGACY_DELTA_RESIDUAL_MARKER, "")
 
 
 def _get_event_created(event: StripeEvent) -> float | None:

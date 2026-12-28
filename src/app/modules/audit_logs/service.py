@@ -200,6 +200,7 @@ class AuditLogService:
             action=criteria.action,
             user_id=criteria.user_id,
             entity_type=criteria.entity_type,
+            entity_id=criteria.entity_id,
             start_date=criteria.start_date,
             end_date=criteria.end_date,
         )

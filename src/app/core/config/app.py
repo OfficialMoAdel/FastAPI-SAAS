@@ -1,13 +1,15 @@
 """R2-03: settings split from core/config.py — app domain."""
 
 from pathlib import Path
-from typing import Self
+from typing import Any, Final, Self
 
 from pydantic import Field, model_validator
-from pydantic_settings import BaseSettings
+from pydantic.fields import FieldInfo
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
 
 # P2-13: default log directory (repo-root/logs); overridable via LOG_DIR.
 _DEFAULT_LOG_DIR = Path(__file__).resolve().parents[4] / "logs"
+_DEFAULT_PAGINATION_PER_PAGE: Final[int] = 20
 
 
 class AppSettings(BaseSettings):
@@ -100,7 +102,12 @@ class AppSettings(BaseSettings):
     )
 
     # L2: Centralized pagination defaults for API consistency
-    PAGINATION_DEFAULT_PER_PAGE: int = Field(default=20, ge=1, le=100, description="Default items per page")
+    PAGINATION_DEFAULT_PER_PAGE: int = Field(
+        default=_DEFAULT_PAGINATION_PER_PAGE,
+        ge=1,
+        le=100,
+        description="Default items per page",
+    )
     PAGINATION_MAX_PER_PAGE: int = Field(default=100, ge=1, le=1000, description="Maximum items per page")
 
     # R1-07: BCRYPT_THREAD_POOL_SIZE lives on CryptSettings (flat access
@@ -135,6 +142,47 @@ class AppSettings(BaseSettings):
             "Must fit within the container stop_grace_period alongside drain delay and HTTP/worker teardown."
         ),
     )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Clamp implicit PAGINATION_DEFAULT_PER_PAGE when only PAGINATION_MAX_PER_PAGE is lowered."""
+
+        class _ClampImplicitPaginationDefault(PydanticBaseSettingsSource):
+            def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+                return None, field_name, False
+
+            def __call__(self) -> dict[str, Any]:
+                explicit: dict[str, Any] = {}
+                for source in (file_secret_settings, dotenv_settings, env_settings, init_settings):
+                    for key, value in source().items():
+                        if value is not None:
+                            explicit[str(key).upper()] = value
+                if (
+                    "PAGINATION_DEFAULT_PER_PAGE" not in explicit
+                    and "PAGINATION_MAX_PER_PAGE" in explicit
+                ):
+                    try:
+                        max_per_page = int(explicit["PAGINATION_MAX_PER_PAGE"])
+                    except (TypeError, ValueError):
+                        return {}
+                    if 1 <= max_per_page < _DEFAULT_PAGINATION_PER_PAGE:
+                        return {"PAGINATION_DEFAULT_PER_PAGE": max_per_page}
+                return {}
+
+        return (
+            init_settings,
+            env_settings,
+            dotenv_settings,
+            file_secret_settings,
+            _ClampImplicitPaginationDefault(settings_cls),
+        )
 
     @model_validator(mode="after")
     def _validate_pagination_bounds(self) -> Self:

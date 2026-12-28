@@ -54,7 +54,7 @@ Go through the service, which composes filters through the one `AuditFilter` + `
 ```python
 logs, total = await AuditLogService(ctx.db).query_logs_with_total(
     tenant_id=ctx.tenant_id, user_id=user_id, action=action,
-    entity_type=entity_type, start_date=start_date, end_date=end_date,
+    entity_type=entity_type, entity_id=entity_id, start_date=start_date, end_date=end_date,
     limit=pagination.limit, offset=pagination.offset,
 )
 ```
@@ -74,7 +74,7 @@ page = await AuditLogService(ctx.db).query_logs_keyset(
 - `next_cursor` iff the page was full (`len(items) == limit`). A short page is the end of the listing.
 - The seek is STRICT row-value tuple comparison (`(created_at, id) < (:c, :i)` via `src/app/core/pagination_keyset.py::keyset_pagination_clause`; both columns are `NOT NULL`).
 - `id` is the UUIDv7 tie-breaker, so equal timestamps page deterministically.
-- `query_logs_keyset` accepts optional `entity_id` for service-layer parity with `query_logs` / `query_logs_with_total`.
+- `entity_id` filter parity is exposed consistently across `GET /api/v1/audit-logs`, `GET /api/v1/audit-logs/keyset`, `GET /api/v1/audit-logs/export/count`, and `GET /api/v1/audit-logs/export` (`AuditExportCriteria` → `AuditFilter`).
 - Served by `idx_audit_logs_tenant_created_id` (`tenant_id, created_at DESC, id DESC`).
 
 ## Stream audit exports

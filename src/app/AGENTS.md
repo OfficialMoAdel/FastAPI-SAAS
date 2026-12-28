@@ -72,8 +72,8 @@ Do not register per-route `@app.exception_handler` blocks in `main.py` or raise 
 ## Touch points / key files
 
 - Composition root: `src/app/main.py` — `create_application()` and `lifespan_with_admin` from `src/app/composition.py`, LIFO middleware stack, `setup_custom_openapi`
-- Graceful ASGI entrypoint: `src/app/server.py` — `GracefulUvicornServer` (lock-free `mark_draining()` on `SIGTERM`, optional `SHUTDOWN_DRAIN_DELAY_SECONDS` pre-exit window, duplicate `SIGTERM` enters bounded graceful exit while duplicate `SIGINT` forces immediate exit)
-- Application wiring: `src/app/composition.py` + `src/app/lifecycle.py` — web phase plan with strict LIFO teardown (`_mark_draining` → `_drain_background_tasks` → `_teardown_security_listeners` → `_stop_observability` → 4 outbound clients → `_dispose_engine` → Redis pools → `_teardown_logging`), `mount_docs_routes` in `src/app/api/openapi.py`
+- Graceful ASGI entrypoint: `src/app/server.py` — `GracefulUvicornServer` (lock-free `mark_draining()` on `SIGTERM`, optional `SHUTDOWN_DRAIN_DELAY_SECONDS` pre-exit window, duplicate `SIGTERM` enters bounded graceful exit while duplicate `SIGINT` forces immediate exit; shares `DEFAULT_UVICORN_GRACEFUL_TIMEOUT_SECONDS` from `src/app/core/shutdown.py`)
+- Application wiring: `src/app/composition.py` + `src/app/lifecycle.py` — web phase plan with strict LIFO teardown (`_mark_draining` → `_drain_background_tasks` → `_teardown_security_listeners` → `_stop_observability` [logs daemon-thread errors] → 4 outbound clients → `_dispose_engine` → Redis pools → `_teardown_logging`), non-blocking `backfill_ban_index` task scheduling via `create_safe_task`, and `mount_docs_routes` in `src/app/api/openapi.py`
 - Worker composition root: `src/app/worker.py` — wires `WorkerContainer`, feature tasks, and `FeatureCollaborators` (including `close_webhook_http_client`)
 - Runtime mechanism: `src/app/core/runtime.py` — reusable `StartupPhase` / `compose_phases`
 - Infrastructure hooks: `src/app/core/setup.py` — Redis/table startup and teardown primitives

@@ -239,10 +239,8 @@ class UserSubscription(Base, kw_only=True):
     )
 
 
-# Shared legacy description suffix for pre-migration partially consumed refund delta rows.
-# Kept in models.py so both billing/schemas.py (read stripping) and
-# billing/webhook/handlers/refunds.py (reconciliation) reference one byte-identical constant.
-LEGACY_DELTA_RESIDUAL_MARKER = " [partial-delta-residual]"
+# Re-exported from billing.constants for backward compatibility with existing importers.
+from src.app.modules.billing.constants import LEGACY_DELTA_RESIDUAL_MARKER as LEGACY_DELTA_RESIDUAL_MARKER
 
 
 class BillingRecord(Base, kw_only=True):

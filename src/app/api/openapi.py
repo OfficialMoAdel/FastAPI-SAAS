@@ -6,17 +6,20 @@ Extracted per PR-09 (Finding #5) from main.py.
 from __future__ import annotations
 
 import html
+import inspect
 import json
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, Final
 
-from fastapi import APIRouter, Depends, FastAPI
+from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.params import Security
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
 
 from src.app.api.deps.auth import (
+    _resolve_bearer_token,
     get_current_superuser,
     get_current_user,
     get_optional_auth_context,
@@ -25,7 +28,17 @@ from src.app.api.deps.auth import (
 )
 from src.app.api.deps.request_context import get_request_context
 from src.app.core.config import EnvironmentOption, settings
-from src.app.core.principal import get_auth_context
+from src.app.core.principal import DenialReason, denial, get_auth_context
+
+DOCS_SESSION_COOKIE_NAME: Final[str] = "__Host-docs_access_token"
+DOCS_SESSION_TTL_SECONDS: Final[int] = 900
+
+
+class DocsSessionResponse(BaseModel):
+    """Response payload for staging docs cookie-session endpoints."""
+
+    authenticated: bool
+    expires_in: int = 0
 
 
 def _iter_dependant(dependant: Any, optional_auth_ids: set[int]) -> Iterator[tuple[Any, bool]]:
@@ -189,6 +202,8 @@ def _render_inline_redoc_html(
 ) -> HTMLResponse:
     """Render ReDoc with an embedded OpenAPI spec so superuser-gated staging docs work in browsers."""
     safe_title = html.escape(title, quote=True)
+    safe_favicon_url = html.escape(redoc_favicon_url, quote=True)
+    safe_js_url = html.escape(redoc_js_url, quote=True)
     safe_spec = (
         json.dumps(spec)
         .replace("</", "<\\/")
@@ -202,17 +217,45 @@ def _render_inline_redoc_html(
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link href="https://fonts.googleapis.com/css?family=Montserrat:300,400,700|Roboto:300,400,700" rel="stylesheet">
-<link rel="shortcut icon" href="{redoc_favicon_url}">
+<link rel="shortcut icon" href="{safe_favicon_url}">
 <style>body {{ margin: 0; padding: 0; }}</style>
 </head>
 <body>
 <noscript>ReDoc requires Javascript to function. Please enable it to browse the documentation.</noscript>
 <div id="redoc-container"></div>
-<script src="{redoc_js_url}"></script>
+<script src="{safe_js_url}"></script>
 <script>Redoc.init({safe_spec}, {{}}, document.getElementById('redoc-container'));</script>
 </body>
 </html>"""
     return HTMLResponse(body)
+
+
+async def _require_staging_docs_superuser(request: Request) -> Any:
+    """Require an active superuser via Bearer JWT header or short-lived staging docs cookie.
+
+    Honors ``app.dependency_overrides[get_current_superuser]`` so existing tests and
+    callers overriding ``get_current_superuser`` work seamlessly. Accepts either
+    ``Authorization: Bearer <jwt>`` (API/proxy clients) or the ``__Host-docs_access_token``
+    HttpOnly cookie minted by ``POST /docs/auth`` (browser navigation).
+    """
+    override = request.app.dependency_overrides.get(get_current_superuser)
+    if override is not None:
+        result = override()
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
+    auth_header = request.headers.get("Authorization")
+    if auth_header:
+        token = await _resolve_bearer_token(request, "")
+    else:
+        token = request.cookies.get(DOCS_SESSION_COOKIE_NAME) or ""
+
+    if not token:
+        raise denial(DenialReason.NO_CREDENTIAL)
+
+    auth_context = await get_auth_context(request, token=token)
+    return await get_current_superuser(current_user=auth_context.user, auth_context=auth_context)
 
 
 def mount_docs_routes(application: FastAPI, environment: EnvironmentOption) -> None:
@@ -220,15 +263,15 @@ def mount_docs_routes(application: FastAPI, environment: EnvironmentOption) -> N
     if environment == EnvironmentOption.PRODUCTION:
         return
     is_local = environment == EnvironmentOption.LOCAL
-    docs_router = APIRouter() if is_local else APIRouter(dependencies=[Depends(get_current_superuser)])
+    docs_router = APIRouter() if is_local else APIRouter(dependencies=[Depends(_require_staging_docs_superuser)])
 
     @docs_router.get("/docs", include_in_schema=False)
     async def get_swagger_documentation() -> HTMLResponse:
-        swagger_title = f"{application.title} - Swagger UI"
+        swagger_title = html.escape(f"{application.title} - Swagger UI", quote=True)
         if is_local:
             return get_swagger_ui_html(openapi_url="/openapi.json", title=swagger_title)
-        # Staging docs are superuser-gated (Bearer JWT); embed the cached schema
-        # inline so Swagger UI does not fail with 401 on an unauthenticated browser XHR.
+        # Staging docs are superuser-gated (Bearer JWT or __Host-docs_access_token cookie);
+        # embed the cached schema inline so Swagger UI renders without requiring a second XHR header.
         return get_swagger_ui_html(
             openapi_url="/openapi.json",
             title=swagger_title,
@@ -237,14 +280,63 @@ def mount_docs_routes(application: FastAPI, environment: EnvironmentOption) -> N
 
     @docs_router.get("/redoc", include_in_schema=False)
     async def get_redoc_documentation() -> HTMLResponse:
-        redoc_title = f"{application.title} - ReDoc"
+        raw_redoc_title = f"{application.title} - ReDoc"
         if is_local:
-            return get_redoc_html(openapi_url="/openapi.json", title=redoc_title)
-        return _render_inline_redoc_html(spec=application.openapi(), title=redoc_title)
+            return get_redoc_html(
+                openapi_url="/openapi.json",
+                title=html.escape(raw_redoc_title, quote=True),
+            )
+        return _render_inline_redoc_html(spec=application.openapi(), title=raw_redoc_title)
 
     @docs_router.get("/openapi.json", include_in_schema=False)
     async def openapi() -> dict[str, Any]:
         return application.openapi()
+
+    if not is_local:
+        session_router = APIRouter()
+
+        @session_router.post(
+            "/docs/auth",
+            response_model=DocsSessionResponse,
+            dependencies=[Depends(get_current_superuser)],
+            include_in_schema=False,
+        )
+        async def create_staging_docs_session(request: Request, response: Response) -> DocsSessionResponse:
+            """Exchange a superuser Bearer JWT for a short-lived HttpOnly staging docs cookie."""
+            token = await _resolve_bearer_token(request, "")
+            if not token:
+                raise denial(DenialReason.NO_CREDENTIAL)
+            response.set_cookie(
+                key=DOCS_SESSION_COOKIE_NAME,
+                value=token,
+                httponly=True,
+                secure=True,
+                samesite="strict",
+                path="/",
+                max_age=DOCS_SESSION_TTL_SECONDS,
+            )
+            return DocsSessionResponse(authenticated=True, expires_in=DOCS_SESSION_TTL_SECONDS)
+
+        @session_router.post(
+            "/docs/logout",
+            response_model=DocsSessionResponse,
+            include_in_schema=False,
+        )
+        async def clear_staging_docs_session(response: Response) -> DocsSessionResponse:
+            """Clear the staging docs HttpOnly session cookie."""
+            response.set_cookie(
+                key=DOCS_SESSION_COOKIE_NAME,
+                value="",
+                httponly=True,
+                secure=True,
+                samesite="strict",
+                path="/",
+                max_age=0,
+                expires=0,
+            )
+            return DocsSessionResponse(authenticated=False, expires_in=0)
+
+        application.include_router(session_router)
 
     application.include_router(docs_router)
 
@@ -258,4 +350,11 @@ def setup_custom_openapi(app: FastAPI) -> None:
     app.openapi = _openapi  # type: ignore[method-assign]
 
 
-__all__ = ["build_custom_openapi", "mount_docs_routes", "setup_custom_openapi"]
+__all__ = [
+    "DOCS_SESSION_COOKIE_NAME",
+    "DOCS_SESSION_TTL_SECONDS",
+    "DocsSessionResponse",
+    "build_custom_openapi",
+    "mount_docs_routes",
+    "setup_custom_openapi",
+]

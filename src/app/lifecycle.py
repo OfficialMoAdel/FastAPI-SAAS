@@ -308,6 +308,8 @@ async def _stop_observability() -> None:
     def _run_shutdown() -> None:
         try:
             shutdown_opentelemetry()
+        except (RuntimeError, OSError, ValueError, TypeError, AttributeError, ImportError, LookupError) as exc:
+            logger.warning("observability_shutdown_failed", error=str(exc))
         finally:
             if not loop.is_closed():
                 try:
@@ -432,8 +434,16 @@ async def _init_rate_limiting_and_security(redis_client: Any) -> None:
             raise
 
     from src.app.core.security.auto_ban import backfill_ban_index
+    from src.app.core.utils.background_task import create_safe_task
 
-    await backfill_ban_index(redis_client)
+    # Run legacy ban-index backfill asynchronously as a tracked background task so
+    # large Redis keyspaces never block application startup readiness; cross-worker
+    # leader locking and completion markers live inside backfill_ban_index().
+    create_safe_task(
+        backfill_ban_index(redis_client),
+        name="auto_ban_index_backfill",
+        log_context={"component": "auto_ban"},
+    )
 
     from src.app.core.cache.l1 import start_all_l1_listeners
 

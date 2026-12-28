@@ -153,3 +153,78 @@ async def test_no_schema_select_parity(db: AsyncSession) -> None:
     actual = await fetch_page_with_total(crud, db)
     assert actual["total_count"] == expected["total_count"] == 4
     assert actual["data"] == expected["data"]
+
+
+class RenamedPKWidget(_Base):
+    __tablename__ = "renamed_pk_widgets"
+
+    uid: Mapped[int] = mapped_column("widget_id", Integer, primary_key=True)
+    label: Mapped[str] = mapped_column(String(50))
+
+
+class RenamedPKWidgetRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    uid: int
+    label: str
+
+
+class CompositePKWidget(_Base):
+    __tablename__ = "composite_pk_widgets"
+
+    part_a: Mapped[int] = mapped_column("col_a", Integer, primary_key=True)
+    part_b: Mapped[int] = mapped_column("col_b", Integer, primary_key=True)
+    label: Mapped[str] = mapped_column(String(50))
+
+
+async def test_renamed_pk_column_uses_mapper_attribute_key(db: AsyncSession) -> None:
+    """F06: models whose PK attribute differs from the DB column name sort deterministically."""
+    db.add_all(
+        [
+            RenamedPKWidget(uid=3, label="third"),
+            RenamedPKWidget(uid=1, label="first"),
+            RenamedPKWidget(uid=2, label="second"),
+        ]
+    )
+    await db.commit()
+
+    crud = FastCRUD(RenamedPKWidget)
+    actual = await fetch_page_with_total(crud, db, offset=0, limit=10, schema_to_select=RenamedPKWidgetRead)
+    assert actual["total_count"] == 3
+    assert [row["uid"] for row in actual["data"]] == [1, 2, 3]
+
+
+async def test_composite_renamed_pk_orders_deterministically(db: AsyncSession) -> None:
+    """F06: composite renamed PKs resolve every column through mapper property keys."""
+    db.add_all(
+        [
+            CompositePKWidget(part_a=2, part_b=1, label="2-1"),
+            CompositePKWidget(part_a=1, part_b=2, label="1-2"),
+            CompositePKWidget(part_a=1, part_b=1, label="1-1"),
+        ]
+    )
+    await db.commit()
+
+    crud = FastCRUD(CompositePKWidget)
+    actual = await fetch_page_with_total(crud, db, offset=0, limit=10)
+    assert actual["total_count"] == 3
+    assert [(row["part_a"], row["part_b"]) for row in actual["data"]] == [(1, 1), (1, 2), (2, 1)]
+
+
+async def test_unmapped_column_error_falls_back_to_column_key(
+    db: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F06: UnmappedColumnError during mapper lookup falls back cleanly to col.key."""
+    from sqlalchemy.orm.exc import UnmappedColumnError
+
+    await _seed(db, 3)
+    crud = FastCRUD(Widget)
+
+    def _raise_unmapped(_col):  # type: ignore[no-untyped-def]
+        raise UnmappedColumnError("synthetic unmapped column")
+
+    monkeypatch.setattr(Widget.__mapper__, "get_property_by_column", _raise_unmapped)
+    actual = await fetch_page_with_total(crud, db, offset=0, limit=10, schema_to_select=WidgetRead)
+    assert actual["total_count"] == 3
+    assert [row["id"] for row in actual["data"]] == sorted(row["id"] for row in actual["data"])

@@ -224,14 +224,19 @@ async def list_available_models(
 # the 60 req/min policy needs to be shared with other modules.
 
 
-def reject_when_draining() -> None:
-    """Short-circuit AI chat endpoints with 503 before rate-limit accounting or DB checkout."""
+def _assert_not_draining() -> None:
+    """Raise 503 Service Unavailable once graceful shutdown draining has begun."""
     if is_draining():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Server is shutting down; please retry shortly.",
             headers={"Retry-After": "5"},
         )
+
+
+async def reject_when_draining() -> None:
+    """Short-circuit AI chat endpoints with 503 on the event loop before rate-limit or DB I/O."""
+    _assert_not_draining()
 
 
 @router.post(
@@ -256,7 +261,7 @@ async def chat_completion(
 
     Rate limited to 60 requests per user per minute.
     """
-    reject_when_draining()
+    _assert_not_draining()
     service = get_chat_completion_service(db)
     try:
         return await service.complete(session_id, current_user.id, request)
@@ -286,7 +291,7 @@ async def chat_completion_stream(
 
     Rate limited to 60 requests per user per minute.
     """
-    reject_when_draining()
+    _assert_not_draining()
 
     service = get_chat_completion_service(db)
 

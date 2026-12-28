@@ -72,6 +72,8 @@ class ClaimOutcome:
     lock_token: str | None = None
     response_status: int | None = None
     response_body: Any = None
+    response_media_type: str | None = None
+    has_response_body: bool | None = None
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -141,6 +143,8 @@ class IdempotencyStore:
             "expires_at": expires_at,
             "response_status": None,
             "response_body": None,
+            "response_media_type": None,
+            "has_response_body": None,
             "is_encrypted": False,
             "created_at": now,
             "updated_at": now,
@@ -199,6 +203,8 @@ class IdempotencyStore:
                 expires_at=new_expires_at,
                 response_status=None,
                 response_body=None,
+                response_media_type=None,
+                has_response_body=None,
                 is_encrypted=False,
                 updated_at=now,
             )
@@ -332,6 +338,8 @@ class IdempotencyStore:
                 row_locked = _ensure_utc(row.locked_at)
                 row_response_status = row.response_status
                 row_response_body = row.response_body
+                row_response_media_type = row.response_media_type
+                row_has_response_body = row.has_response_body
                 row_is_encrypted = row.is_encrypted
 
                 if row_expires <= current_time:
@@ -395,6 +403,8 @@ class IdempotencyStore:
                         record_id=row_id,
                         response_status=row_response_status,
                         response_body=decoded_body,
+                        response_media_type=row_response_media_type,
+                        has_response_body=row_has_response_body,
                     )
 
                 if (current_time - row_locked).total_seconds() < lock_timeout_seconds:
@@ -457,6 +467,8 @@ class IdempotencyStore:
         lock_token: str,
         status_code: int,
         body: Any,
+        response_media_type: str | None = None,
+        has_response_body: bool = True,
         encrypt_response: bool = False,
         commit: bool = True,
         allow_external_overflow_sentinel: bool = False,
@@ -517,6 +529,8 @@ class IdempotencyStore:
                     status=IdempotencyStatus.COMPLETED.value,
                     response_status=status_code,
                     response_body=stored_body,
+                    response_media_type=response_media_type,
+                    has_response_body=has_response_body,
                     is_encrypted=stored_encrypted,
                     updated_at=current_time,
                 )

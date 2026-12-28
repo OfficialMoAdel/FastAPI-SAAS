@@ -377,6 +377,8 @@ def upgrade() -> None:
         ),
         sa.Column("response_status", sa.Integer(), nullable=True),
         sa.Column("response_body", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column("response_media_type", sa.String(length=128), nullable=True),
+        sa.Column("has_response_body", sa.Boolean(), nullable=True),
         sa.Column("is_encrypted", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column(

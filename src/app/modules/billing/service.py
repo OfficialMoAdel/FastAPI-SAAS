@@ -494,7 +494,6 @@ class PricingService(TenantScopedService):
         product = await crud_products.get(db=self.db, id=product_id, tenant_id=tid)
         if product is None:
             raise ModelNotFoundError("Product", product_id)
-        from src.app.core.pagination import MAX_PER_PAGE
 
         effective_limit = min(limit or MAX_PER_PAGE, MAX_PER_PAGE)
         return await fetch_page_with_total(

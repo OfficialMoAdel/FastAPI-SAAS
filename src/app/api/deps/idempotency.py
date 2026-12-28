@@ -71,15 +71,17 @@ def _get_type_adapter(model: Any) -> TypeAdapter[Any]:
         return TypeAdapter(model)
 
 
+# Legacy pre-migration sentinel key recognized only when ``has_response_body`` is NULL
+# on rows written before out-of-band bodyless/media-type columns were added.
 _EMPTY_RESPONSE_SENTINEL_KEY = "__idem_empty_body__"
 
 
-def _extract_cacheable_response_payload(result: Response) -> tuple[int, Any]:
-    """Extract ``(status_code, json_payload)`` from a cacheable 2xx ``Response``.
+def _extract_cacheable_response_payload(result: Response) -> tuple[int, Any, bool, str | None]:
+    """Extract ``(status_code, json_payload, has_body, media_type)`` from a cacheable 2xx ``Response``.
 
     Supports 204 No Content (always bodyless), bodyless 2xx ``Response`` objects
-    (``media_type=None``), and 2xx JSON responses. Rejects streaming, file, or
-    non-JSON 2xx responses with ``TypeError`` so Pattern A transactions roll back
+    (``media_type=None`` or empty JSON body), and 2xx JSON responses. Rejects streaming,
+    file, or non-JSON 2xx responses with ``TypeError`` so Pattern A transactions roll back
     cleanly instead of serving an uncached 200 after a rolled-back DB write.
     """
     if isinstance(result, StreamingResponse | FileResponse):
@@ -88,22 +90,22 @@ def _extract_cacheable_response_payload(result: Response) -> tuple[int, Any]:
             "return a response model, JSONResponse, or empty 2xx/204 Response."
         )
     if result.status_code == 204:
-        return 204, None
+        return 204, None, False, None
 
     raw_body = bytes(result.body) if result.body else b""
     media_type = (result.media_type or "").split(";", 1)[0].strip().lower()
     is_json = isinstance(result, JSONResponse) or media_type == "application/json" or media_type.endswith("+json")
     if not raw_body:
         if is_json:
-            return result.status_code, None
+            return result.status_code, None, False, media_type or "application/json"
         if not media_type:
-            return result.status_code, {_EMPTY_RESPONSE_SENTINEL_KEY: True}
+            return result.status_code, None, False, None
     if not is_json:
         raise TypeError(
             f"IdempotencyGuard cannot cache non-JSON 2xx Response (media_type={media_type!r})."
         )
     try:
-        return result.status_code, orjson.loads(raw_body)
+        return result.status_code, orjson.loads(raw_body), True, media_type or "application/json"
     except orjson.JSONDecodeError as exc:
         raise TypeError("IdempotencyGuard cannot cache 2xx JSONResponse with invalid JSON body.") from exc
 
@@ -309,10 +311,15 @@ class IdempotencyGuard:
                 "Idempotent-Replayed": "true",
                 "Idempotency-Key": validated_key,
             }
-            if replay_status == 204:
-                return Response(status_code=204, headers=replay_headers)
+            if replay_status == 204 or outcome.has_response_body is False:
+                return Response(
+                    status_code=replay_status,
+                    headers=replay_headers,
+                    media_type=outcome.response_media_type,
+                )
             if (
-                isinstance(outcome.response_body, dict)
+                outcome.has_response_body is None
+                and isinstance(outcome.response_body, dict)
                 and outcome.response_body == {_EMPTY_RESPONSE_SENTINEL_KEY: True}
             ):
                 return Response(status_code=replay_status, headers=replay_headers)
@@ -320,6 +327,7 @@ class IdempotencyGuard:
                 content=outcome.response_body,
                 status_code=replay_status,
                 headers=replay_headers,
+                media_type=outcome.response_media_type or "application/json",
             )
 
         lock_token = outcome.lock_token or ""
@@ -337,13 +345,17 @@ class IdempotencyGuard:
                     )
                     return result
 
-                effective_status, serialized = _extract_cacheable_response_payload(result)
+                effective_status, serialized, has_response_body, response_media_type = (
+                    _extract_cacheable_response_payload(result)
+                )
                 return_value: Any = result
             else:
                 adapter = _get_type_adapter(response_model)
                 validated = adapter.validate_python(result, from_attributes=True)
                 serialized = adapter.dump_python(validated, mode="json", by_alias=True)
                 effective_status = status_code
+                has_response_body = True
+                response_media_type = "application/json"
                 return_value = validated
 
             completed = await self._store.complete(
@@ -351,6 +363,8 @@ class IdempotencyGuard:
                 lock_token=lock_token,
                 status_code=effective_status,
                 body=serialized,
+                response_media_type=response_media_type,
+                has_response_body=has_response_body,
                 encrypt_response=self._encrypt_response,
                 commit=True,
                 allow_external_overflow_sentinel=allow_external_overflow_sentinel,

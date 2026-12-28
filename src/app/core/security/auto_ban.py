@@ -36,6 +36,11 @@ BAN_COUNT_KEY_PREFIX = "security:ban_count:{ip}"
 # Companion ZSET kept intentionally outside the ``security:ban:*`` wildcard so
 # legacy SCAN loops never match it and raise Redis WRONGTYPE.
 BAN_INDEX_KEY = "security:ban_index"
+BAN_INDEX_BACKFILLED_KEY: Final[str] = "security:ban_index:backfilled"
+BAN_INDEX_BACKFILL_LOCK_KEY: Final[str] = "security:ban_index:backfill_lock"
+_BAN_INDEX_BACKFILL_LOCK_TTL_SECONDS: Final[int] = 120
+_DEFAULT_BACKFILL_MAX_SCAN_ITERATIONS: Final[int] = 5_000
+_FALLBACK_PAGE_MAX_SCAN_ITERATIONS: Final[int] = 250
 
 # R1-01: Negative cache for ban lookups in `get_ban_info` (the sole unconditional per-request
 # Redis GET in the rate-limit middleware, as tier policies and token blacklists already have L1 caches).
@@ -1062,25 +1067,78 @@ async def _redis_now_seconds(redis_client: Any) -> int:
     return int(time.time())
 
 
-async def backfill_ban_index(redis_client: Any | None = None, *, max_keys: int = 10_000) -> int:
+async def _index_ban_batch(client: Any, batch_ips: list[str], batch_keys: list[str]) -> int:
+    """Resolve remaining TTLs for one SCAN batch, sample Redis TIME, and ZADD NX into the index."""
+    ttl_results = await asyncio.gather(
+        *(client.ttl(k) for k in batch_keys),
+        return_exceptions=True,
+    )
+    now_sec = await _redis_now_seconds(client)
+    mapping: dict[str, int] = {}
+    for ip, raw_ttl in zip(batch_ips, ttl_results, strict=True):
+        if isinstance(raw_ttl, BaseException):
+            continue
+        try:
+            parsed_ttl = int(raw_ttl)
+        except (TypeError, ValueError):
+            continue
+        if parsed_ttl > 0:
+            mapping[ip] = now_sec + parsed_ttl
+    if not mapping:
+        return 0
+    added = await client.zadd(BAN_INDEX_KEY, mapping, nx=True)
+    return int(added) if isinstance(added, int) else len(mapping)
+
+
+async def backfill_ban_index(
+    redis_client: Any | None = None,
+    *,
+    max_keys: int = 10_000,
+    max_scan_iterations: int = _DEFAULT_BACKFILL_MAX_SCAN_ITERATIONS,
+) -> int:
     """Idempotently backfill pre-existing ``security:ban:{ip}`` keys into ``security:ban_index``.
 
-    Uses ``ZADD NX`` with ``now + remaining_ttl`` so active bans created before the
-    ZSET index rollout remain visible in ``get_banned_ips_page`` even after new bans
-    are recorded, without overwriting fresher scores. Bounded by ``max_keys``.
+    Uses ``ZADD NX`` with ``now + remaining_ttl`` (re-sampling Redis ``TIME`` per non-empty
+    batch so long scans never drift scores early) so active bans created before the ZSET
+    index rollout remain visible in ``get_banned_ips_page``. Coordinates across worker
+    processes via a short-TTL leader lock and skips already-completed scans via a
+    completion marker. Bounded by both ``max_keys`` and ``max_scan_iterations``; logs an
+    explicit warning if truncated before cursor wrap.
     """
     client = redis_client if redis_client is not None else get_redis()
-    if not client or max_keys < 1:
+    if not client or max_keys < 1 or max_scan_iterations < 1:
+        return 0
+    if not hasattr(client, "scan") or not hasattr(client, "zadd"):
         return 0
 
+    indexed = 0
+    scanned = 0
+    lock_acquired = False
     try:
-        now_sec = await _redis_now_seconds(client)
+        if hasattr(client, "get"):
+            marker = await client.get(BAN_INDEX_BACKFILLED_KEY)
+            if isinstance(marker, (bytes, str)) and marker in (b"1", "1"):
+                return 0
+
+        if hasattr(client, "set"):
+            lock_token = secrets.token_hex(16)
+            acquired = await client.set(
+                BAN_INDEX_BACKFILL_LOCK_KEY,
+                lock_token,
+                nx=True,
+                ex=_BAN_INDEX_BACKFILL_LOCK_TTL_SECONDS,
+            )
+            if not acquired:
+                return 0
+            lock_acquired = True
+
         cursor = 0
-        scanned = 0
-        indexed = 0
+        iterations = 0
+        completed_full_scan = False
         seen: set[str] = set()
 
-        while scanned < max_keys:
+        while scanned < max_keys and iterations < max_scan_iterations:
+            iterations += 1
             cursor, keys = await client.scan(cursor, match="security:ban:*", count=200)
             batch_ips: list[str] = []
             batch_keys: list[str] = []
@@ -1098,33 +1156,36 @@ async def backfill_ban_index(redis_client: Any | None = None, *, max_keys: int =
                         break
 
             if batch_keys:
-                ttl_results = await asyncio.gather(
-                    *(client.ttl(k) for k in batch_keys),
-                    return_exceptions=True,
-                )
-                mapping: dict[str, int] = {}
-                for ip, raw_ttl in zip(batch_ips, ttl_results, strict=True):
-                    if isinstance(raw_ttl, BaseException):
-                        continue
-                    try:
-                        parsed_ttl = int(raw_ttl)
-                    except (TypeError, ValueError):
-                        continue
-                    if parsed_ttl > 0:
-                        mapping[ip] = now_sec + parsed_ttl
-                if mapping:
-                    added = await client.zadd(BAN_INDEX_KEY, mapping, nx=True)
-                    indexed += int(added) if isinstance(added, int) else len(mapping)
+                indexed += await _index_ban_batch(client, batch_ips, batch_keys)
 
             if cursor == 0:
+                completed_full_scan = True
                 break
 
-        if indexed > 0:
-            logger.info("auto_ban_index_backfilled", indexed=indexed, scanned=scanned)
+        if completed_full_scan:
+            if hasattr(client, "set"):
+                await client.set(BAN_INDEX_BACKFILLED_KEY, "1")
+            if indexed > 0:
+                logger.info("auto_ban_index_backfilled", indexed=indexed, scanned=scanned, iterations=iterations)
+        else:
+            logger.warning(
+                "auto_ban_index_backfill_truncated",
+                indexed=indexed,
+                scanned=scanned,
+                iterations=iterations,
+                max_keys=max_keys,
+                max_scan_iterations=max_scan_iterations,
+            )
         return indexed
-    except (RedisError, OSError, ValueError, TypeError, AttributeError) as exc:
-        logger.warning("auto_ban_index_backfill_failed", error=str(exc))
-        return 0
+    except (RedisError, OSError) as exc:
+        logger.warning("auto_ban_index_backfill_failed", error=str(exc), indexed=indexed, scanned=scanned)
+        return indexed
+    finally:
+        if lock_acquired and hasattr(client, "delete"):
+            try:
+                await client.delete(BAN_INDEX_BACKFILL_LOCK_KEY)
+            except (RedisError, OSError):
+                pass
 
 
 async def get_banned_ips_page(
@@ -1168,7 +1229,9 @@ async def get_banned_ips_page(
         collected: list[str] = []
         seen: set[str] = set()
         cursor = 0
-        while len(collected) < MAX_PER_PAGE:
+        scan_iterations = 0
+        while len(collected) < MAX_PER_PAGE and scan_iterations < _FALLBACK_PAGE_MAX_SCAN_ITERATIONS:
+            scan_iterations += 1
             cursor, keys = await redis_client.scan(cursor, match="security:ban:*", count=100)
             for key in keys:
                 key_str = key.decode() if isinstance(key, bytes) else key

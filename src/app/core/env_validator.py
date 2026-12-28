@@ -7,6 +7,7 @@ pattern checks, production guards, and provider reachability. Tests pin
 this contract via os.environ patching.
 """
 
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -327,28 +328,71 @@ class EnvironmentValidator:
 
     @classmethod
     def _check_shutdown_budgets(cls) -> list[ValidationResult]:
-        """Warn if configured drain + background-task budgets exceed the default 55s Docker grace window."""
+        """Warn if configured drain + background-task budgets exceed container grace headroom."""
         from src.app.core.config import settings as _settings
+        from src.app.core.shutdown import (
+            DEFAULT_CONTAINER_STOP_GRACE_SECONDS,
+            DEFAULT_SHUTDOWN_HEADROOM_SECONDS,
+            DEFAULT_UVICORN_GRACEFUL_TIMEOUT_SECONDS,
+        )
 
         results: list[ValidationResult] = []
-        raw_drain = os.getenv("SHUTDOWN_DRAIN_DELAY_SECONDS")
-        raw_bg = os.getenv("SHUTDOWN_BG_TASK_TIMEOUT_SECONDS")
-        try:
-            drain_s = float(raw_drain) if raw_drain is not None else float(_settings.app.SHUTDOWN_DRAIN_DELAY_SECONDS)
-            bg_s = float(raw_bg) if raw_bg is not None else float(_settings.app.SHUTDOWN_BG_TASK_TIMEOUT_SECONDS)
-        except ValueError:
-            return results
 
-        # Default web Docker budget: 55s stop_grace_period - 30s uvicorn graceful timeout = 25s headroom
+        def _parse_budget(var_name: str, default_value: float) -> float:
+            raw = os.getenv(var_name)
+            if raw is None:
+                return float(default_value)
+            stripped = raw.strip()
+            try:
+                parsed = float(stripped)
+            except ValueError:
+                results.append(
+                    ValidationResult(
+                        key=var_name,
+                        severity=ValidationSeverity.WARNING,
+                        message=(
+                            f"{var_name} has invalid numeric value {raw!r}; "
+                            f"falling back to {default_value}s for shutdown budget validation."
+                        ),
+                    )
+                )
+                return float(default_value)
+            if not math.isfinite(parsed) or parsed < 0:
+                results.append(
+                    ValidationResult(
+                        key=var_name,
+                        severity=ValidationSeverity.WARNING,
+                        message=(
+                            f"{var_name} must be a non-negative finite number (got {raw!r}); "
+                            f"falling back to {default_value}s for shutdown budget validation."
+                        ),
+                    )
+                )
+                return float(default_value)
+            return parsed
+
+        drain_s = _parse_budget(
+            "SHUTDOWN_DRAIN_DELAY_SECONDS",
+            float(_settings.app.SHUTDOWN_DRAIN_DELAY_SECONDS),
+        )
+        bg_s = _parse_budget(
+            "SHUTDOWN_BG_TASK_TIMEOUT_SECONDS",
+            float(_settings.app.SHUTDOWN_BG_TASK_TIMEOUT_SECONDS),
+        )
+
+        # Default web Docker budget: stop_grace_period - uvicorn graceful timeout = headroom
         # for drain delay + background task drain + pool/OTel teardown.
-        if drain_s + bg_s > 25.0:
+        if drain_s + bg_s > DEFAULT_SHUTDOWN_HEADROOM_SECONDS:
             results.append(
                 ValidationResult(
                     key="SHUTDOWN_DRAIN_DELAY_SECONDS",
                     severity=ValidationSeverity.WARNING,
                     message=(
                         f"SHUTDOWN_DRAIN_DELAY_SECONDS ({drain_s}s) + SHUTDOWN_BG_TASK_TIMEOUT_SECONDS ({bg_s}s) "
-                        "exceeds 25s; ensure container stop_grace_period / K8s terminationGracePeriodSeconds "
+                        f"exceeds {DEFAULT_SHUTDOWN_HEADROOM_SECONDS:g}s "
+                        f"({DEFAULT_CONTAINER_STOP_GRACE_SECONDS:g}s stop_grace_period - "
+                        f"{DEFAULT_UVICORN_GRACEFUL_TIMEOUT_SECONDS}s uvicorn graceful timeout); "
+                        "ensure container stop_grace_period / K8s terminationGracePeriodSeconds "
                         "covers drain + graceful-shutdown timeout + lifespan teardown to avoid premature SIGKILL."
                     ),
                 )

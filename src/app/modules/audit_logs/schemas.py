@@ -84,6 +84,7 @@ class AuditExportCriteria(BaseModel):
     action: str | None = None
     user_id: int | None = None
     entity_type: str | None = None
+    entity_id: str | None = None
     start_date: datetime | None = None
     end_date: datetime | None = None
 
