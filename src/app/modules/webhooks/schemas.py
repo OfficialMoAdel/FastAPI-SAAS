@@ -7,7 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, Field, HttpUrl, UrlConstraints, field_validator
 
 from src.app.core.json_utils import json_dumps
-from src.app.modules._base import BaseCreate, BaseList, BaseReadUUID, BaseUpdate
+from src.app.modules._base import BaseCreate, BaseKeysetPage, BaseList, BaseReadUUID, BaseUpdate
 
 # P1-E (39.2): Match DB String(2048) column bound (default HttpUrl allows 2083 chars).
 WebhookHttpUrl = Annotated[HttpUrl, UrlConstraints(max_length=2048)]
@@ -142,6 +142,12 @@ WebhookDeliveryResponse = WebhookDeliveryRead
 
 class WebhookDeliveryList(BaseList[WebhookDeliveryRead]):
     """Schema for paginated webhook delivery list."""
+
+    pass
+
+
+class WebhookDeliveryKeysetPage(BaseKeysetPage[WebhookDeliveryRead]):
+    """One keyset page of webhook deliveries (no total/page number)."""
 
     pass
 

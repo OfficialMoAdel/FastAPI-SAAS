@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep
 from src.app.core.db.database import async_get_db
+from src.app.core.pagination import PaginationParams, pagination_dependency
 from src.app.core.rbac.dependencies import requires_permission
 from src.app.core.rbac.permissions import Permission
 from src.app.modules.api_keys.schemas import (
@@ -59,8 +60,7 @@ async def create_api_key(
 async def list_api_keys(
     ctx: RequestContextDep,
     service: APIKeyServiceDep,
-    page: int = Query(1, ge=1),
-    per_page: int = Query(10, ge=1, le=100),
+    pagination: Annotated[PaginationParams, Depends(pagination_dependency(default_per_page=10))],
     user_id: int | None = Query(
         None,
         ge=1,
@@ -75,18 +75,18 @@ async def list_api_keys(
     result = await service.list_api_keys(
         user_id=target_user_id,
         tenant_id=ctx.tenant_id,
-        page=page,
-        items_per_page=per_page,
+        page=pagination.page,
+        items_per_page=pagination.per_page,
     )
     data = result.get("data", [])
     total = result.get("total_count", 0)
     return {
         "items": data,
         "total": total,
-        "page": page,
-        "per_page": per_page,
-        "has_next": page * per_page < total,
-        "has_previous": page > 1,
+        "page": pagination.page,
+        "per_page": pagination.per_page,
+        "has_next": pagination.page * pagination.per_page < total,
+        "has_previous": pagination.page > 1,
     }
 
 

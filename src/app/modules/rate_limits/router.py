@@ -2,13 +2,13 @@
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, Request, status
 from fastcrud import PaginatedListResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep, get_current_superuser
 from src.app.core.db.database import async_get_db
-from src.app.core.pagination import MAX_PER_PAGE
+from src.app.core.pagination import PaginationParams, pagination_dependency
 from src.app.core.schemas import MessageResponse
 from src.app.modules.rate_limits.schemas import RateLimitCreate, RateLimitRead, RateLimitUpdate
 from src.app.modules.rate_limits.service import RateLimitService
@@ -45,8 +45,7 @@ async def read_rate_limits(
     ctx: RequestContextDep,
     tier_name: str,
     service: RateLimitService = Depends(get_rate_limit_service),
-    page: int = Query(1, ge=1, description="Page number"),
-    per_page: int = Query(10, ge=1, le=MAX_PER_PAGE, description="Page size"),
+    pagination: PaginationParams = Depends(pagination_dependency(default_per_page=10)),
 ) -> Any:
     """Get paginated rate limits for a tier (authenticated).
 
@@ -61,7 +60,7 @@ async def read_rate_limits(
     the GLOBAL ``Tier`` catalog (``tiers/models.py``: no ``tenant_id``) and
     describe the policy the caller's own users are already subject to.
     """
-    return await service.get_rate_limits(tier_name, page, per_page)
+    return await service.get_rate_limits(tier_name, pagination.page, pagination.per_page)
 
 
 @router.get("/tiers/{tier_name}/rate-limits/{id}", response_model=RateLimitRead)

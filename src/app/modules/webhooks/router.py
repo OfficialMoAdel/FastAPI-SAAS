@@ -7,13 +7,20 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
 
 from src.app.api.deps import IdempotencyGuard, RequestContext, RequestContextDep, idempotent_guard
-from src.app.core.pagination import MAX_PER_PAGE, build_paginated_response
+from src.app.core.pagination import (
+    CursorPaginationParams,
+    PaginationParams,
+    build_paginated_response,
+    cursor_pagination_dependency,
+    pagination_dependency,
+)
 from src.app.core.rbac import Permission, requires_permission
 from src.app.modules.webhooks.models import WebhookDeliveryStatus
 from src.app.modules.webhooks.schemas import (
     SigningSecretRotateRequest,
     SigningSecretRotateResponse,
     SigningSecretViewResponse,
+    WebhookDeliveryKeysetPage,
     WebhookDeliveryList,
     WebhookDeliveryResponse,
     WebhookEndpointCreate,
@@ -41,9 +48,7 @@ async def list_webhook_endpoints(
     ctx: RequestContextDep,
     is_active: bool | None = Query(None, description="Filter by active status"),
     event_type: str | None = Query(None, description="Filter by event type"),
-    page: int = Query(1, ge=1, description="Page number"),
-    # P2 pagination-drift fix: cap at the shared MAX_PER_PAGE (100), not 1000.
-    per_page: int = Query(100, ge=1, le=MAX_PER_PAGE, description="Page size"),
+    pagination: PaginationParams = Depends(pagination_dependency(default_per_page=100)),
 ) -> Any:
     """List all webhook endpoints for the current tenant."""
     from src.app.modules.webhooks.service import WebhookService
@@ -53,11 +58,13 @@ async def list_webhook_endpoints(
         tenant_id=ctx.tenant_id,
         is_active=is_active,
         event_type=event_type,
-        page=page,
-        per_page=per_page,
+        page=pagination.page,
+        per_page=pagination.per_page,
     )
 
-    return build_paginated_response(items=endpoints, total=total, page=page, per_page=per_page)
+    return build_paginated_response(
+        items=endpoints, total=total, page=pagination.page, per_page=pagination.per_page
+    )
 
 
 async def _create_webhook_response(
@@ -144,9 +151,7 @@ async def list_webhook_deliveries_route(
     event_type: str | None = Query(None, description="Filter by event type"),
     start_date: datetime | None = Query(None, description="Filter from date"),
     end_date: datetime | None = Query(None, description="Filter to date"),
-    page: int = Query(1, ge=1, description="Page number"),
-    # P2 pagination-drift fix: cap at the shared MAX_PER_PAGE (100), not 1000.
-    per_page: int = Query(100, ge=1, le=MAX_PER_PAGE, description="Page size"),
+    pagination: PaginationParams = Depends(pagination_dependency(default_per_page=100)),
 ) -> Any:
     """
     List webhook delivery history.
@@ -163,11 +168,43 @@ async def list_webhook_deliveries_route(
         event_type=event_type,
         start_date=start_date,
         end_date=end_date,
-        page=page,
-        per_page=per_page,
+        page=pagination.page,
+        per_page=pagination.per_page,
     )
 
-    return build_paginated_response(items=deliveries, total=total, page=page, per_page=per_page)
+    return build_paginated_response(
+        items=deliveries, total=total, page=pagination.page, per_page=pagination.per_page
+    )
+
+
+# Declared BEFORE ``/deliveries/{delivery_id}`` so FastAPI does not capture "keyset" as a UUID.
+@router.get(
+    "/deliveries/keyset",
+    response_model=WebhookDeliveryKeysetPage,
+    dependencies=[Depends(requires_permission(Permission.WEBHOOKS_READ))],
+)
+async def list_webhook_deliveries_keyset_route(
+    ctx: RequestContextDep,
+    endpoint_id: UUID | None = Query(None, description="Filter by endpoint ID"),
+    delivery_status: WebhookDeliveryStatus | None = Query(None, alias="status", description="Filter by status"),
+    event_type: str | None = Query(None, description="Filter by event type"),
+    start_date: datetime | None = Query(None, description="Filter from date"),
+    end_date: datetime | None = Query(None, description="Filter to date"),
+    pagination: CursorPaginationParams = Depends(cursor_pagination_dependency(id_type=UUID)),
+) -> WebhookDeliveryKeysetPage:
+    """Keyset-paginated webhook delivery history for the current tenant."""
+    service = WebhookService(ctx.db)
+    page = await service.get_deliveries_keyset(
+        tenant_id=ctx.tenant_id,
+        endpoint_id=endpoint_id,
+        delivery_status=delivery_status,
+        event_type=event_type,
+        start_date=start_date,
+        end_date=end_date,
+        cursor=pagination.cursor,
+        limit=pagination.limit,
+    )
+    return WebhookDeliveryKeysetPage(**page)
 
 
 @router.get(

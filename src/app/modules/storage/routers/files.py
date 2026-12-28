@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep
 from src.app.core.db.database import async_get_db
+from src.app.core.pagination import PaginationParams, pagination_dependency
 from src.app.core.rbac.dependencies import requires_permission
 from src.app.core.rbac.permissions import Permission
 from src.app.modules.storage.schemas import (
@@ -108,8 +109,7 @@ async def list_files(
     ctx: RequestContextDep,
     user_id: int | None = Query(None, description="Filter by owner user ID"),
     mime_type: str | None = Query(None, description="Filter by MIME type"),
-    page: int = Query(1, ge=1, description="Page number"),
-    per_page: int = Query(50, ge=1, le=100, description="Page size"),
+    pagination: PaginationParams = Depends(pagination_dependency(default_per_page=50)),
     service: StorageService = Depends(get_storage),
 ) -> Any:
     """List files for the current tenant."""
@@ -120,13 +120,12 @@ async def list_files(
     if not ctx.is_superuser:
         effective_user_id = ctx.user_id if user_id is None else user_id
 
-    offset = (page - 1) * per_page
     files_data = await service.list_files(
         tenant_id=ctx.tenant_id,
         user_id=effective_user_id,
         mime_type=mime_type,
-        limit=per_page,
-        offset=offset,
+        limit=pagination.limit,
+        offset=pagination.offset,
     )
     items = files_data.get("items", [])
     total = files_data.get("total", 0)
@@ -134,10 +133,10 @@ async def list_files(
     return {
         "items": items,
         "total": total,
-        "page": page,
-        "per_page": per_page,
-        "has_next": page * per_page < total,
-        "has_previous": page > 1,
+        "page": pagination.page,
+        "per_page": pagination.per_page,
+        "has_next": pagination.page * pagination.per_page < total,
+        "has_previous": pagination.page > 1,
     }
 
 

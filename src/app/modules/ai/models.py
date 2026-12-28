@@ -8,7 +8,7 @@ import uuid as uuid_pkg
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -23,6 +23,18 @@ class AIChatSession(Base):
     """AI conversation container."""
 
     __tablename__ = "ai_chat_sessions"
+    __table_args__ = (
+        # GAP 3 (EXPLAIN-verified on PG 17.4): eliminates in-memory Sort and
+        # per-tenant user filtering on GET /ai/sessions (capped at 100/tenant).
+        Index(
+            "idx_ai_chat_sessions_tenant_user_created",
+            "tenant_id",
+            "user_id",
+            "created_at",
+            "id",
+            postgresql_ops={"created_at": "DESC", "id": "DESC"},
+        ),
+    )
 
     id: Mapped[int] = mapped_column(autoincrement=True, primary_key=True, init=False)
     tenant_id: Mapped[uuid_pkg.UUID] = mapped_column(

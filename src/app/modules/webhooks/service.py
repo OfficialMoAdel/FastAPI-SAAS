@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.json_utils import json_dumps, json_loads
 from src.app.core.logger import get_logger
+from src.app.core.pagination import build_keyset_response, paginate_keyset, validate_offset_limit
 from src.app.core.principal import AuthenticatedUser
 from src.app.core.security.encryption import decrypt_data, encrypt_data
 from src.app.core.tenancy.scope import ExplicitTenant
@@ -262,7 +263,12 @@ class WebhookService:
             query = query.where(WebhookEndpoint.event_type == event_type)
 
         offset = (page - 1) * per_page
-        query = query.order_by(WebhookEndpoint.created_at.desc()).limit(per_page).offset(offset)
+        validate_offset_limit(offset, per_page)
+        query = (
+            query.order_by(WebhookEndpoint.created_at.desc(), WebhookEndpoint.id.desc())
+            .limit(per_page)
+            .offset(offset)
+        )
 
         result = await execute_scoped(query, db=self.db, model=WebhookEndpoint,
             scope=ExplicitTenant(
@@ -413,7 +419,12 @@ class WebhookService:
             query = query.where(WebhookDelivery.created_at <= end_date)
 
         offset = (page - 1) * per_page
-        query = query.order_by(WebhookDelivery.created_at.desc()).limit(per_page).offset(offset)
+        validate_offset_limit(offset, per_page)
+        query = (
+            query.order_by(WebhookDelivery.created_at.desc(), WebhookDelivery.id.desc())
+            .limit(per_page)
+            .offset(offset)
+        )
 
         result = await execute_scoped(query, db=self.db, model=WebhookDelivery,
             scope=ExplicitTenant(
@@ -447,6 +458,48 @@ class WebhookService:
             ),
         )
         return [], total_result.scalar_one()
+
+    async def get_deliveries_keyset(
+        self,
+        tenant_id: UUID,
+        *,
+        endpoint_id: UUID | None = None,
+        delivery_status: WebhookDeliveryStatus | None = None,
+        event_type: str | None = None,
+        start_date: datetime | None = None,
+        end_date: datetime | None = None,
+        cursor: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Get one keyset-paginated page of webhook deliveries for a tenant."""
+        validate_offset_limit(0, limit)
+        query = select(WebhookDelivery)
+
+        if endpoint_id:
+            query = query.where(WebhookDelivery.webhook_endpoint_id == endpoint_id)
+        if delivery_status:
+            query = query.where(WebhookDelivery.status == delivery_status)
+        if event_type:
+            query = query.where(WebhookDelivery.event_type == event_type)
+        if start_date:
+            query = query.where(WebhookDelivery.created_at >= start_date)
+        if end_date:
+            query = query.where(WebhookDelivery.created_at <= end_date)
+
+        stmt, _decoded = paginate_keyset(query, WebhookDelivery.created_at, WebhookDelivery.id, cursor, limit)
+        result = await execute_scoped(
+            stmt,
+            db=self.db,
+            model=WebhookDelivery,
+            scope=ExplicitTenant(tenant_id, reason="webhooks:get_deliveries_keyset"),
+        )
+        deliveries = list(result.unique().scalars().all())
+        return build_keyset_response(
+            deliveries,
+            limit,
+            get_created_at=lambda d: d.created_at,
+            get_id=lambda d: d.id,
+        )
 
     async def invalidate_endpoints_cache(self, tenant_id: UUID | str) -> None:
         """Public post-commit hook to invalidate active endpoints Redis cache for a tenant."""

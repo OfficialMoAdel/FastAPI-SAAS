@@ -31,14 +31,14 @@ from typing import Any, Generic, TypeVar, cast
 
 from fastcrud import FastCRUD
 from fastcrud.crud.validation import validate_pagination_params
-from sqlalchemy import func, select
+from sqlalchemy import Table, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from src.app.core.db.scoped import _CRUD_CACHE, execute_scoped, scoped_crud
 from src.app.core.db.tenant_crud import TenantAwareCRUD
 from src.app.core.logger import get_logger
-from src.app.core.pagination import MAX_PER_PAGE
+from src.app.core.pagination import MAX_PER_PAGE, validate_offset_limit
 from src.app.core.resilience.db_circuit_breaker import db_circuit_guard
 from src.app.shared.exceptions import ValidationError
 
@@ -475,6 +475,20 @@ async def fetch_page_with_total(
     protection).
     """
     validate_pagination_params(offset, limit)
+    validate_offset_limit(offset, limit, allow_none_limit=True)
+    # Deterministic fallback ordering: when callers omit sort_columns, sort by
+    # the real SQLAlchemy Table primary key so pagination never drifts with
+    # heap order. Inspect __table__ via isinstance(..., Table) rather than
+    # hasattr(crud.model, "id") so MagicMock models in unit tests are untouched.
+    effective_sort_columns = sort_columns
+    effective_sort_orders = sort_orders
+    if effective_sort_columns is None:
+        table = getattr(getattr(crud, "model", None), "__table__", None)
+        if isinstance(table, Table):
+            pk_cols = [col.name for col in table.primary_key.columns]
+            if pk_cols:
+                effective_sort_columns = pk_cols
+                effective_sort_orders = ["asc"] * len(pk_cols)
     # The isinstance probe is load-bearing polymorphism, not a sniff to kill:
     # test_windowed_pagination pins parity where a plain FastCRUD over a
     # tenant-column table reads UNSCOPED. The CRUD class chooses the contract.
@@ -483,8 +497,8 @@ async def fetch_page_with_total(
     async with db_circuit_guard():
         base = await crud.select(
             schema_to_select=schema_to_select,
-            sort_columns=sort_columns,
-            sort_orders=sort_orders,
+            sort_columns=effective_sort_columns,
+            sort_orders=effective_sort_orders,
             **scoped,
         )
         paged = base.add_columns(func.count().over().label(_PAGE_TOTAL_LABEL)).offset(offset)

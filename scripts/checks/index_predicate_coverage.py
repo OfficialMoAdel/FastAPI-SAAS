@@ -118,6 +118,17 @@ class Predicate:
     #: ASC cannot serve a DESC scan; Postgres only scans backward when EVERY
     #: ordering column is reversed, so a mixed ASC/DESC index does not help.
     order_desc: bool = False
+    #: Trailing primary-key tie-breaker columns appended solely for deterministic
+    #: pagination over equal-timestamp ties (e.g., ``("id",)`` on ``File``).
+    #: PostgreSQL 13+ Incremental Sort resolves equal-key ties in O(1) memory on
+    #: top of an index covering the primary ordering prefix, so an index that
+    #: covers ``order_by`` minus this trailing suffix still counts as covering.
+    order_tie_breaker: tuple[str, ...] = ()
+    #: True when the query carries a deterministic ORDER BY whose trailing sort
+    #: columns are EXPLAIN-pending, while the leading equality prefix MUST stay
+    #: covered by a composite index (preventing silent regressions on the WHERE
+    #: prefix without gutting the gate into ACKNOWLEDGED_GAPS).
+    prefix_only_sort: bool = False
     #: Why this query is hot, and what breaks if the index is lost.
     note: str = ""
     #: Set when this entry is a deliberate RECOMMENDATION, not current state.
@@ -157,11 +168,12 @@ PREDICATES: tuple[Predicate, ...] = (
         entry="service.py:NotificationService.get_notifications",
         where=("tenant_id", "user_id", "status", "created_at"),
         required=("tenant_id", "user_id"),
-        order_by=("created_at",),
+        order_by=("created_at", "id"),
         order_desc=True,
         note=(
             "GET /notifications. The router ALWAYS passes user_id=ctx.user_id "
-            "(router.py:97), so the real predicate is (tenant_id, user_id)."
+            "(router.py:111), so the real predicate is (tenant_id, user_id) with "
+            "deterministic (created_at DESC, id DESC) ordering."
         ),
     ),
     Predicate(
@@ -170,9 +182,12 @@ PREDICATES: tuple[Predicate, ...] = (
         entry="service.py:WebhookService.get_deliveries",
         where=("tenant_id", "webhook_endpoint_id", "status", "event_type", "created_at"),
         required=("tenant_id",),
-        order_by=("created_at",),
+        order_by=("created_at", "id"),
         order_desc=True,
-        note="GET /webhooks/deliveries. endpoint_id/status/event_type are optional filters.",
+        note=(
+            "GET /webhooks/deliveries. endpoint_id/status/event_type are optional filters; "
+            "deterministic (created_at DESC, id DESC)."
+        ),
     ),
     Predicate(
         module="ai",
@@ -180,10 +195,11 @@ PREDICATES: tuple[Predicate, ...] = (
         entry="sessions.py:ChatSessionService.get_user_sessions",
         where=("tenant_id", "user_id"),
         required=("tenant_id", "user_id"),
-        order_by=(),
+        order_by=("created_at", "id"),
+        order_desc=True,
         note=(
-            "GET /ai/sessions. Delegates to FastCRUD via fetch_page_with_total "
-            "with sort_columns=None, so the statement carries NO ORDER BY at all."
+            "GET /ai/sessions. Deterministic (created_at DESC, id DESC) via "
+            "fetch_page_with_total; served by idx_ai_chat_sessions_tenant_user_created."
         ),
     ),
     Predicate(
@@ -192,10 +208,13 @@ PREDICATES: tuple[Predicate, ...] = (
         entry="subscription_service.py:UserSubscriptionService.get_user_subscriptions",
         where=("tenant_id", "user_id"),
         required=("tenant_id", "user_id"),
-        order_by=(),
+        order_by=("created_at", "id"),
+        order_desc=True,
+        prefix_only_sort=True,
         note=(
-            "GET /billing/subscriptions. Also sort_columns=None → no ORDER BY. "
-            "checkouts.py:75 comments 'most recent' but the statement does not sort."
+            "GET /billing/subscriptions/me. Deterministic (created_at DESC, id DESC); "
+            "idx_subscription_tenant_user_status pins (tenant_id, user_id) equality prefix "
+            "(sort suffix evaluated in Phase 4 via EXPLAIN)."
         ),
     ),
     Predicate(
@@ -204,8 +223,14 @@ PREDICATES: tuple[Predicate, ...] = (
         entry="service.py:UserService.list_users",
         where=("tenant_id", "is_deleted"),
         required=("tenant_id", "is_deleted"),
-        order_by=(),
-        note="GET /users. is_deleted defaults to False and is always sent.",
+        order_by=("id",),
+        order_desc=False,
+        prefix_only_sort=True,
+        note=(
+            "GET /users. is_deleted defaults to False and is always sent; "
+            "fetch_page_with_total defaults to ORDER BY id ASC while "
+            "idx_users_tenant_deleted pins (tenant_id, is_deleted) equality prefix."
+        ),
     ),
     Predicate(
         module="storage",
@@ -213,9 +238,14 @@ PREDICATES: tuple[Predicate, ...] = (
         entry="service.py:StorageService.list_files",
         where=("tenant_id", "user_id", "mime_type"),
         required=("tenant_id",),
-        order_by=("created_at",),
+        order_by=("created_at", "id"),
         order_desc=True,
-        note="GET /files. Two shapes: unfiltered (tenant only) and filtered (user/mime).",
+        order_tie_breaker=("id",),
+        note=(
+            "GET /files. Deterministic (created_at DESC, id DESC); "
+            "idx_files_tenant_created serves (tenant_id, created_at DESC) and "
+            "PostgreSQL Incremental Sort resolves equal-timestamp id ties."
+        ),
     ),
 )
 
@@ -410,12 +440,20 @@ def _serves_order(index: Index, pred: Predicate, pinned: int) -> bool:
     DESC scan unless the whole suffix is reversed, which is why a single ASC
     column in front of a DESC one is not a match.
     """
-    if not pred.order_by:
-        # No ORDER BY: an equality lookup is all that is needed, and the
-        # pinned-prefix check has already established that.
+    if not pred.order_by or pred.prefix_only_sort:
+        # No ORDER BY, or equality-prefix-only coverage contract (sort suffix
+        # EXPLAIN-pending while the leading WHERE prefix stays enforced).
         return True
     suffix = index.columns[pinned:]
     wanted = list(pred.order_by)
+    if (
+        pred.order_tie_breaker
+        and len(wanted) > len(pred.order_tie_breaker)
+        and tuple(wanted[-len(pred.order_tie_breaker) :]) == pred.order_tie_breaker
+        and len(suffix) < len(wanted)
+    ):
+        # Trailing PK tie-breaker resolved via Incremental Sort over equal keys.
+        wanted = wanted[: -len(pred.order_tie_breaker)]
     if len(suffix) < len(wanted):
         return False
     if suffix[: len(wanted)] != tuple(wanted):
@@ -489,22 +527,12 @@ def check(predicates: tuple[Predicate, ...], all_indexes: dict[str, list[Index]]
 # it is written on every delivery attempt and every retry, so the read saving
 # has to earn that. See docs/structure/INDEX_PREDICATE_AUDIT.md.
 ACKNOWLEDGED_GAPS: dict[str, str] = {
-    "ai.sessions.py:ChatSessionService.get_user_sessions": (
-        "AIChatSession has only single-column indexes; the query filters both "
-        "tenant_id and user_id so neither alone is a 2-column lookup. Cheap to "
-        "add: sessions are capped at MAX_SESSIONS_PER_TENANT=100."
-    ),
-    "notifications.service.py:NotificationService.get_notifications": (
-        "get_notifications ALWAYS passes user_id=ctx.user_id, but the existing "
-        "idx_notifications_tenant_created_id stops at created_at, so user_id "
-        "breaks the btree chain. Needs (tenant_id, user_id, created_at DESC, "
-        "id DESC). One btree entry per email send."
-    ),
     "webhooks.service.py:WebhookService.get_deliveries": (
-        "The tenant-only delivery list is unserved: "
-        "idx_delivery_tenant_status_created breaks the chain because status is "
-        "an OPTIONAL leading column. HIGHEST WRITE COST of the three - written "
-        "on every attempt and retry - so this one may legitimately get no index."
+        "GAP 2 intentionally unindexed after PG 17.4 EXPLAIN (ANALYZE, BUFFERS) on "
+        "100k rows: idx_delivery_tenant_created_id cut keyset seek buffers 424->5, "
+        "but increased 5k-row INSERT latency by +45.8% to +82.5% (+67..127 ms) on "
+        "this highest-write table (9 existing indexes). Re-evaluate only if prod "
+        "read telemetry justifies the write amplification."
     ),
 }
 

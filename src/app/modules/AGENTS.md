@@ -22,8 +22,9 @@ src/app/modules/{module_name}/
 
 Most modules inherit from standardized base classes in `src/app/modules/_base/`:
 
-- `BaseService` — standard CRUD orchestration, logging, and exceptions
-- `BaseCreate`, `BaseRead`, `BaseReadUUID`, `BaseUpdate` — Pydantic request/response schemas
+- `BaseService` and `fetch_page_with_total` (`src/app/modules/_base/service.py`) — standard CRUD orchestration, single-round-trip `COUNT(*) OVER()` paging with automatic SQLAlchemy `Table` primary-key fallback ordering and `validate_offset_limit` (`MAX_OFFSET`) enforcement
+- `BaseCreate`, `BaseRead`, `BaseReadUUID`, `BaseUpdate`, `BaseList`, `BaseKeysetPage` (`src/app/modules/_base/schemas.py`) — Pydantic request/response and offset/keyset pagination envelopes
+- All `GET` list endpoints must use `Depends(get_pagination_params)` / `Depends(pagination_dependency(...))`, `Depends(cursor_pagination_dependency(...))`, or `Query(..., le=MAX_OFFSET)` / `Query(..., le=MAX_PER_PAGE)` (enforced statically across `src/app/modules/` and `src/app/api/` by `tests/unit/core/test_pagination_domain_error.py`; see `docs/user-guide/api/pagination.md`)
 
 ```python
 from src.app.modules._base.service import BaseService

@@ -135,6 +135,13 @@ def upgrade() -> None:
         ["tenant_id", "created_at", "id"],
         postgresql_ops={"created_at": "DESC", "id": "DESC"},
     )
+    # GAP 1 (EXPLAIN-verified on PG 17.4): serves per-user offset & /keyset queries.
+    op.create_index(
+        "idx_notifications_tenant_user_created",
+        "notifications",
+        ["tenant_id", "user_id", "created_at", "id"],
+        postgresql_ops={"created_at": "DESC", "id": "DESC"},
+    )
     op.create_index("ix_notifications_tenant_id", "notifications", ["tenant_id"])
     op.create_index("ix_notifications_user_id", "notifications", ["user_id"])
     op.create_index("ix_notifications_template_name", "notifications", ["template_name"])

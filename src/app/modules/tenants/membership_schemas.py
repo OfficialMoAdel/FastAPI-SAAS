@@ -8,6 +8,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+from src.app.core.pagination import MAX_PER_PAGE
+
 
 class MembershipStatus(StrEnum):
     """Lifecycle status of a user's membership in a tenant workspace."""
@@ -48,10 +50,14 @@ class TenantMembershipRead(BaseModel):
 
 
 class TenantMembershipList(BaseModel):
-    """List envelope for tenant memberships."""
+    """List envelope for tenant memberships (backward-compatible with {items, total})."""
 
     items: list[TenantMembershipRead]
     total: int
+    page: int = 1
+    per_page: int = MAX_PER_PAGE
+    has_next: bool = False
+    has_previous: bool = False
 
 
 class UserWorkspaceRead(BaseModel):

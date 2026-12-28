@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep, get_current_superuser
 from src.app.core.db.database import async_get_db
+from src.app.core.pagination import MAX_PER_PAGE, PaginationParams, pagination_dependency
 from src.app.core.principal import AuthContext, get_auth_context
 from src.app.core.rbac.dependencies import has_permission_cached, requires_permission
 from src.app.core.rbac.permissions import Permission
@@ -85,8 +86,7 @@ TenantServiceDep = Annotated[TenantService, Depends(get_tenant_service)]
 async def list_tenants(
     service: TenantServiceDep,
     ctx: RequestContextDep,
-    page: int = Query(default=1, ge=1),
-    per_page: int = Query(default=10, ge=1, le=100),
+    pagination: Annotated[PaginationParams, Depends(pagination_dependency(default_per_page=10))],
     is_active: bool | None = Query(default=None),
 ) -> dict[str, Any]:
     """List all tenants with pagination.
@@ -94,8 +94,8 @@ async def list_tenants(
     Requires superuser. Returns paginated list of tenants.
     """
     tenants_data = await service.list_tenants(
-        page=page,
-        items_per_page=per_page,
+        page=pagination.page,
+        items_per_page=pagination.per_page,
         is_active=is_active,
     )
     data = tenants_data.get("data", [])
@@ -103,10 +103,10 @@ async def list_tenants(
     return {
         "items": data,
         "total": total,
-        "page": page,
-        "per_page": per_page,
-        "has_next": page * per_page < total,
-        "has_previous": page > 1,
+        "page": pagination.page,
+        "per_page": pagination.per_page,
+        "has_next": pagination.page * pagination.per_page < total,
+        "has_previous": pagination.page > 1,
     }
 
 
@@ -294,6 +294,7 @@ async def offboard_tenant(
 async def list_tenant_memberships(
     tenant_id: UUID,
     ctx: RequestContextDep,
+    pagination: Annotated[PaginationParams, Depends(pagination_dependency(default_per_page=MAX_PER_PAGE))],
     status_filter: MembershipStatus | None = Query(default=None, alias="status"),
     memberships: TenantMembershipService = Depends(get_membership_service_dep),
 ) -> dict[str, Any]:
@@ -301,6 +302,8 @@ async def list_tenant_memberships(
     return await memberships.list_members(
         tenant_id=tenant_id,
         status=status_filter,
+        page=pagination.page,
+        per_page=pagination.per_page,
         actor_user_id=ctx.user_id,
         actor_is_superuser=ctx.is_superuser,
     )

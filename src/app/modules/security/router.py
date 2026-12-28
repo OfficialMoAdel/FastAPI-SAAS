@@ -24,12 +24,13 @@ service, not from here.
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 from pydantic import IPvAnyAddress
 from structlog import get_logger
 
 from src.app.api.deps import get_current_superuser
 from src.app.api.deps.auth import AuthenticatedUser
+from src.app.core.pagination import MAX_OFFSET, MAX_PER_PAGE
 from src.app.modules.security.schemas import (
     AutoBanConfig,
     AutoBanConfigUpdate,
@@ -330,15 +331,17 @@ async def update_auto_ban_config(
 async def list_banned_ips(
     current_user: Annotated[AuthenticatedUser, Depends(get_current_superuser)],  # noqa: ARG001
     service: SecurityServiceDep,
+    limit: int = Query(100, ge=1, le=MAX_PER_PAGE, description="Maximum banned IPs to return"),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET, description="Offset into active banned IPs"),
 ) -> BannedIPsResponse:
-    """Get all currently banned IP addresses.
+    """Get a bounded page of currently banned IP addresses.
 
     Requires superuser privileges.
 
-    Returns a list of all IPs currently banned by the auto-ban system,
-    including ban reason and time remaining.
+    Returns a bounded slice of IPs currently banned by the auto-ban system,
+    including ban reason, time remaining, and total active ban count.
     """
-    return await service.list_banned_ips()
+    return await service.list_banned_ips(limit=limit, offset=offset)
 
 
 @router.post(

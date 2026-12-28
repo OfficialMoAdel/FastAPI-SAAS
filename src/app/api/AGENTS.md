@@ -72,7 +72,7 @@ async def create_post(
 - Monitoring readiness alias: `src/app/api/monitoring.py::readiness_probe` (`GET /api/health/ready`) short-circuits with `503` + `Retry-After: 5` (`status="not_ready"`, `reason="draining"`, `"checks"` preserved) when `src/app/core/shutdown.py::is_draining()` is True
 - Deps: `src/app/api/deps/auth.py`, `core.py`, `idempotency.py`, `request_context.py`, `tenant.py` (re-exported via `src/app/api/deps/__init__.py`)
 - Ownership policy: `src/app/core/security/ownership.py` (API context only adapts it)
-- Admin endpoints: `src/app/api/v1/admin/circuit_breakers.py`, `jobs.py`
+- Admin endpoints: `src/app/api/v1/admin/circuit_breakers.py`, `src/app/api/v1/admin/jobs.py` (`get_dlq_items` caps `limit <= MAX_PER_PAGE` and `offset <= MAX_OFFSET`; all GET routes under `src/app/api/` are checked by the AST pagination guard in `tests/unit/core/test_pagination_domain_error.py`)
 
 ## JIT Index Hints
 

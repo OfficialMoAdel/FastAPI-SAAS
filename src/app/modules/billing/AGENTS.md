@@ -112,11 +112,6 @@ from src.app.modules.billing.exceptions import (
 src/app/modules/billing/
 ├── __init__.py               # Module exports
 ├── router.py                 # Primary /billing endpoint controller
-├── routers/                  # Modular sub-routers package
-│   ├── checkouts.py          # /checkouts endpoints
-│   ├── invoices.py           # /invoices endpoints
-│   ├── prices.py             # /prices endpoints
-│   └── products.py           # /products endpoints
 ├── service.py                # StripeSettingsService, ProductService, PricingService
 ├── subscription_service.py   # UserSubscriptionService, SubscriptionPlanService, BillingRecordService
 ├── tenant_scope.py           # TenantScopedService: the ONE tenant-resolution seam
@@ -156,6 +151,7 @@ src/app/modules/billing/
 - Handle pending, active, past_due, canceled subscription states
 - Always create billing records for completed invoices
 - Handle trial_end events for subscription activation
+- Deterministic pagination ordering: `SubscriptionPlanService.get_plans` orders by `(sort_order ASC, id ASC)`; `UserSubscriptionService.get_user_subscriptions` and `BillingRecordService.get_user_records` order by `(created_at DESC, id DESC)`; `ProductService` and `PricingService` inherit primary-key fallback ordering from `fetch_page_with_total`
 
 ## Environment variables
 

@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.app.core.cache import client as _cache_client_mod
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.logger import get_logger
+from src.app.core.pagination import validate_offset_limit
 from src.app.core.security.ownership import require_resource_ownership
 from src.app.core.tenancy.context import get_current_tenant
 from src.app.modules._base.service import BaseService, fetch_page_with_total
@@ -227,6 +228,8 @@ class ChatSessionService(BaseService[AIChatSession]):
             user_id=user_id,
             offset=offset,
             limit=limit,
+            sort_columns=["created_at", "id"],
+            sort_orders=["desc", "desc"],
             schema_to_select=ChatSessionRead,
         )
         return result
@@ -309,6 +312,7 @@ class ChatMessageService(BaseService[AIChatMessage]):
 
         offset = (page - 1) * limit
         validate_pagination_params(offset, limit)
+        validate_offset_limit(offset, limit)
         owned = select(AIChatSession.id).where(
             AIChatSession.id == AIChatMessage.session_id,
             AIChatSession.user_id == user_id,

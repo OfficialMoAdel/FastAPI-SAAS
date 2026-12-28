@@ -314,3 +314,20 @@ timings. No such number appears anywhere in this document.
   keyset pagination, not an index — and a composite ending in `created_at, id`
   would be required to make it correct. Out of scope here; recorded because it
   is the natural follow-up and it interacts with GAP 3's index.
+
+---
+
+## 6. EXPLAIN (ANALYZE, BUFFERS) Verification & Index Decisions (2026-12-28)
+
+Measured against live **PostgreSQL 17.4** inside a rolled-back transaction seeded with a representative synthetic dataset (**20 tenants, 2,000 users, 105,000 notifications [5,000 for the target user], 100,000 webhook deliveries [5,000/tenant], 40,000 files [2,000/tenant with equal-timestamp ties], 10,000 user subscriptions, and 2,000 AI chat sessions [100/tenant cap]**) with `ANALYZE` before and after candidate index creation:
+
+| Target | Before Plan / Cost | After Plan / Cost | Write / Size Impact | Decision |
+|---|---|---|---|---|
+| **GAP 1 — `notifications`** (`(tenant_id, user_id)` keyset) | `Index Scan` on `idx_notifications_tenant_created_id`, 38 rows filtered, `shared hit=57`, `0.098 ms` (`BitmapAnd` + `Sort` for lower-volume users) | `Index Scan` on `idx_notifications_tenant_user_created (tenant_id, user_id, created_at DESC, id DESC)`, 0 rows filtered, `buffers=5`, `0.089 ms` | Low write volume; `6,960 kB` at 105k rows | **ADDED** in `notifications/models.py` + `07_observability.py`; removed from `ACKNOWLEDGED_GAPS`. |
+| **GAP 2 — `webhook_deliveries`** (`(tenant_id)` deep keyset) | `Index Scan` on `idx_webhook_delivery_created` + `Incremental Sort`, 400 cross-tenant rows filtered, `shared hit=424`, `0.201 ms` | `Index Scan` on `idx_delivery_tenant_created_id`, 0 rows filtered, `buffers=5`, `0.057 ms` | **5k-row INSERT latency increased +45.8% to +82.5%** (`154.1 ms -> 281.3 ms`, delta `+67..127 ms`); `6,392 kB` (10th index on a high-write table) | **DEFERRED (NOT ADDED)** — write amplification rejected on this high-write table; remains the sole `ACKNOWLEDGED_GAPS` entry while `GET /webhooks/deliveries/keyset` is exposed. |
+| **GAP 3 — `ai_chat_sessions`** (`(tenant_id, user_id)` ordered) | `Index Scan` on `ix_ai_chat_sessions_tenant_id` + `Sort (26 kB)`, 90 rows filtered, `shared hit=4`, `0.043 ms` | `Index Scan` on `idx_ai_chat_sessions_tenant_user_created (tenant_id, user_id, created_at DESC, id DESC)`, no `Sort`, 0 rows filtered, `buffers=3`, `0.044 ms` | Negligible (`MAX_SESSIONS_PER_TENANT=100`); `136 kB` | **ADDED** in `ai/models.py` + `06_ai_features.py`; removed from `ACKNOWLEDGED_GAPS`. |
+| **Phase 2 — `files`** (`(tenant_id)` `created_at DESC, id DESC`) | `Index Scan` on `idx_files_tenant_created` + PostgreSQL 17 `Incremental Sort (47 kB)`, `shared hit=41`, `0.191 ms` | N/A | Zero added write cost | **NO INDEX NEEDED** — Incremental Sort handles equal-timestamp `id` ties efficiently. |
+| **Phase 2 — `user_subscriptions`** (`(tenant_id, user_id)` ordered) | `Index Scan` on `idx_subscription_tenant_user_status` + `Sort (25 kB)`, `shared hit=3`, `0.031 ms` | N/A | Zero added write cost | **NO INDEX NEEDED** — tiny per-user row count. |
+| **Phase 2 — `users`** (`(tenant_id, is_deleted=false)` `id ASC`) | `Bitmap Index Scan` + `top-N heapsort (30 kB)`, `shared hit=5`, `0.100 ms` | N/A | Zero added write cost | **NO INDEX NEEDED** — leading equality index suffices. |
+
+Result: **6 of 7** hot list predicates in `scripts/checks/index_predicate_coverage.py` are now covered by verified composite indexes; only **GAP 2 (`webhook_deliveries`)** remains intentionally tracked in `ACKNOWLEDGED_GAPS`.

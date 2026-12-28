@@ -610,14 +610,16 @@ class LuaScriptManager:
 
             return {err, is_blacklisted, session_valid, bitmask}
         """,
-        # P3-1: Auto-Ban IP (Atomic SETNX + INCR + EXPIRE + DEL in 1 RTT)
+        # P3-1: Auto-Ban IP (Atomic SETNX + INCR + EXPIRE + DEL + ZADD ban_index in 1 RTT)
         "auto_ban_ip": """
-            -- KEYS[1]: ban_key (rate_limit:ban:{ip})
-            -- KEYS[2]: count_key (rate_limit:ban_count:{ip})
-            -- KEYS[3]: violations_key (rate_limit:violations:{ip})
+            -- KEYS[1]: ban_key (security:ban:{ip})
+            -- KEYS[2]: count_key (security:ban_count:{ip})
+            -- KEYS[3]: violations_key (security:violations:{ip})
+            -- KEYS[4]: optional ban_index ZSET key (security:ban_index, outside security:ban:*)
             -- ARGV[1]: reason
             -- ARGV[2]: ban_duration (seconds)
             -- ARGV[3]: count_ttl (seconds)
+            -- ARGV[4]: optional canonical client_ip member for ban_index ZSET
             -- Returns: {is_new_ban (0/1), new_ban_count}
 
             local set_res = redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]), 'NX')
@@ -632,6 +634,12 @@ class LuaScriptManager:
 
             if KEYS[3] and KEYS[3] ~= '' then
                 redis.call('DEL', KEYS[3])
+            end
+
+            if KEYS[4] and KEYS[4] ~= '' and ARGV[4] and ARGV[4] ~= '' then
+                local __now = redis.call('TIME')
+                local expires_at = tonumber(__now[1]) + tonumber(ARGV[2])
+                redis.call('ZADD', KEYS[4], expires_at, ARGV[4])
             end
 
             return {1, ban_count}

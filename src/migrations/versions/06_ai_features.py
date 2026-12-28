@@ -41,6 +41,13 @@ def upgrade() -> None:
     op.create_index("ix_ai_chat_sessions_tenant_id", "ai_chat_sessions", ["tenant_id"])
     op.create_index("ix_ai_chat_sessions_user_id", "ai_chat_sessions", ["user_id"])
     op.create_index("ix_ai_chat_sessions_created_at", "ai_chat_sessions", ["created_at"])
+    # GAP 3 (EXPLAIN-verified on PG 17.4): covers GET /ai/sessions filter + deterministic sort.
+    op.create_index(
+        "idx_ai_chat_sessions_tenant_user_created",
+        "ai_chat_sessions",
+        ["tenant_id", "user_id", "created_at", "id"],
+        postgresql_ops={"created_at": "DESC", "id": "DESC"},
+    )
 
     # ===== AI_CHAT_MESSAGES =====
     op.create_table(

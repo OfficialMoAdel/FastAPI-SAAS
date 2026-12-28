@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.db.tenant_crud import TenantAwareCRUD
+from src.app.core.pagination import validate_offset_limit
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.core.utils.ip_utils import sanitize_ip_for_db
 from src.app.modules.auth.models import (
@@ -293,6 +294,7 @@ class CRUDPasskeyCredential(
         primary key as a tiebreaker, so rows created at the same
         timestamp cannot be skipped or duplicated across pages.
         """
+        validate_offset_limit(offset, limit)
         total_expr = func.count(PasskeyCredential.id).over().label("total_count")
         query = (
             select(PasskeyCredential, total_expr)

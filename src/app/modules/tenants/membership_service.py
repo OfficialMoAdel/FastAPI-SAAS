@@ -7,13 +7,14 @@ from typing import Any
 from uuid import UUID
 
 from redis.exceptions import RedisError
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.config import settings
 from src.app.core.db.rls import bypass_rls
 from src.app.core.logger import get_logger
+from src.app.core.pagination import MAX_PER_PAGE, build_paginated_response, validate_offset_limit
 from src.app.core.rbac.dependencies import get_user_permissions, invalidate_user_permissions_cache
 from src.app.core.security import create_access_token
 from src.app.core.security.multi_org_auth_cache import publish_multi_org_member_auth_invalidation
@@ -346,17 +347,37 @@ class TenantMembershipService:
         *,
         tenant_id: UUID,
         status: MembershipStatus | None = None,
+        page: int = 1,
+        per_page: int = MAX_PER_PAGE,
         actor_user_id: int | None = None,
         actor_is_superuser: bool = False,
     ) -> dict[str, Any]:
-        """List all memberships within ``tenant_id``."""
-        stmt = (
-            select(TenantMembership)
-            .where(TenantMembership.tenant_id == tenant_id)
-            .order_by(TenantMembership.joined_at.desc())
-        )
+        """List paginated memberships within ``tenant_id`` with deterministic ordering."""
+        offset = (page - 1) * per_page
+        validate_offset_limit(offset, per_page)
+
+        predicates = [TenantMembership.tenant_id == tenant_id]
         if status is not None:
-            stmt = stmt.where(TenantMembership.status == status.value)
+            predicates.append(TenantMembership.status == status.value)
+
+        total_col = func.count().over().label("total")
+        stmt = (
+            select(TenantMembership, total_col)
+            .where(*predicates)
+            .order_by(TenantMembership.joined_at.desc(), TenantMembership.id.desc())
+            .offset(offset)
+            .limit(per_page)
+        )
+        count_stmt = select(func.count()).select_from(TenantMembership).where(*predicates)
+
+        async def _execute_page() -> tuple[list[TenantMembership], int]:
+            rows: Any = (await self.db.execute(stmt)).all()
+            if rows:
+                return [row[0] for row in rows], int(rows[0][1])
+            if offset == 0:
+                return [], 0
+            total_val = int((await self.db.execute(count_stmt)).scalar() or 0)
+            return [], total_val
 
         if self._needs_cross_tenant_bypass(tenant_id, actor_is_superuser):
             actor_ref = str(actor_user_id) if actor_user_id is not None else None
@@ -365,11 +386,12 @@ class TenantMembershipService:
                 reason="Tenant membership: superuser cross-tenant list_members",
                 user_id=actor_ref,
             ):
-                rows = list((await self.db.execute(stmt)).scalars().all())
+                members, total = await _execute_page()
         else:
-            rows = list((await self.db.execute(stmt)).scalars().all())
-        items = [_serialize_membership(r) for r in rows]
-        return {"items": items, "total": len(items)}
+            members, total = await _execute_page()
+
+        items = [_serialize_membership(r) for r in members]
+        return build_paginated_response(items=items, total=total, page=page, per_page=per_page)
 
     async def _get_membership(self, *, tenant_id: UUID, user_id: int) -> TenantMembership:
         row: TenantMembership | None = (

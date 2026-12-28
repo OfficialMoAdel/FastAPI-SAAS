@@ -21,7 +21,7 @@ src/app/core/security/
 ├── session_manager.py         # SessionManager (login session registry)
 ├── login_helpers.py           # refresh-cookie helpers (set/get/clear, cookie names)
 ├── pending_token_store.py     # PendingTokenStore (MFA/SSO/magic-link pending tokens)
-├── auto_ban.py                # IP auto-ban: violations, ban/unban, L1 invalidation
+├── auto_ban.py                # IP auto-ban: violations, ban/unban, L1 invalidation, security:ban_index ZSET paging
 ├── rate_policy.py             # resolve_rate_limits, build_rate_limit_key, RateLimitVerdict
 ├── api_key_identity.py        # ADR-0023: API-key cache-key format + grant validation
 ├── budgets.py                 # Security budget seam: check/probe, BUDGETS, validate_budget_definitions
@@ -99,6 +99,7 @@ Adding a budget is a two-file act: a new `SecurityAction` in `budgets.py::BUDGET
 - Token issue/verify: `jwt_service.py::create_access_token`, `verify_token`
 - Revocation: `jwt_service.py::is_token_blacklisted` + `token_blacklist_cache.py`
 - Admission: `request_admission.py::RequestAdmissionService` (skips → identity → ban → limits)
+- Auto-ban index & paging: `auto_ban.py::get_banned_ips_page` reads `security:ban_index` (kept outside `security:ban:*` to avoid `SCAN` `WRONGTYPE` collisions), updated atomically by `src/app/core/utils/lua_manager.py::auto_ban_ip` with Redis `TIME` (`expires_at` score) and pruned via `ZREMRANGEBYSCORE` before `ZCARD`/`ZREVRANGE` (bounded `SCAN` rollout fallback capped at `MAX_PER_PAGE`)
 - API-key budget: keyed by the owner's tier bucket when identity resolves; by source IP otherwise (ADR-0023)
 - API-key identity: resolved at the EDGE once via `api_key_identity.resolve_api_key_identity`; do not add a second resolution path
 - Request-state seam: `src/app/core/middleware_state.py` — admission and rate-policy read state through it, never `getattr(request.state, …)` directly

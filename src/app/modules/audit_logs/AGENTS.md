@@ -65,15 +65,16 @@ logs, total = await AuditLogService(ctx.db).query_logs_with_total(
 
 ```python
 page = await AuditLogService(ctx.db).query_logs_keyset(
-    tenant_id=ctx.tenant_id, action=action, cursor=cursor, limit=limit,
+    tenant_id=ctx.tenant_id, action=action, entity_id=entity_id, cursor=pagination.cursor, limit=pagination.limit,
 )
 ```
 
-- No `total`, no page number — counting the remainder is the O(N) work keyset exists to avoid.
-- `next_cursor` iff the page was full. A short page is the end of the listing.
-- The seek is STRICT (`created_at < c OR (created_at = c AND id < i)`).
+- Uses `Depends(cursor_pagination_dependency(id_type=UUID))` (`src/app/core/pagination.py`) for centralized `MAX_CURSOR_LENGTH` (`256`), strict base64, and `UUID` coercion into `422` (no router `try/except ValueError` boilerplate).
+- Response schema is `AuditLogKeysetPage(BaseKeysetPage[AuditLogRead])`: no `total`, no page number — counting the remainder is the O(N) work keyset exists to avoid.
+- `next_cursor` iff the page was full (`len(items) == limit`). A short page is the end of the listing.
+- The seek is STRICT row-value tuple comparison (`(created_at, id) < (:c, :i)` via `src/app/core/pagination_keyset.py::keyset_pagination_clause`; both columns are `NOT NULL`).
 - `id` is the UUIDv7 tie-breaker, so equal timestamps page deterministically.
-- A malformed cursor is a 422, not a 500.
+- `query_logs_keyset` accepts optional `entity_id` for service-layer parity with `query_logs` / `query_logs_with_total`.
 - Served by `idx_audit_logs_tenant_created_id` (`tenant_id, created_at DESC, id DESC`).
 
 ## Stream audit exports

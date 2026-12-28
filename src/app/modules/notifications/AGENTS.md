@@ -123,6 +123,7 @@ rg -n "EmailTemplateOverride" src/app/modules/
 ## Common Gotchas
 
 - **Template names**: Use underscores (`welcome_email`, not `welcome email`)
+- **Pagination & deterministic ordering**: `GET /api/v1/notifications` uses `Depends(pagination_dependency(default_per_page=100))` and orders by `(created_at DESC, id DESC)` in `src/app/modules/notifications/sender.py`; sibling `GET /api/v1/notifications/keyset` (declared before `/{notification_id}`) uses `Depends(cursor_pagination_dependency(id_type=UUID))` and `NotificationKeysetPage(BaseKeysetPage[NotificationRead])`, both served by `idx_notifications_tenant_user_created (tenant_id, user_id, created_at DESC, id DESC)`; `GET /api/v1/notifications/templates/overrides` caps `offset <= MAX_OFFSET` and orders by `(created_at DESC, id DESC)` in `src/app/modules/notifications/templates.py`; all paths enforce `validate_offset_limit`.
 - **Status 202**: POST /send returns 202 Accepted, not 200 OK
 - **Template lookup**: Checks override table first, then file system
 - **Rate limits**: Email sending is rate-limited via `rate_limiter`

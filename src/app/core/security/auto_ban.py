@@ -7,6 +7,7 @@ Redis Schema:
     - security:violations:{ip} (STRING with TTL) - Violation counter
     - security:ban:{ip} (STRING with TTL) - Ban record with reason
     - security:ban_count:{ip} (STRING no TTL) - Historical ban count for escalation
+    - security:ban_index (ZSET, member=ip, score=expires_at_epoch) - Bounded pagination index (outside security:ban:*)
 """
 
 import asyncio
@@ -21,6 +22,7 @@ from redis.exceptions import RedisError
 from src.app.core.cache.l1 import L1Cache, PrefixedKeyCodec
 from src.app.core.config import settings
 from src.app.core.logger import get_logger
+from src.app.core.pagination import MAX_PER_PAGE, validate_offset_limit
 from src.app.core.redis_provider import get_redis
 from src.app.core.security.logging import SecurityEventType, create_security_event, log_security_event
 from src.app.core.utils.ip_utils import canonicalize_ip_key
@@ -31,6 +33,9 @@ logger = get_logger(__name__)
 VIOLATIONS_KEY_PREFIX = "security:violations:{ip}"
 BAN_KEY_PREFIX = "security:ban:{ip}"
 BAN_COUNT_KEY_PREFIX = "security:ban_count:{ip}"
+# Companion ZSET kept intentionally outside the ``security:ban:*`` wildcard so
+# legacy SCAN loops never match it and raise Redis WRONGTYPE.
+BAN_INDEX_KEY = "security:ban_index"
 
 # R1-01: Negative cache for ban lookups in `get_ban_info` (the sole unconditional per-request
 # Redis GET in the rate-limit middleware, as tier policies and token blacklists already have L1 caches).
@@ -844,12 +849,12 @@ async def ban_ip(
     try:
         from src.app.core.utils.lua_manager import get_lua_manager
 
-        # P3-1: Atomic Lua ban (SETNX + INCR + EXPIRE + DEL in 1 RTT)
+        # P3-1: Atomic Lua ban (SETNX + INCR + EXPIRE + DEL + ZADD ban_index in 1 RTT)
         res = await get_lua_manager().execute(
             redis_client,
             "auto_ban_ip",
-            keys=[ban_key, count_key, violations_key],
-            args=[reason, str(actual_duration), "2592000"],
+            keys=[ban_key, count_key, violations_key, BAN_INDEX_KEY],
+            args=[reason, str(actual_duration), "2592000", client_ip],
         )
         is_new_ban = bool(int(res[0])) if isinstance(res, list | tuple) and len(res) >= 2 else False
         new_ban_count = int(res[1]) if isinstance(res, list | tuple) and len(res) >= 2 else (ban_info.ban_count + 1)
@@ -919,6 +924,10 @@ async def unban_ip(client_ip: str) -> bool:
 
     try:
         result = await redis_client.delete(ban_key)
+        try:
+            await redis_client.zrem(BAN_INDEX_KEY, client_ip)
+        except (RedisError, OSError, TypeError, AttributeError) as zrem_exc:
+            logger.debug("auto_ban_index_zrem_failed", ip=client_ip, error=str(zrem_exc))
 
         # Evict the local in-process cache and broadcast invalidation to all workers
         _ban_negative_cache.pop(_ban_cache_key(client_ip), None)
@@ -987,6 +996,127 @@ async def check_and_auto_ban(client_ip: str) -> tuple[bool, int]:
         return banned, violations
 
     return False, violations
+
+
+async def _fetch_ban_entries(redis_client: Any, ips: list[str]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Fetch ban metadata for ``ips`` concurrently; return ``(entries, stale_ips)``."""
+    if not ips:
+        return [], []
+    tasks = []
+    for ip in ips:
+        ban_key = BAN_KEY_PREFIX.format(ip=ip)
+        ban_count_key = BAN_COUNT_KEY_PREFIX.format(ip=ip)
+        tasks.extend([redis_client.get(ban_key), redis_client.ttl(ban_key), redis_client.get(ban_count_key)])
+
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    entries: list[dict[str, Any]] = []
+    stale_ips: list[str] = []
+
+    for i, ip in enumerate(ips):
+        ban_data = results[i * 3]
+        ttl = results[i * 3 + 1]
+        ban_count_str = results[i * 3 + 2]
+
+        if isinstance(ban_data, BaseException):
+            continue
+        if ban_data is None:
+            stale_ips.append(ip)
+            continue
+
+        if isinstance(ttl, BaseException):
+            ttl_val = 0
+        else:
+            ttl_val = int(ttl) if int(ttl) > 0 else 0
+
+        if isinstance(ban_count_str, BaseException):
+            ban_count = 1
+        else:
+            try:
+                ban_count = int(ban_count_str) if ban_count_str else 1
+            except (ValueError, TypeError):
+                ban_count = 1
+
+        entries.append(
+            {
+                "ip": ip,
+                "reason": ban_data.decode() if isinstance(ban_data, bytes) else ban_data,
+                "ttl_seconds": ttl_val,
+                "ban_count": ban_count,
+            }
+        )
+    return entries, stale_ips
+
+
+async def _redis_now_seconds(redis_client: Any) -> int:
+    """Return Redis server unix time (seconds), falling back to local wall clock."""
+    try:
+        server_time = await redis_client.time()
+        if isinstance(server_time, (list, tuple)) and server_time:
+            return int(server_time[0])
+    except (RedisError, OSError, TypeError, ValueError, AttributeError):
+        pass
+    return int(time.time())
+
+
+async def get_banned_ips_page(limit: int = 100, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
+    """Return one deterministic, bounded page of active banned IPs and total active count.
+
+    Uses the ``security:ban_index`` ZSET (scored by ``expires_at`` via Redis
+    ``TIME``): expired bans are purged globally via ``ZREMRANGEBYSCORE`` before
+    reading ``ZCARD`` and ``ZREVRANGE``, so escalating TTLs never inflate
+    ``total_count`` or leave page 1 empty behind expired entries.
+    Falls back to a bounded ``SCAN`` (capped at ``MAX_PER_PAGE`` keys) only
+    when the index ZSET is empty during upgrade rollout.
+    """
+    validate_offset_limit(offset, limit)
+    redis_client = get_redis()
+    if not redis_client:
+        return [], 0
+
+    try:
+        now_sec = await _redis_now_seconds(redis_client)
+        await redis_client.zremrangebyscore(BAN_INDEX_KEY, "-inf", now_sec)
+        total = int(await redis_client.zcard(BAN_INDEX_KEY))
+
+        if total > 0:
+            raw_members = await redis_client.zrevrange(BAN_INDEX_KEY, offset, offset + limit - 1)
+            ips = [m.decode() if isinstance(m, bytes) else str(m) for m in raw_members]
+            entries, stale_ips = await _fetch_ban_entries(redis_client, ips)
+            if stale_ips:
+                try:
+                    await redis_client.zrem(BAN_INDEX_KEY, *stale_ips)
+                except (RedisError, OSError, TypeError, AttributeError) as zrem_exc:
+                    logger.debug("auto_ban_index_lazy_prune_failed", error=str(zrem_exc))
+                total = max(len(entries), total - len(stale_ips))
+            return entries, total
+
+        # Upgrade-rollout fallback: index ZSET is empty, perform a strictly
+        # bounded SCAN capped at MAX_PER_PAGE keys so large legacy ban sets
+        # cannot OOM admin responses.
+        collected: list[str] = []
+        seen: set[str] = set()
+        cursor = 0
+        while len(collected) < MAX_PER_PAGE:
+            cursor, keys = await redis_client.scan(cursor, match="security:ban:*", count=100)
+            for key in keys:
+                key_str = key.decode() if isinstance(key, bytes) else key
+                if key_str.startswith("security:ban_count:"):
+                    continue
+                ip = key_str.removeprefix("security:ban:")
+                if ip not in seen:
+                    seen.add(ip)
+                    collected.append(ip)
+                    if len(collected) >= MAX_PER_PAGE:
+                        break
+            if cursor == 0:
+                break
+
+        page_ips = collected[offset : offset + limit]
+        entries, _stale = await _fetch_ban_entries(redis_client, page_ips)
+        return entries, len(collected)
+    except (RedisError, OSError, ValueError, TypeError, AttributeError) as e:
+        logger.error("auto_ban_page_list_failed", error=str(e))
+        return [], 0
 
 
 async def get_all_banned_ips() -> list[dict]:

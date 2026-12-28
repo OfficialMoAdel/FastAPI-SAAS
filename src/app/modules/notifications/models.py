@@ -152,12 +152,20 @@ class Notification(Base, UUIDMixin):
         # Query by tenant and status
         Index("idx_notification_tenant_status", "tenant_id", "status"),
         # B5: 3-column keyset composite (created in migration 09) — covers
-        # get_notifications' ORDER BY created_at DESC (id DESC is a legal
-        # refinement) and the upcoming keyset cursor. Declared here so
-        # autogenerate no longer emits DROP INDEX for it.
+        # tenant-wide ORDER BY created_at DESC, id DESC.
         Index(
             "idx_notifications_tenant_created_id",
             "tenant_id",
+            "created_at",
+            "id",
+            postgresql_ops={"created_at": "DESC", "id": "DESC"},
+        ),
+        # GAP 1 (EXPLAIN-verified on PG 17.4): router always passes user_id=ctx.user_id,
+        # reducing keyset seek buffers from 57 (38 filtered) to 5 (0 filtered).
+        Index(
+            "idx_notifications_tenant_user_created",
+            "tenant_id",
+            "user_id",
             "created_at",
             "id",
             postgresql_ops={"created_at": "DESC", "id": "DESC"},

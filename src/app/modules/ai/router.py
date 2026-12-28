@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +11,7 @@ from src.app.api.deps.ai_rate_limit import RateLimitedUser
 from src.app.core.config import settings as app_settings
 from src.app.core.db.database import async_get_db
 from src.app.core.json_utils import json_dumps
+from src.app.core.pagination import PaginationParams, get_pagination_params, pagination_dependency
 from src.app.core.shutdown import is_draining
 from src.app.modules.ai.factory import AIProviderFactory
 from src.app.modules.ai.schemas import (
@@ -77,21 +78,20 @@ async def create_chat_session(
 @router.get("/sessions", response_model=ChatSessionList)
 async def list_chat_sessions(
     ctx: RequestContextDep,
-    page: int = Query(1, ge=1, description="Page number"),
-    per_page: int = Query(20, ge=1, le=100, description="Items per page"),
+    pagination: PaginationParams = Depends(get_pagination_params),
 ) -> Any:
     """List chat sessions for the current user."""
     service = get_chat_session_service(ctx.db)
-    result = await service.get_user_sessions(ctx.user_id, page=page, limit=per_page)
+    result = await service.get_user_sessions(ctx.user_id, page=pagination.page, limit=pagination.limit)
     data = result.get("data", [])
     total = result.get("total_count", len(data))
     return {
         "items": data,
         "total": total,
-        "page": page,
-        "per_page": per_page,
-        "has_next": page * per_page < total,
-        "has_previous": page > 1,
+        "page": pagination.page,
+        "per_page": pagination.per_page,
+        "has_next": pagination.page * pagination.per_page < total,
+        "has_previous": pagination.page > 1,
     }
 
 
@@ -143,8 +143,7 @@ async def delete_chat_session(
 async def list_session_messages(
     session_id: int,
     ctx: RequestContextDep,
-    page: int = Query(1, ge=1, description="Page number"),
-    per_page: int = Query(50, ge=1, le=100, description="Items per page"),
+    pagination: PaginationParams = Depends(pagination_dependency(default_per_page=50)),
 ) -> Any:
     """List messages in a chat session."""
     # First verify session ownership
@@ -153,16 +152,18 @@ async def list_session_messages(
 
     message_service = get_chat_message_service(ctx.db)
     # SEC-07: user_id is required so ownership is filtered in SQL.
-    result = await message_service.get_session_messages(session_id, ctx.user_id, page=page, limit=per_page)
+    result = await message_service.get_session_messages(
+        session_id, ctx.user_id, page=pagination.page, limit=pagination.limit
+    )
     data = result.get("data", [])
     total = result.get("total_count", len(data))
     return {
         "items": data,
         "total": total,
-        "page": page,
-        "per_page": per_page,
-        "has_next": page * per_page < total,
-        "has_previous": page > 1,
+        "page": pagination.page,
+        "per_page": pagination.per_page,
+        "has_next": pagination.page * pagination.per_page < total,
+        "has_previous": pagination.page > 1,
     }
 
 

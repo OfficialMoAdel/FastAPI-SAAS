@@ -76,10 +76,8 @@ class TestKeysetStatementContract:
             await service.query_logs_keyset(TENANT_ID, cursor=cursor, limit=5)
 
         sql = _compiled(execute.await_args.args[0])
-        # Strict on BOTH halves: <= would re-serve the cursor row forever.
-        assert "audit_logs.created_at <" in sql
-        assert "audit_logs.created_at =" in sql
-        assert "audit_logs.id <" in sql
+        # Strict row-value tuple seek: <= would re-serve the cursor row forever.
+        assert "(audit_logs.created_at, audit_logs.id) < (" in sql
         # The UUID is bound as a UUID literal, not the raw cursor string.
         assert str(cursor_id) in sql
 
@@ -108,6 +106,7 @@ class TestKeysetStatementContract:
                 action="user.login",
                 user_id=7,
                 entity_type="user",
+                entity_id="user-42",
                 start_date=T0,
                 end_date=T0,
                 cursor=encode_keyset_cursor(T0, uuid4()),
@@ -118,9 +117,10 @@ class TestKeysetStatementContract:
         assert "audit_logs.action = 'user.login'" in sql
         assert "audit_logs.user_id = 7" in sql
         assert "audit_logs.entity_type = 'user'" in sql
+        assert "audit_logs.entity_id = 'user-42'" in sql
         assert "audit_logs.created_at >=" in sql
         assert "audit_logs.created_at <=" in sql
-        assert "audit_logs.id <" in sql, "the seek clause survives the filters"
+        assert "(audit_logs.created_at, audit_logs.id) < (" in sql, "the seek clause survives the filters"
 
 
 class TestKeysetEnvelope:

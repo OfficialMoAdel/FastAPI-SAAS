@@ -24,12 +24,13 @@ uv run python -m src.scripts.recover_webhooks
 
 Router prefix is `/webhooks`; mounted under `/api` + `/v1`, so every path is `/api/v1/webhooks/...`. Permissions come from `src/app/core/rbac/permissions.py`: `Permission.WEBHOOKS_READ`, `Permission.WEBHOOKS_CREATE`, `Permission.WEBHOOKS_MANAGE`.
 
-- `GET /api/v1/webhooks` — `WEBHOOKS_READ`. Query: `is_active`, `event_type`, `page`, `per_page`. Response: `WebhookEndpointList`.
+- `GET /api/v1/webhooks` — `WEBHOOKS_READ`. Query: `is_active`, `event_type`, `page`, `per_page` (via `pagination_dependency(default_per_page=100)`, deterministic `created_at DESC, id DESC`). Response: `WebhookEndpointList`.
 - `POST /api/v1/webhooks` — `WEBHOOKS_CREATE`, `201 Created`. Request `WebhookEndpointCreate` (`url` HTTPS-only `HttpUrl`, `event_type`, `is_active`, optional `secret`, optional `signing_secret`, optional `tenant_id`). Response returns plaintext `secret` and `signing_secret` — the only read path that does. Opt-in `Idempotency-Key` replay caches the response Fernet-encrypted at rest via `idempotent_guard(encrypt_response=True)` (TTL driven by `settings.idempotency.IDEMPOTENCY_SECRET_TTL_SECONDS`, default `900`s), flushing inside TX2 (`commit=False, invalidate_cache=False`, gated via `idem.manages_commit()`) and running `invalidate_endpoints_cache(ctx.tenant_id)` via `on_committed` only after commit.
 - `GET /api/v1/webhooks/{endpoint_id}` — `WEBHOOKS_READ` → `WebhookEndpointResponse` (no secret).
 - `PATCH /api/v1/webhooks/{endpoint_id}` — `WEBHOOKS_MANAGE`, `200 OK` → `WebhookEndpointResponse`. Request `WebhookEndpointUpdate` (`extra="forbid"`). Applies an allowlist (`url`, `event_type`, `is_active`, `secret`, `signing_secret`); `tenant_id` re-parenting can never reach the row.
 - `DELETE /api/v1/webhooks/{endpoint_id}` — `WEBHOOKS_MANAGE`, `204 No Content`.
-- `GET /api/v1/webhooks/deliveries` — `WEBHOOKS_READ`. Query: `endpoint_id`, `delivery_status`, `event_type`, `start_date`, `end_date`, `page`, `per_page`. Response: `WebhookDeliveryList`.
+- `GET /api/v1/webhooks/deliveries` — `WEBHOOKS_READ`. Query: `endpoint_id`, `delivery_status`, `event_type`, `start_date`, `end_date`, `page`, `per_page` (via `pagination_dependency(default_per_page=100)`, deterministic `created_at DESC, id DESC`). Response: `WebhookDeliveryList`.
+- `GET /api/v1/webhooks/deliveries/keyset` — `WEBHOOKS_READ` (declared before `/{endpoint_id}` and `/deliveries/{delivery_id}`). Same filter params + `cursor`/`limit` via `cursor_pagination_dependency(id_type=UUID)`. Response: `WebhookDeliveryKeysetPage(BaseKeysetPage[WebhookDeliveryRead])`.
 - `GET /api/v1/webhooks/deliveries/{delivery_id}` — `WEBHOOKS_READ` → `WebhookDeliveryResponse`.
 - `POST /api/v1/webhooks/deliveries/{delivery_id}/retry` — `WEBHOOKS_MANAGE` → `WebhookDeliveryResponse`. Only a `failed` delivery is retryable.
 - `POST /api/v1/webhooks/{endpoint_id}/test` — `WEBHOOKS_MANAGE`. Request `WebhookTestRequest` (`event_type`, `payload` default `{}`). Rate limited per tier before the endpoint lookup.

@@ -238,11 +238,15 @@ async def test_update_auto_ban_config_audits() -> None:
 
 @pytest.mark.asyncio
 async def test_list_banned_ips() -> None:
-    with patch(f"{SERVICE}.get_all_banned_ips", new_callable=AsyncMock) as mock_get:
-        mock_get.return_value = [{"ip": "1.2.3.4", "reason": "test", "ttl_seconds": 60, "ban_count": 1}]
+    with patch(f"{SERVICE}.get_banned_ips_page", new_callable=AsyncMock) as mock_get:
+        mock_get.return_value = (
+            [{"ip": "1.2.3.4", "reason": "test", "ttl_seconds": 60, "ban_count": 1}],
+            5,
+        )
 
-        response = await list_banned_ips(_admin(), SecurityService())  # type: ignore[arg-type]
-        assert response.total_count == 1
+        response = await list_banned_ips(_admin(), SecurityService(), limit=100, offset=0)  # type: ignore[arg-type]
+        mock_get.assert_awaited_once_with(limit=100, offset=0)
+        assert response.total_count == 5
         assert response.banned_ips[0].ip == "1.2.3.4"
 
 

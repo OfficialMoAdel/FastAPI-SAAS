@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import pytest
 
+from src.app.core.pagination import PaginationParams
 from src.app.modules.webhooks.models import WebhookDeliveryStatus
 from src.app.modules.webhooks.router import (
     create_webhook_endpoint,
@@ -75,8 +76,7 @@ async def test_list_webhook_endpoints(mock_db, mock_tenant, mock_user):
     result = await list_webhook_endpoints(
         is_active=True,
         event_type="user.created",
-        page=1,
-        per_page=10,
+        pagination=PaginationParams(page=1, per_page=10),
         ctx=_make_ctx(mock_db, mock_tenant, mock_user),
     )
 
@@ -141,8 +141,7 @@ async def test_list_webhook_deliveries_route(mock_db, mock_tenant, mock_user):
         event_type=None,
         start_date=None,
         end_date=None,
-        page=1,
-        per_page=10,
+        pagination=PaginationParams(page=1, per_page=10),
         ctx=_make_ctx(mock_db, mock_tenant, mock_user),
     )
 

@@ -112,6 +112,13 @@ The security module is a **thin wrapper** around the passkey module:
 the CRUD for one page (`offset`/`limit`) and the matching total, so a user
 with many credentials does not load all of them to return a slice.
 
+`GET /api/v1/security/admin/auto-ban/banned` (`SecurityService.list_banned_ips`)
+accepts capped `limit` (`<= MAX_PER_PAGE`) and `offset` (`<= MAX_OFFSET`) and
+delegates to `src/app/core/security/auto_ban.py::get_banned_ips_page`, which
+pages deterministically over the `security:ban_index` Redis ZSET (pruning
+expired members via `ZREMRANGEBYSCORE` before reading `ZCARD`/`ZREVRANGE`) so
+large ban sets never OOM admin responses.
+
 Full passkey functionality (registration, authentication) remains at:
 - `POST /auth/passkey/register/start` - Start registration
 - `POST /auth/passkey/register/finish` - Complete registration

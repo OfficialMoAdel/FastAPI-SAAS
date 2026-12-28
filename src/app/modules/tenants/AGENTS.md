@@ -75,12 +75,18 @@ body); the invalidation retry budget and the poison marker are owned by
 
 ```
 src/app/modules/tenants/
-├── __init__.py           # Exports tenant_service
-├── router.py             # /tenants endpoints
-├── service.py            # TenantService class
-├── models.py             # Tenant model
-├── schemas.py            # Pydantic schemas
-└── crud.py               # FastCRUD operations
+├── __init__.py               # Module exports
+├── router.py                 # /tenants endpoints (including /{tenant_id}/memberships)
+├── invitations_router.py     # /invitations endpoints
+├── service.py                # TenantService class
+├── invitations_service.py    # TenantInvitationService (deterministic created_at DESC, id DESC)
+├── membership_service.py     # TenantMembershipService (bounded paginated memberships & workspace switch)
+├── membership_schemas.py     # TenantMembershipList (additive pagination metadata) & workspace DTOs
+├── gdpr_service.py           # GDPRService (user anonymization & tenant offboarding)
+├── gdpr_schemas.py           # GDPR request/response schemas
+├── models.py                 # Tenant, TenantInvitation, TenantMembership models
+├── schemas.py                # Pydantic schemas
+└── crud.py                   # FastCRUD operations
 ```
 
 ## Touch Points
@@ -114,6 +120,7 @@ rg -n "X-Tenant-ID" src/app/
 - **Context leakage**: Always clear context in finally block
 - **Inactive tenants**: Requests return 400 for inactive tenants
 - **Slug uniqueness**: Tenant slugs must be unique
+- **Membership pagination (`GET /{tenant_id}/memberships`)**: uses `Depends(pagination_dependency(default_per_page=MAX_PER_PAGE))`, orders deterministically by `(joined_at DESC, id DESC)`, computes true `total` via `COUNT(*) OVER()` (with out-of-range fallback) inside both the normal RLS path and the superuser `bypass_rls` branch, and returns `TenantMembershipList` with additive `page`/`per_page`/`has_next`/`has_previous` fields preserving `{items, total}` compatibility.
 - **Whitelist validation**: Optional tenant whitelist for access control
 
 ## Pre-PR Checks

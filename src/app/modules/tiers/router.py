@@ -2,12 +2,13 @@
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, Request, status
 from fastcrud import PaginatedListResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import RequestContextDep, get_current_superuser
 from src.app.core.db.database import async_get_db
+from src.app.core.pagination import PaginationParams, pagination_dependency
 from src.app.core.schemas import MessageResponse
 from src.app.modules.tiers.schemas import TierCreate, TierRead, TierUpdate
 from src.app.modules.tiers.service import TierService
@@ -42,8 +43,7 @@ async def write_tier(
 async def read_tiers(
     ctx: RequestContextDep,
     service: Annotated[TierService, Depends(get_tier_service)],
-    page: int = Query(1, ge=1, description="Page number"),
-    per_page: int = Query(10, ge=1, le=100, description="Items per page"),
+    pagination: Annotated[PaginationParams, Depends(pagination_dependency(default_per_page=10))],
 ) -> Any:
     """Get paginated list of tiers (authenticated).
 
@@ -59,7 +59,7 @@ async def read_tiers(
     users are already subject to, so any principal may read them. That also keeps
     the reads strictly less privileged than their superuser-gated siblings.
     """
-    return await service.get_tiers(page, per_page)
+    return await service.get_tiers(pagination.page, pagination.per_page)
 
 
 @router.get("/tiers/{name}", response_model=TierRead)

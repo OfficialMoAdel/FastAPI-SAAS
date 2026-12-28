@@ -12,18 +12,40 @@ Usage:
         ...
 """
 
-import base64
-import binascii
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
+from functools import lru_cache
 from typing import Any
+from uuid import UUID
 
 from fastapi import Query
-from sqlalchemy import and_, or_
-from sqlalchemy.sql import ColumnElement, Select
 
 from src.app.core.config import settings
+from src.app.core.pagination_keyset import (
+    MAX_CURSOR_LENGTH as MAX_CURSOR_LENGTH,
+)
+from src.app.core.pagination_keyset import (
+    _cursor_id_for_column as _cursor_id_for_column,
+)
+from src.app.core.pagination_keyset import (
+    build_keyset_response as build_keyset_response,
+)
+from src.app.core.pagination_keyset import (
+    coerce_cursor_id as coerce_cursor_id,
+)
+from src.app.core.pagination_keyset import (
+    decode_keyset_cursor as decode_keyset_cursor,
+)
+from src.app.core.pagination_keyset import (
+    encode_keyset_cursor as encode_keyset_cursor,
+)
+from src.app.core.pagination_keyset import (
+    keyset_pagination_clause as keyset_pagination_clause,
+)
+from src.app.core.pagination_keyset import (
+    paginate_keyset as paginate_keyset,
+)
 from src.app.shared.exceptions import UnprocessableRequestError
 
 # L2: Centralized pagination constants
@@ -39,7 +61,33 @@ MAX_PER_PAGE: int = settings.app.PAGINATION_MAX_PER_PAGE
 # (page 1000 x per_page 100) which still covers any realistic UI pagination
 # while bounding worst-case scan cost. True cursor/keyset pagination for
 # unbounded traversal is tracked separately (P2/P3).
-_MAX_OFFSET = 100_000
+MAX_OFFSET: int = 100_000
+_MAX_OFFSET: int = MAX_OFFSET
+
+
+def validate_offset_limit(
+    offset: int,
+    limit: int | None,
+    *,
+    allow_none_limit: bool = False,
+) -> None:
+    """Enforce pagination bounds at the service/CRUD boundary.
+
+    Raises:
+        UnprocessableRequestError: If ``offset`` is negative or exceeds
+            ``MAX_OFFSET``, or if ``limit`` is missing (when not allowed),
+            less than 1, or exceeds ``MAX_PER_PAGE``.
+    """
+    if offset < 0:
+        raise UnprocessableRequestError(f"Pagination offset {offset} must be non-negative")
+    if offset > MAX_OFFSET:
+        raise UnprocessableRequestError(f"Pagination offset {offset} exceeds {MAX_OFFSET}")
+    if limit is None:
+        if not allow_none_limit:
+            raise UnprocessableRequestError("Pagination limit is required")
+        return
+    if limit < 1 or limit > MAX_PER_PAGE:
+        raise UnprocessableRequestError(f"Pagination limit {limit} must be between 1 and {MAX_PER_PAGE}")
 
 
 @dataclass
@@ -114,192 +162,93 @@ def get_pagination_params(
     return params
 
 
-def encode_keyset_cursor(created_at: datetime, id: int | str) -> str:
-    """Encode a ``(created_at, id)`` keyset position into an opaque cursor.
+@lru_cache(maxsize=16)
+def pagination_dependency(
+    default_per_page: int = DEFAULT_PER_PAGE,
+) -> Callable[..., PaginationParams]:
+    """Return a cached FastAPI pagination dependency with a custom default page size.
 
-    The cursor is the URL-safe base64 of ``"<iso-created-at>|<id>"``. It is
-    opaque to clients (no format contract to maintain) while staying cheap to
-    decode server-side. Used with ``decode_keyset_cursor`` and
-    ``keyset_pagination_clause`` for constant-cost pagination — see
-    ``paginate_keyset``.
+    Caching preserves function identity across calls so ``app.dependency_overrides``
+    can target ``pagination_dependency(default_per_page=...)`` reliably. Values
+    above ``MAX_PER_PAGE`` are clamped rather than raising at import time because
+    ``PAGINATION_MAX_PER_PAGE`` is runtime-configurable.
     """
-    raw = f"{created_at.isoformat()}|{id}"
-    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii")
+    if default_per_page < 1:
+        raise ValueError(f"default_per_page must be >= 1, got {default_per_page}")
+    effective_default = min(default_per_page, MAX_PER_PAGE)
 
-
-def decode_keyset_cursor(cursor: str) -> tuple[datetime, int | str]:
-    """Decode an opaque keyset cursor back to ``(created_at, id)``.
-
-    The id comes back as an ``int`` when it is all digits and as a ``str``
-    otherwise, because the cursor is opaque and carries no type. UUID-id
-    tables therefore receive a string here; ``keyset_pagination_clause``
-    coerces it to the id column's own Python type before it is bound.
-
-    Raises:
-        ValueError: If the cursor is not valid base64, is malformed, or
-            contains an unparsable timestamp — callers should surface 422.
-    """
-    try:
-        raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
-        created_at_str, sep, id_str = raw.rpartition("|")
-        if sep != "|" or not id_str:
-            raise ValueError("Missing delimiter or empty id in keyset cursor")
-        created_at = datetime.fromisoformat(created_at_str)
-        if created_at.tzinfo is None:
-            # Normalize naive timestamps (e.g. SQLite-backed rows) to UTC so
-            # asyncpg TIMESTAMPTZ bindings never raise DataError.
-            created_at = created_at.replace(tzinfo=UTC)
-        # P1-C (30.3): Require ASCII digits so non-ASCII Unicode digits like "²"
-        # never crash int() outside the try block.
-        row_id: int | str = int(id_str) if (id_str.isascii() and id_str.isdigit()) else id_str
-    except (ValueError, UnicodeDecodeError, binascii.Error) as e:
-        raise ValueError(f"Malformed keyset cursor: {cursor[:32]!r}") from e
-    return created_at, row_id
-
-
-def _cursor_id_for_column(id_col: Any, row_id: int | str) -> Any:
-    """Coerce a decoded cursor id to the id column's own Python type.
-
-    The cursor is opaque, so ``decode_keyset_cursor`` cannot tell a ``UUID``
-    id (``audit_logs``, write-ahead tables) from an integer one. The COLUMN
-    knows, so the source of truth is ``id_col.type.python_type`` rather than a
-    per-call parameter: a ``PGUUID`` column has to be bound with a
-    ``uuid.UUID``, and binding the decoded string raises at execute time.
-
-    A value that cannot be coerced means the cursor did not come from this
-    table, which is a malformed-cursor error (422), not a 500.
-    """
-    try:
-        python_type = id_col.type.python_type
-    except (AttributeError, NotImplementedError):  # exotic/custom column type
-        return row_id
-    if isinstance(row_id, python_type):
-        return row_id
-    try:
-        return python_type(row_id)
-    except (TypeError, ValueError, AttributeError) as e:
-        # AttributeError is what ``uuid.UUID(<int>)`` raises: the constructor
-        # runs ``hex.replace(...)`` on its argument before any length/format
-        # check, so an all-digit cursor id against a UUID column (audit_logs)
-        # escaped here as a 500 instead of the 422 this function promises.
-        raise ValueError(f"Malformed keyset cursor id: {row_id!r}") from e
-
-
-def keyset_pagination_clause(
-    created_at_col: Any,
-    id_col: Any,
-    cursor: tuple[datetime, int | str],
-) -> ColumnElement[bool]:
-    """Build the strict-keyset WHERE clause for ``(created_at DESC, id DESC)`` paging.
-
-    For a descending ``(created_at, id)`` sort, the page after the cursor is
-    every row that sorts strictly before it:
-    ``created_at < c`` OR (``created_at = c`` AND ``id < i``) — a single
-    row-range seek the ``(tenant_id, created_at DESC, id DESC)`` index serves
-    in O(limit) instead of OFFSET's O(offset) scan-and-discard.
-    """
-    created_at, decoded_id = cursor
-    row_id = _cursor_id_for_column(id_col, decoded_id)
-    return or_(
-        created_at_col < created_at,
-        and_(
-            created_at_col == created_at,
-            id_col < row_id,
+    def _get_pagination_params(
+        page: int = Query(default=1, ge=1, description="Page number"),
+        per_page: int = Query(
+            default=effective_default,
+            ge=1,
+            le=MAX_PER_PAGE,
+            description=f"Items per page (max {MAX_PER_PAGE})",
         ),
-    )
+    ) -> PaginationParams:
+        return PaginationParams(page=page, per_page=per_page)
+
+    _get_pagination_params.__name__ = f"get_pagination_params_{effective_default}"
+    return _get_pagination_params
 
 
-def build_keyset_response(
-    items: list[Any],
-    limit: int,
-    *,
-    get_created_at: Callable[[Any], datetime],
-    get_id: Callable[[Any], Any],
-) -> dict[str, Any]:
-    """Build the response envelope for a keyset-paginated page.
+@dataclass(frozen=True)
+class CursorPaginationParams:
+    """Validated keyset (cursor) pagination parameters for ``/keyset`` routes."""
 
-    Unlike offset pages, a keyset page carries no ``total`` (counting the
-    remaining set is exactly the O(N) cost keyset avoids) and no ``page``
-    number. ``next_cursor`` is present iff the page was full — a short page
-    is the natural end of the listing.
+    cursor: str | None = None
+    limit: int = DEFAULT_PER_PAGE
+    decoded: tuple[datetime, int | UUID | str] | None = None
+
+
+@lru_cache(maxsize=32)
+def cursor_pagination_dependency(
+    default_limit: int = DEFAULT_PER_PAGE,
+    id_type: type[int] | type[UUID] | None = None,
+) -> Callable[..., CursorPaginationParams]:
+    """Return a cached FastAPI dependency for keyset cursor pagination.
+
+    Validates ``cursor`` length (``<= MAX_CURSOR_LENGTH``), strict URL-safe
+    base64 framing, timestamp syntax, and (when ``id_type`` is given) target PK
+    type coercion at dependency-resolution time, translating ``ValueError``
+    into domain ``UnprocessableRequestError`` (422) centrally so routers do not
+    repeat ``try/except ValueError`` blocks.
     """
-    has_more = len(items) == limit
-    return {
-        "items": items,
-        "next_cursor": (
-            encode_keyset_cursor(get_created_at(items[-1]), get_id(items[-1])) if has_more and items else None
+    if default_limit < 1:
+        raise ValueError(f"default_limit must be >= 1, got {default_limit}")
+    effective_default = min(default_limit, MAX_PER_PAGE)
+
+    def _get_cursor_pagination_params(
+        cursor: str | None = Query(
+            default=None,
+            max_length=MAX_CURSOR_LENGTH,
+            description="Opaque next_cursor from the previous page",
         ),
-        "has_next": has_more,
-        "limit": limit,
-    }
+        limit: int = Query(
+            default=effective_default,
+            ge=1,
+            le=MAX_PER_PAGE,
+            description=f"Page size (max {MAX_PER_PAGE})",
+        ),
+    ) -> CursorPaginationParams:
+        decoded: tuple[datetime, int | UUID | str] | None = None
+        if cursor is not None:
+            try:
+                created_at, raw_id = decode_keyset_cursor(cursor)
+                coerced_id: int | UUID | str = (
+                    coerce_cursor_id(raw_id, id_type) if id_type is not None else raw_id
+                )
+                decoded = (created_at, coerced_id)
+            except ValueError as e:
+                raise UnprocessableRequestError(str(e)) from e
+        return CursorPaginationParams(cursor=cursor, limit=limit, decoded=decoded)
+
+    type_label = id_type.__name__.lower() if id_type is not None else "any"
+    _get_cursor_pagination_params.__name__ = f"get_cursor_pagination_params_{effective_default}_{type_label}"
+    return _get_cursor_pagination_params
 
 
-def paginate_keyset(
-    stmt: Select,
-    created_at_col: Any,
-    id_col: Any,
-    cursor: str | None,
-    limit: int,
-) -> tuple[Select, tuple[datetime, int | str] | None]:
-    """Apply keyset (cursor) pagination to a SQLAlchemy ``Select`` (P-M2).
-
-    This is the shared helper for constant-cost pagination on high-volume
-    tenant tables where OFFSET pages degrade to O(offset) scans (the audit
-    trail alone reaches the 100k-row depth cap). It complements the existing
-    offset machinery (``PaginationParams`` / ``get_pagination_params`` /
-    ``build_paginated_response``) rather than replacing it: keyset pages
-    cannot jump to an arbitrary page, so UIs that need page numbers keep
-    using offset, while infinite-scroll and export-style iteration move here.
-
-    Contract:
-    - Sort order is fixed: ``created_at DESC, id DESC`` (id is the
-      deterministic tie-breaker for equal timestamps, mirroring the
-      audit_logs ordering at ``modules/audit_logs/service.py``).
-    - ``cursor`` is an opaque base64 token from a previous page's
-      ``next_cursor`` (see ``encode_keyset_cursor``); ``None`` starts at
-      the newest row.
-    - ``limit`` is the page size; callers should reuse MAX_PER_PAGE.
-
-    Args:
-        stmt: The tenant-scoped ``Select`` to paginate (filters already
-            applied — the keyset clause composes onto them).
-        created_at_col: The model's ``created_at`` column attribute.
-        id_col: The model's integer id column attribute (tie-breaker).
-        cursor: Opaque cursor from the previous page, or None for page one.
-        limit: Page size (rows per page).
-
-    Returns:
-        Tuple of (paginated statement, decoded cursor or None): the caller
-        executes the statement and passes the resulting rows through
-        ``build_keyset_response`` to produce the response envelope. The
-        decoded cursor is returned for observability/logging only —
-        ``build_keyset_response`` re-derives the next cursor from the page's
-        last row.
-
-    Raises:
-        ValueError: If ``cursor`` is malformed (surface as 422 to clients).
-
-    Remaining OFFSET adoption sites (each keeps its offset endpoint for
-    page-jump UIs and gains a sibling keyset endpoint as traffic warrants):
-    1. modules/audit_logs/service.py query_logs / query_logs_with_total
-       (ADOPTED — query_logs_keyset + GET /audit-logs/keyset; its
-       COUNT(*) OVER() single-query pattern is the reference)
-    2. modules/posts/service.py get_posts (adopted — get_posts_keyset)
-    3. modules/notifications list paths
-    4. modules/users list paths
-    5. modules/webhook_endpoints list paths
-    6. modules/webhook_deliveries list paths
-    7. modules/billing list paths (invoices/subscriptions)
-    8. modules/files list paths
-    9. modules/rate_limits list paths (tier members)
-    10. modules/api_keys list paths
-    """
-    decoded: tuple[datetime, int | str] | None = None
-    if cursor is not None:
-        decoded = decode_keyset_cursor(cursor)
-        stmt = stmt.where(keyset_pagination_clause(created_at_col, id_col, decoded))
-    stmt = stmt.order_by(created_at_col.desc(), id_col.desc()).limit(limit)
-    return stmt, decoded
+get_cursor_pagination_params: Callable[..., CursorPaginationParams] = cursor_pagination_dependency()
 
 
 def build_paginated_response(

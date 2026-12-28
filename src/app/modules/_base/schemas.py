@@ -94,6 +94,26 @@ class BaseList[T: BaseModel](BaseModel):
     model_config = {"from_attributes": True}
 
 
+class BaseKeysetPage[T: BaseModel](BaseModel):
+    """Base schema for keyset (cursor) paginated responses.
+
+    Deliberately NOT a ``BaseList``: a keyset page carries no ``total`` and no
+    page number — counting the remaining set is the O(N) work cursor paging
+    exists to avoid, and ``page`` has no meaning without an offset. Clients
+    follow ``next_cursor`` until ``has_next`` is false.
+    """
+
+    items: list[T]
+    next_cursor: str | None = Field(
+        default=None,
+        description="Opaque cursor for the next page; null when this page is the end of the listing",
+    )
+    has_next: bool = Field(description="True when the page was full, i.e. another page probably exists")
+    limit: int = Field(description="Page size that produced this page")
+
+    model_config = {"from_attributes": True}
+
+
 class BasePagination(BaseModel):
     """Base pagination parameters for list requests.
 
@@ -110,5 +130,6 @@ __all__ = [
     "BaseReadUUID",
     "BaseUpdate",
     "BaseList",
+    "BaseKeysetPage",
     "BasePagination",
 ]

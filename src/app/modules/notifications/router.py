@@ -7,12 +7,21 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
 
 from src.app.api.deps import RequestContextDep
-from src.app.core.pagination import MAX_PER_PAGE, build_paginated_response
+from src.app.core.pagination import (
+    MAX_OFFSET,
+    MAX_PER_PAGE,
+    CursorPaginationParams,
+    PaginationParams,
+    build_paginated_response,
+    cursor_pagination_dependency,
+    pagination_dependency,
+)
 from src.app.core.rbac.dependencies import requires_permission
 from src.app.core.rbac.permissions import Permission
 from src.app.modules.notifications.schemas import (
     EmailTemplateOverrideCreate,
     EmailTemplateOverrideResponse,
+    NotificationKeysetPage,
     NotificationList,
     NotificationResponse,
 )
@@ -93,9 +102,7 @@ async def list_notifications(
     status: str | None = Query(None, description="Filter by status"),
     start_date: datetime | None = Query(None, description="Filter from date"),
     end_date: datetime | None = Query(None, description="Filter to date"),
-    page: int = Query(1, ge=1, description="Page number"),
-    # P2 pagination-drift fix: cap at the shared MAX_PER_PAGE (100), not 1000.
-    per_page: int = Query(100, ge=1, le=MAX_PER_PAGE, description="Page size"),
+    pagination: PaginationParams = Depends(pagination_dependency(default_per_page=100)),
 ) -> Any:
     """
     List notification history for the current tenant.
@@ -103,7 +110,6 @@ async def list_notifications(
     Supports filtering by status and date range.
     """
     service = NotificationService(ctx.db)
-    offset = (page - 1) * per_page
 
     total, notifications = await service.get_notifications(
         tenant_id=ctx.tenant_id,
@@ -111,11 +117,40 @@ async def list_notifications(
         status=status,
         start_date=start_date,
         end_date=end_date,
-        limit=per_page,
-        offset=offset,
+        limit=pagination.limit,
+        offset=pagination.offset,
     )
 
-    return build_paginated_response(items=notifications, total=total, page=page, per_page=per_page)
+    return build_paginated_response(
+        items=notifications, total=total, page=pagination.page, per_page=pagination.per_page
+    )
+
+
+# Declared BEFORE ``/{notification_id}`` so FastAPI does not capture "keyset" as a UUID.
+@router.get(
+    "/keyset",
+    response_model=NotificationKeysetPage,
+    dependencies=[Depends(requires_permission(Permission.NOTIFICATIONS_READ))],
+)
+async def list_notifications_keyset(
+    ctx: RequestContextDep,
+    status: str | None = Query(None, description="Filter by status"),
+    start_date: datetime | None = Query(None, description="Filter from date"),
+    end_date: datetime | None = Query(None, description="Filter to date"),
+    pagination: CursorPaginationParams = Depends(cursor_pagination_dependency(id_type=UUID)),
+) -> NotificationKeysetPage:
+    """Keyset-paginated notification history for the current user and tenant."""
+    service = NotificationService(ctx.db)
+    page = await service.get_notifications_keyset(
+        tenant_id=ctx.tenant_id,
+        user_id=ctx.user_id,
+        status=status,
+        start_date=start_date,
+        end_date=end_date,
+        cursor=pagination.cursor,
+        limit=pagination.limit,
+    )
+    return NotificationKeysetPage(**page)
 
 
 # Email Template Override endpoints
@@ -127,7 +162,7 @@ async def list_notifications(
 async def list_template_overrides(
     ctx: RequestContextDep,
     limit: int = Query(100, ge=1, le=MAX_PER_PAGE, description="Page size"),
-    offset: int = Query(0, ge=0, description="Page offset"),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET, description="Page offset"),
 ) -> Any:
     """List all email template overrides for the current tenant with pagination."""
     service = NotificationService(ctx.db)

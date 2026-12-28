@@ -54,7 +54,7 @@ from src.app.core.pagination import build_paginated_response
 from src.app.core.security import runtime_config
 from src.app.core.security.auto_ban import (
     ban_ip,
-    get_all_banned_ips,
+    get_banned_ips_page,
     get_violation_stats,
     is_ip_banned,
     unban_ip,
@@ -405,9 +405,9 @@ class SecurityService:
     # Auto-ban
     # ========================================================================
 
-    async def list_banned_ips(self) -> BannedIPsResponse:
-        """Return every currently banned IP with its ban metadata."""
-        banned_raw = await get_all_banned_ips()
+    async def list_banned_ips(self, *, limit: int = 100, offset: int = 0) -> BannedIPsResponse:
+        """Return a bounded page of currently banned IPs with global active count."""
+        banned_raw, total_count = await get_banned_ips_page(limit=limit, offset=offset)
         banned = [
             BannedIPEntry(
                 ip=entry["ip"],
@@ -417,7 +417,7 @@ class SecurityService:
             )
             for entry in banned_raw
         ]
-        return BannedIPsResponse(banned_ips=banned, total_count=len(banned))
+        return BannedIPsResponse(banned_ips=banned, total_count=total_count)
 
     async def ban_ip(self, ip_address: str, *, reason: str, actor_id: int | None = None) -> bool:
         """Ban an IP manually and emit an audit trail on success."""

@@ -15,6 +15,13 @@ from structlog import get_logger
 
 from src.app.clients.notifications import EmailMessage, get_email_provider
 from src.app.core.db.scoped import execute_scoped
+from src.app.core.pagination import (
+    build_keyset_response,
+    decode_keyset_cursor,
+    keyset_pagination_clause,
+    paginate_keyset,
+    validate_offset_limit,
+)
 from src.app.core.security.rate_policy import consume, window_reset_seconds
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.core.utils.retry import with_retry
@@ -264,6 +271,7 @@ async def list_notifications(
     offset: int = 0,
 ) -> tuple[int, list[Notification]]:
     """Query paginated notification history scoped to ``tenant_id``."""
+    validate_offset_limit(offset, limit)
     total_col = func.count().over().label("total")
     query = select(Notification, total_col)
 
@@ -281,7 +289,7 @@ async def list_notifications(
     if end_date:
         query = query.where(Notification.created_at <= end_date)
 
-    query = query.order_by(Notification.created_at.desc()).limit(limit).offset(offset)
+    query = query.order_by(Notification.created_at.desc(), Notification.id.desc()).limit(limit).offset(offset)
     result = await execute_scoped(
         query,
         db=db,
@@ -310,6 +318,57 @@ async def list_notifications(
         scope=ExplicitTenant(tenant_id, reason="legacy-criterion:Notification"),
     )
     return total_result.scalar_one(), []
+
+
+async def list_notifications_keyset(
+    db: AsyncSession,
+    tenant_id: UUID,
+    *,
+    user_id: int | None = None,
+    status: str | None = None,
+    start_date: datetime | None = None,
+    end_date: datetime | None = None,
+    cursor: str | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Query one keyset-paginated page of notifications scoped to ``tenant_id``."""
+    validate_offset_limit(0, limit)
+    query = select(Notification)
+
+    if status:
+        try:
+            enum_status = NotificationStatus(status)
+            query = query.where(Notification.status == enum_status)
+        except ValueError:
+            if cursor is not None:
+                keyset_pagination_clause(Notification.created_at, Notification.id, decode_keyset_cursor(cursor))
+            return build_keyset_response(
+                [],
+                limit,
+                get_created_at=lambda n: n.created_at,
+                get_id=lambda n: n.id,
+            )
+    if user_id:
+        query = query.where(Notification.user_id == user_id)
+    if start_date:
+        query = query.where(Notification.created_at >= start_date)
+    if end_date:
+        query = query.where(Notification.created_at <= end_date)
+
+    stmt, _decoded = paginate_keyset(query, Notification.created_at, Notification.id, cursor, limit)
+    result = await execute_scoped(
+        stmt,
+        db=db,
+        model=Notification,
+        scope=ExplicitTenant(tenant_id, reason="notifications:list_keyset"),
+    )
+    rows = list(result.unique().scalars().all())
+    return build_keyset_response(
+        rows,
+        limit,
+        get_created_at=lambda n: n.created_at,
+        get_id=lambda n: n.id,
+    )
 
 
 async def get_notification_by_id(

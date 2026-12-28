@@ -269,6 +269,7 @@ async def test_export_delegates_criteria_and_streams_unchanged(
 @pytest.mark.asyncio
 @patch("src.app.modules.audit_logs.router.AuditLogService")
 async def test_keyset_endpoint_returns_the_envelope(mock_service_cls, mock_ctx):
+    from src.app.core.pagination import CursorPaginationParams
     from src.app.modules.audit_logs.router import list_audit_logs_keyset
     from src.app.modules.audit_logs.schemas import AuditLogKeysetPage
 
@@ -297,8 +298,7 @@ async def test_keyset_endpoint_returns_the_envelope(mock_service_cls, mock_ctx):
         entity_type=None,
         start_date=None,
         end_date=None,
-        cursor="prev",
-        limit=1,
+        pagination=CursorPaginationParams(cursor="prev", limit=1),
     )
 
     assert isinstance(result, AuditLogKeysetPage)
@@ -314,29 +314,24 @@ async def test_keyset_endpoint_returns_the_envelope(mock_service_cls, mock_ctx):
 
 
 @pytest.mark.asyncio
-@patch("src.app.modules.audit_logs.router.AuditLogService")
-async def test_keyset_endpoint_maps_a_bad_cursor_to_422(mock_service_cls, mock_ctx):
-    """A malformed cursor is a client error, never a 500."""
-    from src.app.modules.audit_logs.router import list_audit_logs_keyset
+async def test_keyset_endpoint_maps_a_bad_cursor_to_422():
+    """A malformed or wrong-type cursor fails at cursor_pagination_dependency with 422, never 500."""
+    from uuid import UUID
+
+    from src.app.core.pagination import cursor_pagination_dependency, encode_keyset_cursor
     from src.app.shared.exceptions import UnprocessableRequestError
 
-    service = MagicMock()
-    service.query_logs_keyset = AsyncMock(side_effect=ValueError("Malformed keyset cursor: '!!'"))
-    mock_service_cls.return_value = service
+    dep = cursor_pagination_dependency(id_type=UUID)
 
     with pytest.raises(UnprocessableRequestError) as exc_info:
-        await list_audit_logs_keyset(
-            ctx=mock_ctx,
-            action=None,
-            user_id=None,
-            entity_type=None,
-            start_date=None,
-            end_date=None,
-            cursor="!!",
-            limit=10,
-        )
-
+        dep(cursor="!!", limit=10)
     assert exc_info.value.http_status == 422
+
+    # All-digit cursor against a UUID table must also be rejected as 422 before hitting the service.
+    int_cursor = encode_keyset_cursor(datetime.now(UTC), 12345)
+    with pytest.raises(UnprocessableRequestError) as exc_info_type:
+        dep(cursor=int_cursor, limit=10)
+    assert exc_info_type.value.http_status == 422
 
 
 def test_the_keyset_route_is_declared_before_the_id_route() -> None:

@@ -47,6 +47,7 @@ from src.app.modules.notifications.sender import (  # noqa: F401
     get_notification_by_id,
     handle_notification_request_event,
     list_notifications,
+    list_notifications_keyset,
     mark_notification_failed,
     mark_notification_sent,
     send_email_task,
@@ -82,19 +83,13 @@ class NotificationService:
         return await _templates.get_template_content(self.db, tenant_id, template_name)
 
     async def render_template(
-        self,
-        tenant_id: UUID | None,
-        template_name: str,
-        context: dict[str, Any],
+        self, tenant_id: UUID | None, template_name: str, context: dict[str, Any]
     ) -> tuple[str, str]:
         subject, template_content = await self.get_template_content(tenant_id, template_name)
         return subject, render_template_source(template_content, context)
 
     async def _rate_limited(
-        self,
-        tenant_id: UUID | None,
-        to_email: str,
-        template_name: str | None = None,
+        self, tenant_id: UUID | None, to_email: str, template_name: str | None = None
     ) -> tuple[str, int] | None:
         return await check_email_rate_limit(tenant_id, to_email, template_name)
 
@@ -107,13 +102,8 @@ class NotificationService:
         user_id: int | None = None,
     ) -> Notification:
         return await create_and_enqueue_notification(
-            self.db,
-            render_fn=self.render_template,
-            tenant_id=tenant_id,
-            to_email=to_email,
-            template_name=template_name,
-            context=context,
-            user_id=user_id,
+            self.db, render_fn=self.render_template, tenant_id=tenant_id, to_email=to_email,
+            template_name=template_name, context=context, user_id=user_id,
         )
 
     async def _accept_notification(
@@ -187,13 +177,8 @@ class NotificationService:
         recipient_user_id: int | None = None,
     ) -> Notification | None:
         return await self._accept_notification(
-            tenant_id,
-            to_email,
-            template_name,
-            context,
-            user_id,
-            actor_user_id=actor_user_id,
-            recipient_user_id=recipient_user_id,
+            tenant_id, to_email, template_name, context, user_id,
+            actor_user_id=actor_user_id, recipient_user_id=recipient_user_id,
         )
 
     async def mark_sent(self, notification_id: UUID) -> None:
@@ -213,29 +198,33 @@ class NotificationService:
         offset: int = 0,
     ) -> tuple[int, list[Notification]]:
         return await list_notifications(
-            self.db,
-            tenant_id,
-            user_id=user_id,
-            status=status,
-            start_date=start_date,
-            end_date=end_date,
-            limit=limit,
-            offset=offset,
+            self.db, tenant_id, user_id=user_id, status=status,
+            start_date=start_date, end_date=end_date, limit=limit, offset=offset,
+        )
+
+    async def get_notifications_keyset(
+        self,
+        tenant_id: UUID,
+        *,
+        user_id: int | None = None,
+        status: str | None = None,
+        start_date: datetime | None = None,
+        end_date: datetime | None = None,
+        cursor: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        return await list_notifications_keyset(
+            self.db, tenant_id, user_id=user_id, status=status,
+            start_date=start_date, end_date=end_date, cursor=cursor, limit=limit,
         )
 
     async def get_notification(
-        self,
-        notification_id: UUID,
-        tenant_id: UUID,
-        user_id: int | None = None,
+        self, notification_id: UUID, tenant_id: UUID, user_id: int | None = None
     ) -> Notification | None:
         return await get_notification_by_id(self.db, notification_id, tenant_id, user_id=user_id)
 
     async def should_send_notification(
-        self,
-        user_id: int,
-        notification_type: str,
-        current_time: datetime | None = None,
+        self, user_id: int, notification_type: str, current_time: datetime | None = None
     ) -> bool:
         return await should_send_notification(self.db, user_id, notification_type, current_time=current_time)
 

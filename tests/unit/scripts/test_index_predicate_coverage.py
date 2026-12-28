@@ -132,6 +132,30 @@ class TestCoverageRejectsNonCoverage:
         pred = mk_pred(required=("tenant_id", "user_id"), order_by=())
         assert checker.covers(ix, pred)
 
+    def test_order_tie_breaker_accepts_primary_sort_index_but_still_requires_prefix(self):
+        ix_ok = mk_index("ix_ok", ("tenant_id", "created_at"), ops=(("created_at", "DESC"),))
+        ix_missing_prefix = mk_index("ix_bad", ("created_at",), ops=(("created_at", "DESC"),))
+        pred = mk_pred(
+            required=("tenant_id",),
+            order_by=("created_at", "id"),
+            order_desc=True,
+            order_tie_breaker=("id",),
+        )
+        assert checker.covers(ix_ok, pred)
+        assert not checker.covers(ix_missing_prefix, pred)
+
+    def test_prefix_only_sort_keeps_leading_equality_prefix_enforced(self):
+        ix_ok = mk_index("ix_ok", ("tenant_id", "is_deleted"))
+        ix_bad = mk_index("ix_bad", ("is_deleted",))
+        pred = mk_pred(
+            required=("tenant_id", "is_deleted"),
+            order_by=("id",),
+            order_desc=False,
+            prefix_only_sort=True,
+        )
+        assert checker.covers(ix_ok, pred)
+        assert not checker.covers(ix_bad, pred)
+
 
 class TestParser:
     """The parser must not under-report, or the gate invents false gaps."""
@@ -220,9 +244,7 @@ class TestRepositoryBaseline:
         so the expected set is pinned rather than merely counted.
         """
         expected = {
-            "notifications.service.py:NotificationService.get_notifications",
             "webhooks.service.py:WebhookService.get_deliveries",
-            "ai.sessions.py:ChatSessionService.get_user_sessions",
         }
         got = {pred.label for pred, _ in result.uncovered}
         assert got == expected
@@ -240,6 +262,12 @@ class TestRepositoryBaseline:
         serving = {
             "audit_logs.service.py:AuditLogService.query_logs_with_total": (
                 "idx_audit_logs_tenant_created_id"
+            ),
+            "notifications.service.py:NotificationService.get_notifications": (
+                "idx_notifications_tenant_user_created"
+            ),
+            "ai.sessions.py:ChatSessionService.get_user_sessions": (
+                "idx_ai_chat_sessions_tenant_user_created"
             ),
             "billing.subscription_service.py:UserSubscriptionService.get_user_subscriptions": (
                 "idx_subscription_tenant_user_status"

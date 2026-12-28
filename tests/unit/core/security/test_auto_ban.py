@@ -14,12 +14,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from src.app.core.security.auto_ban import (
+    BAN_INDEX_KEY,
     BanInfo,
     ban_ip,
     check_and_auto_ban,
     check_ban_and_rate_limit,
     get_all_banned_ips,
     get_ban_info,
+    get_banned_ips_page,
     get_violation_stats,
     increment_violations,
     is_ip_banned,
@@ -263,8 +265,11 @@ class TestBanIP:
             result = await ban_ip(sample_ip)
 
         assert result is True
-        # Duration should be 3600 * 2^2 = 14400 (4 hours)
-        assert mock_redis.evalsha.call_args[0][6] == "14400"
+        # KEYS[1..4] occupy indices 2..5 (ban_key, count_key, violations_key, ban_index)
+        # ARGV[1..4] occupy indices 6..9 (reason, duration, count_ttl, client_ip)
+        assert mock_redis.evalsha.call_args[0][5] == BAN_INDEX_KEY
+        assert mock_redis.evalsha.call_args[0][7] == "14400"
+        assert mock_redis.evalsha.call_args[0][9] == sample_ip
     @pytest.mark.asyncio
     async def test_ban_ip_custom_duration(self, mock_redis, sample_ip):
         """Test ban with custom duration."""
@@ -277,8 +282,8 @@ class TestBanIP:
         ):
             result = await ban_ip(sample_ip, duration=7200, reason="Custom reason")
         assert result is True
-        assert mock_redis.evalsha.call_args[0][6] == "7200"
-        assert mock_redis.evalsha.call_args[0][5] == "Custom reason"
+        assert mock_redis.evalsha.call_args[0][7] == "7200"
+        assert mock_redis.evalsha.call_args[0][6] == "Custom reason"
     @pytest.mark.asyncio
     async def test_ban_ip_escalation_disabled(self, mock_redis, sample_ip):
         """Test that escalation respects settings."""
@@ -294,7 +299,7 @@ class TestBanIP:
 
         assert result is True
         # Duration should remain 3600 (no escalation)
-        assert mock_redis.evalsha.call_args[0][6] == "3600"
+        assert mock_redis.evalsha.call_args[0][7] == "3600"
 
 class TestUnbanIP:
     """Test IP unbanning functionality."""
@@ -472,6 +477,52 @@ class TestGetAllBannedIPs:
         assert banned == []
 
 
+class TestGetBannedIPsPage:
+    """Test ZSET-indexed bounded pagination for banned IPs."""
+
+    @pytest.mark.asyncio
+    async def test_zset_page_prunes_expired_and_returns_total(self, mock_redis):
+        mock_redis.time = AsyncMock(return_value=(1_700_000_000, 0))
+        mock_redis.zremrangebyscore = AsyncMock(return_value=3)
+        mock_redis.zcard = AsyncMock(return_value=2)
+        mock_redis.zrevrange = AsyncMock(return_value=[b"10.0.0.2", b"10.0.0.1"])
+        mock_redis.get.side_effect = [b"Escalated", b"2", b"Flood", b"1"]
+        mock_redis.ttl.return_value = 900
+
+        with patch("src.app.core.utils.cache.client", mock_redis):
+            entries, total = await get_banned_ips_page(limit=2, offset=0)
+
+        mock_redis.zremrangebyscore.assert_awaited_once_with(BAN_INDEX_KEY, "-inf", 1_700_000_000)
+        mock_redis.zrevrange.assert_awaited_once_with(BAN_INDEX_KEY, 0, 1)
+        assert total == 2
+        assert [e["ip"] for e in entries] == ["10.0.0.2", "10.0.0.1"]
+        assert not BAN_INDEX_KEY.startswith("security:ban:")
+
+    @pytest.mark.asyncio
+    async def test_rejects_offset_above_max(self):
+        from src.app.core.pagination import MAX_OFFSET
+        from src.app.shared.exceptions import UnprocessableRequestError
+
+        with pytest.raises(UnprocessableRequestError):
+            await get_banned_ips_page(limit=10, offset=MAX_OFFSET + 1)
+
+    @pytest.mark.asyncio
+    async def test_empty_zset_falls_back_to_bounded_scan(self, mock_redis):
+        mock_redis.time = AsyncMock(return_value=(1_700_000_000, 0))
+        mock_redis.zremrangebyscore = AsyncMock(return_value=0)
+        mock_redis.zcard = AsyncMock(return_value=0)
+        mock_redis.scan.return_value = (0, [b"security:ban:192.168.1.9", b"security:ban_count:192.168.1.9"])
+        mock_redis.get.side_effect = [b"Legacy ban", b"1"]
+        mock_redis.ttl.return_value = 300
+
+        with patch("src.app.core.utils.cache.client", mock_redis):
+            entries, total = await get_banned_ips_page(limit=10, offset=0)
+
+        assert total == 1
+        assert len(entries) == 1
+        assert entries[0]["ip"] == "192.168.1.9"
+
+
 class TestGetViolationStats:
     """Test violation statistics."""
 
@@ -603,20 +654,20 @@ class TestIntegrationScenarios:
             mock_redis.set = AsyncMock(return_value=True)
             mock_redis.incr = AsyncMock(return_value=1)  # ban_count
             await ban_ip(sample_ip)
-            # args passed to evalsha: sha, numkeys, key1, key2, key3, reason, duration, count_ttl
-            assert mock_redis.evalsha.call_args[0][6] == "3600"
+            # args passed to evalsha: sha, numkeys, key1..key4, reason, duration, count_ttl, client_ip
+            assert mock_redis.evalsha.call_args[0][7] == "3600"
 
             # Second ban - 2x escalation (7200 seconds) - ban_count = 1
             mock_redis.get.side_effect = [None, b"1"]  # Not banned, count = 1
             mock_redis.evalsha = AsyncMock(return_value=[1, 2])
             await ban_ip(sample_ip)
-            assert mock_redis.evalsha.call_args[0][6] == "7200"
+            assert mock_redis.evalsha.call_args[0][7] == "7200"
 
             # Third ban - 4x escalation (14400 seconds) - ban_count = 2
             mock_redis.get.side_effect = [None, b"2"]  # Not banned, count = 2
             mock_redis.evalsha = AsyncMock(return_value=[1, 3])
             await ban_ip(sample_ip)
-            assert mock_redis.evalsha.call_args[0][6] == "14400"
+            assert mock_redis.evalsha.call_args[0][7] == "14400"
 
 
 class TestCheckBanAndRateLimit:

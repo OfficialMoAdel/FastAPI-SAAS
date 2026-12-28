@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.db.database import async_get_db
+from src.app.core.pagination import PaginationParams, get_pagination_params
 from src.app.core.principal import AuthContext, get_auth_context
 from src.app.core.rbac.dependencies import requires_permission
 from src.app.core.rbac.permissions import Permission
@@ -66,16 +67,15 @@ async def create_invitation(
 async def list_invitations(
     auth_context: Annotated[AuthContext, Depends(get_auth_context)],
     service: InvitationServiceDep,
-    page: int = Query(default=1, ge=1),
-    per_page: int = Query(default=20, ge=1, le=100),
+    pagination: Annotated[PaginationParams, Depends(get_pagination_params)],
     pending_only: bool = Query(default=False),
 ) -> dict[str, Any]:
     """List workspace invitations scoped to the current tenant."""
     tenant = auth_context.tenant or require_active_tenant()
     return await service.list_invitations(
         tenant_id=tenant.id,
-        page=page,
-        per_page=per_page,
+        page=pagination.page,
+        per_page=pagination.per_page,
         pending_only=pending_only,
     )
 

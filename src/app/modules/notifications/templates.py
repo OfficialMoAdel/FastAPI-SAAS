@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
 from src.app.core.db.scoped import execute_scoped
+from src.app.core.pagination import validate_offset_limit
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.modules.notifications.models import EmailTemplateOverride
 from src.app.modules.notifications.template_cache import (
@@ -267,7 +268,13 @@ async def list_template_overrides(
     db: AsyncSession, tenant_id: UUID, limit: int = 100, offset: int = 0
 ) -> list[EmailTemplateOverride]:
     """List all email template overrides for a tenant."""
-    query = select(EmailTemplateOverride).limit(limit).offset(offset)
+    validate_offset_limit(offset, limit)
+    query = (
+        select(EmailTemplateOverride)
+        .order_by(EmailTemplateOverride.created_at.desc(), EmailTemplateOverride.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
     result = await execute_scoped(
         query,
         db=db,

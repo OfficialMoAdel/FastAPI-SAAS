@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.db.database import async_get_db
-from src.app.core.pagination import MAX_PER_PAGE
+from src.app.core.pagination import MAX_OFFSET, MAX_PER_PAGE
 from src.app.core.principal import AuthContext, get_auth_context
 from src.app.core.rbac.dependencies import requires_permission
 from src.app.core.rbac.permissions import Permission
@@ -35,7 +35,7 @@ def get_role_service(
 )
 async def list_roles(
     service: Annotated[RoleService, Depends(get_role_service)],
-    skip: int = Query(0, ge=0, description="Number of roles to skip"),
+    skip: int = Query(0, ge=0, le=MAX_OFFSET, description="Number of roles to skip"),
     limit: int = Query(100, ge=1, le=MAX_PER_PAGE, description="Maximum number of roles to return"),
 ) -> Any:
     """List all roles for the current tenant."""

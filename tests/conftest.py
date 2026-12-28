@@ -1620,21 +1620,30 @@ class FakeRedis:
         # Extract primary key for remaining patterns
         primary_key = keys_and_args[0] if keys_and_args else "default_key"
 
-        # --- Auto-ban IP script (P3-1: atomic SETNX + INCR + EXPIRE + DEL) ---
-        # KEYS[1]=ban_key (security:ban:{ip}), KEYS[2]=count_key, KEYS[3]=violations_key
-        # ARGV[1]=reason, ARGV[2]=ban_duration, ARGV[3]=count_ttl
+        # --- Auto-ban IP script (P3-1: atomic SETNX + INCR + EXPIRE + DEL + ZADD ban_index) ---
+        # KEYS[1]=ban_key (security:ban:{ip}), KEYS[2]=count_key, KEYS[3]=violations_key, [KEYS[4]=ban_index]
+        # ARGV[1]=reason, ARGV[2]=ban_duration, ARGV[3]=count_ttl, [ARGV[4]=client_ip]
         # Returns [is_new_ban (0/1), new_ban_count]
-        if numkeys == 3 and primary_key.startswith("security:ban:"):
+        if numkeys in (3, 4) and primary_key.startswith("security:ban:"):
             ban_key = keys_and_args[0]
             count_key = keys_and_args[1]
             violations_key = keys_and_args[2]
-            reason = keys_and_args[3] if len(keys_and_args) > 3 else ""
+            ban_index_key = keys_and_args[3] if numkeys >= 4 else ""
+            reason = keys_and_args[numkeys] if len(keys_and_args) > numkeys else ""
+            duration = int(keys_and_args[numkeys + 1]) if len(keys_and_args) > numkeys + 1 else 3600
+            client_ip = keys_and_args[numkeys + 3] if len(keys_and_args) > numkeys + 3 else ""
             if ban_key in self.store:
                 return [0, 0]  # Already banned (NX would fail)
             self.store[ban_key] = reason
             count = int(self.store.get(count_key, 0) or 0) + 1
             self.store[count_key] = str(count)
             self.store.pop(violations_key, None)
+            if ban_index_key and client_ip:
+                zset = self.store.setdefault(ban_index_key, {})
+                if not isinstance(zset, dict):
+                    zset = {}
+                    self.store[ban_index_key] = zset
+                zset[client_ip] = int(time.time()) + duration
             return [1, count]
 
         # --- Merged ban + per-path GCRA + optional aggregate (H-3 / F-10) ---
@@ -1798,10 +1807,35 @@ class FakeRedis:
         zset = self.store.get(key, {})
         if not isinstance(zset, dict):
             return 0
-        to_remove = [m for m, s in zset.items() if min_score <= s <= max_score]
+        lo = float(min_score)
+        hi = float(max_score)
+        to_remove = [m for m, s in zset.items() if lo <= float(s) <= hi]
         for m in to_remove:
             del zset[m]
         return len(to_remove)
+
+    async def zcard(self, key):
+        zset = self.store.get(key)
+        return len(zset) if isinstance(zset, dict) else 0
+
+    async def zrevrange(self, key, start, end):
+        zset = self.store.get(key)
+        if not isinstance(zset, dict):
+            return []
+        ordered = [m for m, _s in sorted(zset.items(), key=lambda kv: (-float(kv[1]), str(kv[0])))]
+        slice_end = len(ordered) if end == -1 else end + 1
+        return ordered[start:slice_end]
+
+    async def zrem(self, key, *members):
+        zset = self.store.get(key)
+        if not isinstance(zset, dict):
+            return 0
+        removed = 0
+        for m in members:
+            if m in zset:
+                del zset[m]
+                removed += 1
+        return removed
 
     def pipeline(self, transaction=True):
         """Return a pipeline mock for batched operations."""

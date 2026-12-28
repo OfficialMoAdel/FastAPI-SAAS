@@ -27,6 +27,7 @@ from structlog import get_logger
 from src.app.clients.storage.local_storage import LocalStorage
 from src.app.core.config import settings as app_settings
 from src.app.core.db.scoped import execute_scoped
+from src.app.core.pagination import validate_offset_limit
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.modules.storage.admin import ResolvedStorage, StorageAdminService
 from src.app.modules.storage.errors import (
@@ -457,6 +458,7 @@ class StorageService:
         limit: int = 50,
     ) -> dict[str, Any]:
         """List files for a tenant with pagination."""
+        validate_offset_limit(offset, limit)
         query = select(File)
         filters = []
         if user_id is not None:
@@ -469,7 +471,7 @@ class StorageService:
         if user_id is None and not mime_type:
             file_count, _ = await self._get_quota_stats(tenant_id)
             total_count = file_count
-            query = query.order_by(File.created_at.desc()).offset(offset).limit(limit)
+            query = query.order_by(File.created_at.desc(), File.id.desc()).offset(offset).limit(limit)
             result = await execute_scoped(
                 query,
                 db=self.db,
@@ -484,7 +486,7 @@ class StorageService:
             windowed = select(File, total_col)
             if filters:
                 windowed = windowed.where(*filters)
-            windowed = windowed.order_by(File.created_at.desc()).offset(offset).limit(limit)
+            windowed = windowed.order_by(File.created_at.desc(), File.id.desc()).offset(offset).limit(limit)
             result = await execute_scoped(
                 windowed,
                 db=self.db,

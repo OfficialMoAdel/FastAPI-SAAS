@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
-from src.app.modules._base import BaseCreate, BaseList, BaseReadUUID, BaseUpdate
+from src.app.modules._base import BaseCreate, BaseKeysetPage, BaseList, BaseReadUUID, BaseUpdate
 
 # =============================================================================
 # Notification Schemas
@@ -51,6 +51,12 @@ NotificationResponse = NotificationRead
 
 class NotificationList(BaseList[NotificationRead]):
     """Schema for paginated notification list."""
+
+    pass
+
+
+class NotificationKeysetPage(BaseKeysetPage[NotificationRead]):
+    """One keyset page of notifications (no total/page number)."""
 
     pass
 

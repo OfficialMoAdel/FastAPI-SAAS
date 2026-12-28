@@ -16,6 +16,7 @@ from structlog import get_logger
 
 from src.app.core.db.scoped import criterion, execute_scoped
 from src.app.core.db.tenant_crud import TenantAwareCRUD
+from src.app.core.pagination import validate_offset_limit
 from src.app.core.resilience.db_circuit_breaker import db_circuit_guard
 from src.app.core.tenancy.scope import ExplicitTenant
 from src.app.modules.rbac.models import Permission, Role, RolePermission, UserRole
@@ -35,6 +36,7 @@ class CRUDRole(TenantAwareCRUD[Role, RoleCreate, RoleUpdate, RoleUpdate, Any, Ro
 
     async def get_roles(self, db: AsyncSession, tenant_id: UUID, skip: int = 0, limit: int = 100) -> Sequence[Role]:
         """Get paginated roles for a tenant."""
+        validate_offset_limit(skip, limit)
         scope = ExplicitTenant(tenant_id, reason="rbac:get_roles")
         stmt = select(Role).offset(skip).limit(limit).order_by(Role.id)
         result = await execute_scoped(stmt, db=db, model=Role, scope=scope)

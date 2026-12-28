@@ -16,6 +16,7 @@ from src.app.core.db.rls import bypass_rls, rls_context
 from src.app.core.db.scoped import execute_scoped
 from src.app.core.events.notifications import build_frontend_token_url, request_notification
 from src.app.core.logger import get_logger
+from src.app.core.pagination import validate_offset_limit
 from src.app.core.rbac.dependencies import get_user_permissions
 from src.app.core.security import get_password_hash
 from src.app.core.security.tokens import hash_token
@@ -295,7 +296,8 @@ class TenantInvitationService:
     ) -> dict[str, Any]:
         """List paginated invitations scoped to ``tenant_id``."""
         offset = (page - 1) * per_page
-        base_stmt = select(TenantInvitation).order_by(TenantInvitation.created_at.desc())
+        validate_offset_limit(offset, per_page)
+        base_stmt = select(TenantInvitation).order_by(TenantInvitation.created_at.desc(), TenantInvitation.id.desc())
         count_stmt = select(func.count()).select_from(TenantInvitation)
 
         if pending_only:

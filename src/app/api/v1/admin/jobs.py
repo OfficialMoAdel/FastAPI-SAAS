@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from src.app.api.deps import get_current_superuser
 from src.app.api.v1.admin._helpers import extract_actor_user_id
 from src.app.core.job_monitoring import get_job_monitor
+from src.app.core.pagination import MAX_OFFSET, MAX_PER_PAGE
 from src.app.core.utils.ip_utils import get_client_ip
 from src.app.modules.audit_logs.trail import SYSTEM_TENANT_ID, AuditGuarantee, audit
 from src.app.schemas.job import (
@@ -70,9 +71,9 @@ async def get_job_status(job_id: str) -> JobStatusResponse:
 
 @router.get("/dlq", response_model=list[DLQItemResponse])
 async def get_dlq_items(
-    # P2 pagination-drift fix: align with the shared 100-item page cap.
-    limit: int = Query(100, ge=1, le=100, description="Number of items to retrieve"),
-    offset: int = Query(0, ge=0, description="Offset for pagination"),
+    # P2 pagination-drift fix: align with the shared MAX_PER_PAGE / MAX_OFFSET caps.
+    limit: int = Query(100, ge=1, le=MAX_PER_PAGE, description="Number of items to retrieve"),
+    offset: int = Query(0, ge=0, le=MAX_OFFSET, description="Offset for pagination"),
 ) -> list[DLQItemResponse]:
     """
     Get items from the Dead Letter Queue.
